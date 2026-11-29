@@ -61,6 +61,10 @@ vi.mock("../../online/service", () => ({
   indexStatus: vi.fn(async () => null),
   indexSync: vi.fn(),
   indexPause: vi.fn(),
+  indexCreateDateBackfillStart: vi.fn(async () => null),
+  indexCreateDateBackfillPause: vi.fn(async () => null),
+  indexDetailBackfillStart: vi.fn(async () => true),
+  indexDetailBackfillPause: vi.fn(async () => null),
   onIndexProgress: vi.fn(async () => () => undefined),
   uiLog: vi.fn(async () => undefined),
   networkDiagnosis: vi.fn(async () => ({
@@ -228,69 +232,30 @@ describe("StatusBar 索引状态区", () => {
     expect(wrapper.find(".sb-index").exists()).toBe(false);
   });
 
-  it("同步中显示进度、没有手动按钮", async () => {
+  it("同步中也只显示统一入口文案，旧的重试按钮不再出现在底栏", async () => {
     indexBar.status = status({ syncing: true, phase: "syncing", indexed: 120, totalCount: 200 });
     const wrapper = mountBar();
     await flushPromises();
     const cell = wrapper.find(".sb-index");
     expect(cell.exists()).toBe(true);
     expect(cell.classes()).toContain("syncing");
-    expect(cell.text()).toContain("statusbar.indexProgress(120,200)");
+    expect(cell.text()).toContain("index.localIndexStatus(120)");
     expect(wrapper.find(".sb-index-retry").exists()).toBe(false);
   });
 
-  it("失败时才出现唯一「手动重试」，点击后走同一个同步核心", async () => {
+  it("点击索引入口打开仪表盘弹层，✕ 关闭；弹层内容复用 IndexTab", async () => {
     indexBar.status = status({ phase: "paused", lastError: "network down" });
     indexBar.failure = "network down";
-    indexBar.lastSync = syncResult({ ok: false, failed: 1 });
-    vi.mocked(indexSync).mockResolvedValue({
-      fetched: 7,
-      added: 3,
-      updated: 4,
-      failed: 0,
-      pages: 1,
-      scanned: 7,
-      totalCount: 200,
-      indexed: 107,
-      done: true,
-      skipped: false,
-      capped: false,
-      message: "",
-    });
     const wrapper = mountBar();
     await flushPromises();
-    const retry = wrapper.find(".sb-index-retry");
-    expect(retry.exists()).toBe(true);
-    expect(retry.text()).toBe("statusbar.indexRetry");
-    expect(wrapper.find(".sb-index").text()).toContain(
-      "statusbar.indexReady(100) · statusbar.indexSyncTodayFailed",
-    );
 
-    // 重试成功后 Rust 状态里的 lastError 会被清空
-    vi.mocked(fetchIndexStatus).mockResolvedValue(status({ phase: "done", done: true, indexed: 107 }));
-    await retry.trigger("click");
-    await flushPromises();
-    expect(vi.mocked(indexSync)).toHaveBeenCalledWith("manual");
-    // 成功后重试入口消失，底栏用本轮真实 added=3，而不是 fetched=7
-    expect(wrapper.find(".sb-index-retry").exists()).toBe(false);
-    expect(indexBar.lastSync?.added).toBe(3);
-    expect(wrapper.find(".sb-index").text()).toContain(
-      "statusbar.indexReady(107) · statusbar.indexSyncManualAdded(3)",
-    );
-  });
+    expect(wrapper.find(".sb-index-panel").exists()).toBe(false);
+    await wrapper.find(".sb-index-btn").trigger("click");
+    expect(wrapper.find(".sb-index-panel").exists()).toBe(true);
+    expect(wrapper.find(".sb-index-panel").text()).toContain("index.title");
 
-  it("重试失败后重试入口继续保留", async () => {
-    indexBar.status = status({ phase: "paused", lastError: "network down" });
-    indexBar.failure = "network down";
-    vi.mocked(indexSync).mockRejectedValue(new Error("still down"));
-    // 后端状态还没带出 lastError：界面用命令返回的错误兜底，不能静默
-    vi.mocked(fetchIndexStatus).mockResolvedValue(status({ phase: "error", lastError: "" }));
-    const wrapper = mountBar();
-    await flushPromises();
-    await wrapper.find(".sb-index-retry").trigger("click");
-    await flushPromises();
-    expect(indexBar.failure).toBe("still down");
-    expect(wrapper.find(".sb-index-retry").exists()).toBe(true);
+    await wrapper.find(".sb-index-panel .sb-menu-close").trigger("click");
+    expect(wrapper.find(".sb-index-panel").exists()).toBe(false);
   });
 
   it("索引状态位于右侧状态区，代理胶囊排在索引之后、占据最右侧", async () => {
@@ -417,15 +382,16 @@ describe("StatusBar 索引状态区", () => {
     await flushPromises();
     expect(wrapper.find(".sb-online").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("statusbar.onlineMods");
-    expect(wrapper.find(".sb-index").text()).toContain("statusbar.indexReady(41357)");
+    expect(wrapper.find(".sb-index").text()).toContain("index.localIndexStatus(41357)");
   });
 
-  it("自动同步成功：本地索引 + 今日已同步，新增真实 added", async () => {
+  it("自动同步成功：本地索引条数常驻，完整同步结果只进悬停提示", async () => {
     indexBar.status = status({ done: true, indexed: 41357, phase: "done" });
     indexBar.lastSync = syncResult({ added: 15, updated: 35 });
     const wrapper = mountBar();
     await flushPromises();
-    expect(wrapper.find(".sb-index").text()).toContain(
+    expect(wrapper.find(".sb-index").text()).toContain("index.localIndexStatus(41357)");
+    expect(wrapper.find(".sb-index-btn").attributes("title")).toContain(
       "statusbar.indexReady(41357) · statusbar.indexSyncAutoAdded(15)",
     );
   });
@@ -435,7 +401,7 @@ describe("StatusBar 索引状态区", () => {
     indexBar.lastSync = syncResult({ added: 0 });
     const wrapper = mountBar();
     await flushPromises();
-    expect(wrapper.find(".sb-index").text()).toContain(
+    expect(wrapper.find(".sb-index-btn").attributes("title")).toContain(
       "statusbar.indexReady(41357) · statusbar.indexSyncAutoNone",
     );
   });
@@ -450,9 +416,8 @@ describe("StatusBar 索引状态区", () => {
     indexBar.lastSync = syncResult({ added: 15 });
     const wrapper = mountBar();
     await flushPromises();
-    const cell = wrapper.find(".sb-index");
-    const title = cell.attributes("title");
-    expect(title).toBe(cell.find(".sb-index-text").text());
+    const title = wrapper.find(".sb-index-btn").attributes("title");
+    expect(title).toContain("statusbar.indexReady(41357)");
     expect(title).not.toContain("online_index.json");
     expect(title).not.toContain("C:\\Users");
   });
@@ -462,8 +427,9 @@ describe("StatusBar 索引状态区", () => {
     indexBar.lastSync = syncResult({ added: 15 });
     const wrapper = mountBar();
     await flushPromises();
-    expect(wrapper.find(".sb-index").text()).toContain("statusbar.indexProgressBare(41357)");
-    expect(wrapper.find(".sb-index").text()).not.toContain("statusbar.indexSyncAutoAdded");
+    const title = wrapper.find(".sb-index-btn").attributes("title") ?? "";
+    expect(title).toContain("statusbar.indexProgressBare(41357)");
+    expect(title).not.toContain("statusbar.indexSyncAutoAdded");
   });
 
   it("旧版本残留的「暂停」标记会在启动观察时清掉（否则自动任务永久跳过）", async () => {
@@ -487,12 +453,13 @@ describe("StatusBar 索引状态区", () => {
     expect(state.text()).not.toContain("statusbar.tlsDown");
   });
 
-  it("诊断命令失败、无有效结论时，旧粘滞标志作为兜底证据显示断网", async () => {
+  it("诊断命令失败、无有效结论时，旧粘滞标志只显示连接检测失败，不推断整机断网", async () => {
     vi.mocked(networkDiagnosis).mockRejectedValueOnce(new Error("diagnosis boom"));
     isNetworkError.value = true;
     const wrapper = mountBar();
     await flushPromises();
-    expect(wrapper.find(".sb-state").text()).toContain("statusbar.networkDown");
+    expect(wrapper.find(".sb-state").text()).toContain("statusbar.connectionFailed");
+    expect(wrapper.find(".sb-state").text()).not.toContain("statusbar.networkDown");
   });
 
   it("诊断结论为故障类时，状态文字进入 error 态且不亮 online（不被粘滞标志门控）", async () => {

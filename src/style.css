@@ -536,6 +536,13 @@ summary:focus-visible {
   font-size: calc(13px * var(--global-scale));
   letter-spacing: calc(0.5px * var(--ui-tracking));
 }
+/* 隐藏 WebView2/Edge 原生搜索清除按钮（蓝色 ×），统一使用自定义 .clear 灰色 ✕ */
+.search-box input[type="search"]::-webkit-search-cancel-button,
+.local-search input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
 .search-box .glyph {
   position: absolute;
   left: 11px;

@@ -402,10 +402,33 @@ pub fn get_for_app(app: &tauri::AppHandle, key: &str) -> Option<CacheHit> {
     })
 }
 
+/// 计算下一个缓存页 key 的 `start`，以及是否停止。
+///
+/// `/Find`：`start` 是页码，固定 +1；`/Installed`：仍是条目偏移，`+len`。
+fn next_page_cursor(
+    start: i64,
+    len: i64,
+    count: i64,
+    total_count: Option<i64>,
+    installed: bool,
+) -> (i64, bool) {
+    if installed {
+        let next = start + len;
+        return (next, len < count);
+    }
+    let next = start + 1;
+    if let Some(total) = total_count {
+        let total_pages = if total <= 0 { 0 } else { (total + count - 1) / count };
+        return (next, next > total_pages);
+    }
+    (next, len == 0)
+}
+
 /// **一次 invoke 读多页**（全部在内存里，微秒级）。
 ///
-/// 起始偏移按「上一页实际条数」递推，与前端网络分页的 cursor 规则完全一致，
-/// 所以缓存里第 1、2、3 页能原样拼回一屏，不会错位。
+/// `/Find` 的 `start` 是页码（1 起），因此这里每次固定 `start += 1`，
+/// 不按上一页实际条数递推：页内 10 / 12 / 24 条都不能改变下一页页号。
+/// `/Installed` 仍是条目偏移语义，保留原来的 `start += len`。
 pub fn pages_for_app(app: &tauri::AppHandle, q: PageQuery<'_>, max_pages: usize) -> Vec<CachedPage> {
     let Ok(guard) = ensure_loaded(app) else { return Vec::new() };
     let Some(mem) = guard.as_ref() else { return Vec::new() };
@@ -429,8 +452,9 @@ pub fn pages_for_app(app: &tauri::AppHandle, q: PageQuery<'_>, max_pages: usize)
         let saved_at_ms = entry.saved_at_ms;
         let len = items.len() as i64;
         out.push(CachedPage { start, total_count, items, saved_at_ms });
-        start += len;
-        if len < count {
+        let (next, stop) = next_page_cursor(start, len, count, total_count, q.installed);
+        start = next;
+        if stop {
             break;
         }
     }
@@ -523,6 +547,30 @@ pub fn stat_for_app(app: &tauri::AppHandle) -> CacheStat {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn find_cache_page_numbers_do_not_follow_item_counts() {
+        // 第 1 页只有 10 / 12 / 15 条，下一页仍然是页码 2，而不是 11 / 13 / 16。
+        for len in [10_i64, 12, 15] {
+            let (next, stop) = next_page_cursor(1, len, 24, Some(60), false);
+            assert_eq!(next, 2);
+            assert!(!stop);
+        }
+        // total=60、count=24 → 3 页；第 3 页后停止
+        let (next, stop) = next_page_cursor(3, 12, 24, Some(60), false);
+        assert_eq!(next, 4);
+        assert!(stop);
+        // total=0：只读完第 1 页就停
+        let (_, stop) = next_page_cursor(1, 0, 24, Some(0), false);
+        assert!(stop);
+    }
+
+    #[test]
+    fn installed_cache_still_advances_by_item_count() {
+        let (next, stop) = next_page_cursor(1, 24, 24, Some(60), true);
+        assert_eq!(next, 25);
+        assert!(!stop);
+    }
 
     #[test]
     fn find_key_is_stable_and_disambiguates_pages() {

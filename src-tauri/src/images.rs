@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -89,10 +91,25 @@ fn touch(path: &Path) {
     }
 }
 
-/// 本地是否已有这张封面；命中就顺手 touch 一下（写 mtime 也要节流）
+/// 读取文件头（最多 12 字节），用于魔数校验；避免为每张缩略图整文件读盘。
+fn read_header(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    let n = file.read(&mut head).ok()?;
+    Some(head[..n].to_vec())
+}
+
+/// 本地是否已有这张封面；命中就顺手 touch 一下（写 mtime 也要节流）。
+/// 只有文件存在且头部魔数有效才算命中：0 字节 / HTML 错误页 / 半截文件都视为缺失，
+/// 交给下载逻辑原子覆盖；已有有效缓存不会因为一次失败下载被删除。
 pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<String> {
     let path = file_for(app, mod_id).ok()?;
     if !path.is_file() {
+        return None;
+    }
+    let head = read_header(&path)?;
+    if !looks_valid_image(&head) {
+        log::warn!(target: "image-cache", "封面缓存损坏，按缺失处理 modId={} path={}", mod_id, path.display());
         return None;
     }
     touch(&path);
@@ -220,6 +237,16 @@ pub fn clear(app: &tauri::AppHandle) -> (usize, u64) {
     (removed, freed)
 }
 
+/// 同一批任务按 modId 去重：前端滚动/重挂载可能在极短时间内重复提交同一张封面，
+/// 后端不能把它排成两个网络请求。保留首次出现的任务（手动 force 优先原样保留）。
+fn dedup_tasks(tasks: Vec<FetchTask>) -> Vec<FetchTask> {
+    let mut seen = HashSet::new();
+    tasks
+        .into_iter()
+        .filter(|task| seen.insert(task.mod_id))
+        .collect()
+}
+
 /// 后台批量下载缺失的封面。
 ///
 /// 设计要点：
@@ -232,6 +259,7 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
     if tasks.is_empty() {
         return;
     }
+    let tasks = dedup_tasks(tasks);
     let queue = Arc::new(Mutex::new(tasks));
     let finished: Arc<Mutex<Vec<LocalImage>>> = Arc::new(Mutex::new(Vec::new()));
     let failed: Arc<Mutex<Vec<FailedImage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -266,7 +294,7 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
                     guard.pop()
                 };
                 let Some(task) = next else { break };
-                let exists = file_for(&app, task.mod_id).map(|p| p.is_file()).unwrap_or(false);
+                let exists = local_for(&app, task.mod_id).is_some();
                 log::info!(
                     target: "image-cache",
                     "封面下载开始 modId={} force={} exists={} url={}",
@@ -368,5 +396,27 @@ mod tests {
         let forced: FetchTask =
             serde_json::from_str(r#"{"modId":1,"url":"https://cdn.example/a.jpg","force":true}"#).unwrap();
         assert!(forced.force);
+    }
+
+    #[test]
+    fn duplicate_cover_tasks_are_collapsed_by_mod_id() {
+        // 同一批里重复的 modId 只能保留一次，避免并发重复请求同一封面
+        let tasks = vec![
+            FetchTask { mod_id: 7, url: "https://cdn.example/7a.jpg".into(), force: false },
+            FetchTask { mod_id: 8, url: "https://cdn.example/8.jpg".into(), force: false },
+            FetchTask { mod_id: 7, url: "https://cdn.example/7b.jpg".into(), force: false },
+        ];
+        let unique = super::dedup_tasks(tasks);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(unique[0].mod_id, 7);
+        assert_eq!(unique[1].mod_id, 8);
+    }
+
+    #[test]
+    fn corrupt_cache_header_is_not_a_hit() {
+        // 0 字节 / HTML 错误页 / 半截文本都不能当作有效缓存命中
+        assert!(!super::looks_valid_image(b""));
+        assert!(!super::looks_valid_image(b"<html>"));
+        assert!(super::looks_valid_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]));
     }
 }

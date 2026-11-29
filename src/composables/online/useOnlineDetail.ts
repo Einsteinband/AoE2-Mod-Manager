@@ -15,7 +15,7 @@ import { readDetailCache, usableDetailCache } from "../../online/cache";
 import { messageOf, rawMessageOf } from "../../online/errors";
 import { translateBackendMessage } from "../../format";
 import { isNetworkError, isNetworkFailure, noteRequestFailure } from "../../online/networkError";
-import { modDetail } from "../../online/service";
+import { indexDetail, modDetail } from "../../online/service";
 import {
   activeTranslation,
   canTranslateDescription,
@@ -136,11 +136,30 @@ export function useOnlineDetail(deps: {
     detailLoading.value = false;
   }
 
-  /** 拉取详情：缓存 → 离线判断 → 单飞 + 冷却 */
+  /**
+   * 拉取详情：本地索引 → 详情缓存 → 离线判断 → 单飞 + 冷却。
+   *
+   * 索引优先是「秒开」的来源：后台静默补齐把 Detail 回包写进了 `online_index`，
+   * 命中即渲染、**一个请求都不发**；索引未开启 / 该条还没补 / 命令不可用只当作未命中，
+   * 静默落回原有缓存与网络链路，不影响任何既有行为。
+   */
   async function loadDetail(mod: OnlineMod): Promise<void> {
     const id = mod.modId;
     detailLoading.value = false;
     detailUncached.value = false;
+
+    // ⓪ 本地索引详情优先（零网络）
+    try {
+      const indexed = await indexDetail(id);
+      if (selection.selectedId.value !== id) return;
+      if (indexed && Object.keys(indexed).length > 0) {
+        detail.value = indexed;
+        detailErrorRaw.value = null;
+        return;
+      }
+    } catch {
+      /* 索引不可用（开关关闭 / 旧后端 / IPC 失败）：继续走缓存与网络 */
+    }
 
     // ① 本地缓存优先
     try {
@@ -286,7 +305,16 @@ export function useOnlineDetail(deps: {
 
   const versionText = computed(() => pickDetailText(["modVersion"]) ?? t("labels.notProvided"));
   const createdText = computed(() => formatDate(pickDetailText(["createDate"])));
-  const updatedText = computed(() => formatDate(pickDetailText(["lastUpdate"])));
+  /**
+   * 更新时间：详情 `lastUpdate` 为权威值；详情尚未回包时退回**索引里已存的**
+   * `lastUpdate`（本地搜索结果携带），避免为了一个时间字段再发详情请求。
+   * 详情一回来就以详情为准，不会出现两套口径互相覆盖。
+   */
+  const updatedText = computed(() => {
+    const fromDetail = formatDate(pickDetailText(["lastUpdate"]));
+    if (fromDetail) return fromDetail;
+    return formatDate(selected.value?.lastUpdate ?? null);
+  });
 
   const descriptionText = computed(() => {
     const raw = pickDetailText(["description", "modDescription"]);

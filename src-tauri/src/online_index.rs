@@ -2,7 +2,7 @@
 //!
 //! ## 为什么需要它
 //! 官方 `/Find` 的 `q` 只认英文：搜「车」永远 0 条。所以把每个模组的
-//! **纯文本骨架**（ID / 英文标题 / 作者 / 分类）静默存到本地，配合
+//! **纯文本骨架**（ID / 英文标题 / 作者 / 分类 / 更新时间 / 体积）静默存到本地，配合
 //! `translation_cache.json` 里的中文标题，就能做纯离线的中文搜索。
 //!
 //! ## 四条硬规则（都是踩过的坑）
@@ -46,6 +46,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::Emitter;
+use time::{Date, Month, PrimitiveDateTime, Time};
 
 use crate::online::api::{ApiClient, ApiFailure, GAME_AOE2DE};
 use crate::online::models::{pick_str, FindResult, OnlineModSummary};
@@ -68,6 +69,9 @@ pub const CURRENT_VERSION: u32 = 2;
 /// 41114 条从 3427 页降到 823 页，对服务端反而更友好。
 /// **页码与 count 绑定**：改 PAGE_SIZE 必须同时把 [`PLAN_VERSION`] +1（旧 cursor 会错位）。
 const PAGE_SIZE: i64 = 50;
+/// `/Find` 深翻页的有效页码上限（抓包注释：start=851 起直接返回空页）。
+/// createDate 补齐只使用主 `lastUpdate` 窗口；超过这个页数就明确停手，不假装已经全量覆盖。
+const MAX_FIND_PAGES: i64 = 850;
 /// 两次请求之间的硬性间隔：宁可慢，也不能被限流
 const REQUEST_GAP_MS: u64 = 1_200;
 /// 间隔抖动上限（避免固定节奏被识别成脚本）
@@ -196,10 +200,140 @@ pub struct IndexItem {
     pub tag_ids: Vec<i64>,
     #[serde(default)]
     pub tag_names: Vec<String>,
+    /// 服务端 `lastUpdate` 原文（ISO 时间串）：列表接口自带，随每轮同步刷新；
+    /// 详情页「更新时间」在详情未回包前可直接复用该值（详情回来后以详情为准）。
     #[serde(default)]
     pub last_update: String,
+    /// 列表接口的 `modFileSize`（字节）：模组固有元数据，详情页体积展示可直接复用。
+    /// 缺失 / 非正数一律为 None（不拿 0 冒充真实体积）。
+    #[serde(default)]
+    pub file_size: Option<i64>,
+    /// 发布时间（`/Find` 顶层 `createDate` 原文）。与 `lastUpdate` / `firstSeenMs` 完全不同；
+    /// 缺失或非法时保持 None，绝不用其他时间字段填充。
+    #[serde(default)]
+    pub create_date: Option<String>,
+    /// `create_date` 解析后的固定基准毫秒值，仅用于本地排序；缺失/非法为 None。
+    /// 无时区字符串按同一固定基准解释，不做 UTC 转换，避免时区偏移改变排序。
+    #[serde(default)]
+    pub create_date_ms: Option<i64>,
     #[serde(default)]
     pub first_seen_ms: u64,
+    /// `/Detail/{id}` 回包原文：由后台静默补齐写入，详情面板命中即零网络秒开。
+    /// **列表 upsert 不得覆盖它**（[`upsert_items`] 会把旧值原样带到新条目上）；
+    /// 旧 `online_index.json` 缺该字段时按 None 读取，不触发索引重建。
+    #[serde(default)]
+    pub detail: Option<Value>,
+    /// 详情写入时间（本地毫秒）；`None` = 从未成功取到过。
+    /// 同时充当「已尝试」标记：超长 / 空负载不会反复重试同一条。
+    #[serde(default)]
+    pub detail_fetched_at: Option<u64>,
+}
+
+/// createDate 历史补齐的持久化断点。只记录可恢复的数据，不把“正在跑”写进磁盘：
+/// 进程意外退出后，下次读到的是最后一个成功页，running 由运行时状态另行推导。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDateBackfill {
+    /// 下一页页码（1 基）；默认 1
+    #[serde(default)]
+    pub cursor: i64,
+    /// 本轮计划总页数（按 /Find 的页码语义，不是 offset）
+    #[serde(default)]
+    pub total_pages: i64,
+    /// 已处理的原始条目数（含重复/缺失字段）
+    #[serde(default)]
+    pub processed: usize,
+    /// 本次真正写入有效 createDate 的条目数
+    #[serde(default)]
+    pub valid_written: usize,
+    /// 原本已有有效 createDate、未被空值覆盖的条目数
+    #[serde(default)]
+    pub already_present: usize,
+    /// 列表项没有 createDate 的条目数
+    #[serde(default)]
+    pub missing: usize,
+    /// createDate 存在但格式非法的条目数
+    #[serde(default)]
+    pub invalid: usize,
+    /// 失败页及原因（最多保留前 20 条，避免状态无限膨胀）
+    #[serde(default)]
+    pub failed_pages: Vec<BackfillPageFailure>,
+    #[serde(default)]
+    pub last_success_at_ms: u64,
+    /// 是否已经遍历到计划末页（不代表每个条目都有有效 createDate）
+    #[serde(default)]
+    pub complete: bool,
+    /// 是否完成全量覆盖校验（所有页成功、总数稳定、无失败页）
+    #[serde(default)]
+    pub verified: bool,
+    /// 本轮开始时的服务端总量，用于检测运行中的总数漂移
+    #[serde(default)]
+    pub start_total: i64,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+impl Default for CreateDateBackfill {
+    fn default() -> Self {
+        Self {
+            cursor: 1,
+            total_pages: 0,
+            processed: 0,
+            valid_written: 0,
+            already_present: 0,
+            missing: 0,
+            invalid: 0,
+            failed_pages: Vec::new(),
+            last_success_at_ms: 0,
+            complete: false,
+            verified: false,
+            start_total: 0,
+            last_error: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillPageFailure {
+    pub page: i64,
+    pub reason: String,
+    pub at_ms: u64,
+}
+
+/// 给前端展示的补齐状态：持久化断点 + 运行时 running / 当前覆盖率。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDateBackfillStatus {
+    #[serde(flatten)]
+    pub state: CreateDateBackfill,
+    pub running: bool,
+    /// 当前索引中 create_date_ms 有效（可排序）的条数
+    pub coverage: usize,
+    /// 当前索引条目总数
+    pub indexed: usize,
+    /// 一行可读状态，前端可直接展示
+    pub message: String,
+}
+
+/// 一次用户点击的历史补齐批次：只拉一页（50 条），成功后立即停止。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDateBatchResult {
+    /// 本批完成后的索引状态（running 已归 false）
+    pub status: IndexStatus,
+    /// 本批实际拉取的页码
+    pub page: i64,
+    /// 当前计划总页数
+    pub total_pages: i64,
+    /// 本页新写入索引的条目（前端直接追加到列表）
+    pub items: Vec<SearchItem>,
+    /// 是否还有下一页可继续（false = 当前计划已到底）
+    pub has_more: bool,
+    /// 本批实际处理条数（服务端返回的原始条目数）
+    pub batch_size: usize,
+    /// 服务端总量（0 = 未知）
+    pub total: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -246,6 +380,13 @@ pub struct Store {
     /// 遍历计划版本（< PLAN_VERSION 时只重建窗口列表，条目全部保留）
     #[serde(default)]
     pub plan_version: u32,
+    /// createDate 历史补齐断点（独立于主同步 cursor；旧文件没有该字段时自动为空）
+    #[serde(default)]
+    pub create_date_backfill: CreateDateBackfill,
+    /// 最近一次主列表同步 / 自动入库**真正新增**（不是更新）的条目数。
+    /// 持久化：重启后设置页仍能提示「上次更新新增了 N 个」。0 = 没有可提示的新增。
+    #[serde(default)]
+    pub new_mods_count: usize,
     /// modId 字符串 → 条目：增量补充天然幂等，不会出现重复
     #[serde(default)]
     pub items: BTreeMap<String, IndexItem>,
@@ -270,6 +411,8 @@ impl Default for Store {
             full_synced_at_ms: 0,
             unindexable_gap: 0,
             plan_version: 0,
+            create_date_backfill: CreateDateBackfill::default(),
+            new_mods_count: 0,
             items: BTreeMap::new(),
         }
     }
@@ -320,6 +463,16 @@ pub struct IndexStatus {
     pub last_sync_complete: bool,
     /// 最近一轮是否成功（只有 complete 且无错误才为 true）
     pub last_sync_ok: bool,
+    /// 发布时间历史补齐状态（与主索引同步独立）
+    pub create_date_backfill: CreateDateBackfillStatus,
+    /// 已写入详情的条目数（详情预缓存覆盖率；只读统计，不参与抓取）
+    pub detail_cached: usize,
+    /// 详情预缓存是否在跑（仅内存）
+    pub detail_running: bool,
+    /// 本轮详情补齐里因 404（已下架 / 失效）被跳过的数量（仅内存；新一轮开始清零）
+    pub detail_skipped: Option<usize>,
+    /// 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增可提示）
+    pub new_mods_count: Option<usize>,
 }
 
 /// 一轮同步的结果
@@ -360,6 +513,10 @@ pub struct SearchItem {
     pub mod_id: i64,
     pub title: String,
     pub creator: Option<String>,
+    /// `IndexItem.last_update` 原文；索引未记录 / 缓存池条目未携带时为 None
+    pub last_update: Option<String>,
+    /// 发布时间原文（来自索引的 `/Find` createDate）；缺失时 None，绝不回退到 lastUpdate
+    pub create_date: Option<String>,
     pub thumbnail: Option<String>,
     pub installs: Option<i64>,
     pub installs_truncated: bool,
@@ -393,6 +550,12 @@ pub struct SearchResult {
     pub index_done: bool,
     /// 索引尚未建完（后台还在爬）：前端据此提示「后台仍在努力同步」
     pub index_pending: bool,
+    /// 当前索引中 createDate 有效、可用于最早发布本地排序的条数
+    pub create_date_coverage: usize,
+    /// createDate 历史补齐是否已完成全量覆盖校验
+    pub create_date_backfill_complete: bool,
+    /// createDate 历史补齐是否正在进行
+    pub create_date_backfill_running: bool,
     /// 本次检索额外并入了多少条缓存池条目（`online_cache.json`）
     pub cached: usize,
     /// 查询里是否含汉字（前端据此切「本地搜索」文案与空态）
@@ -437,6 +600,13 @@ struct Runtime {
     last_sync_reason: String,
     last_sync_complete: bool,
     last_sync_ok: bool,
+    /// createDate 历史补齐运行时状态（持久化断点在 Store 里）
+    backfill_running: bool,
+    backfill_message: String,
+    /// 详情静默补齐是否在跑（仅内存；断点由每条目的 `detail_fetched_at` 自然承担）
+    detail_running: bool,
+    /// 本轮详情补齐因 404 跳过的条数（仅内存；新一轮开始清零）
+    detail_skipped: usize,
 }
 
 static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
@@ -451,11 +621,46 @@ static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
     last_sync_reason: String::new(),
     last_sync_complete: false,
     last_sync_ok: false,
+    backfill_running: false,
+    backfill_message: String::new(),
+    detail_running: false,
+    detail_skipped: 0,
 });
 
 /// 「暂停」请求：同步线程在每个循环开头读它，读到就收手并保留分区游标。
 /// 用 AtomicBool 而不是锁：命令层要能在一页请求进行中就立刻生效。
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// createDate 历史补齐的暂停请求：与主索引暂停分离，避免“停止补齐”误停整轮索引。
+static BACKFILL_PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_create_date_backfill_pause() {
+    BACKFILL_PAUSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn clear_create_date_backfill_pause() {
+    BACKFILL_PAUSE_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+fn is_create_date_backfill_pause_requested() -> bool {
+    BACKFILL_PAUSE_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// 详情预缓存的暂停请求：与主索引 / createDate 补齐都分离。
+/// 只影响「本轮还要不要继续下发请求」，不改抓取内容与写入规则。
+static DETAIL_PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_detail_backfill_pause() {
+    DETAIL_PAUSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn clear_detail_backfill_pause() {
+    DETAIL_PAUSE_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+fn is_detail_backfill_pause_requested() -> bool {
+    DETAIL_PAUSE_REQUESTED.load(Ordering::SeqCst)
+}
 
 /// 请求暂停（命令层调用，立即返回；线程最多再等当前这一页）
 pub fn request_pause() {
@@ -482,6 +687,27 @@ fn lock_runtime() -> std::sync::MutexGuard<'static, Runtime> {
     RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 命令线程等待 RUNTIME 锁的上限（ms）：超时即降级返回，绝不无限阻塞 IPC 线程。
+const RUNTIME_LOCK_TIMEOUT_MS: u64 = 200;
+
+/// 带超时获取 RUNTIME 锁；超时返回 `None`，由调用方按「状态暂不可读」降级返回。
+fn try_lock_runtime_bounded(
+) -> Option<std::sync::MutexGuard<'static, Runtime>> {
+    use std::sync::TryLockError;
+    let started = now_ms();
+    loop {
+        match RUNTIME.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if now_ms().saturating_sub(started) >= RUNTIME_LOCK_TIMEOUT_MS {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// 记录最近一轮同步的真实结果（仅内存；**不写 online_index.json**）。
 /// `complete=false` 表示只完成了部分分页 / 暂停 / 预算用尽，底栏不得显示“今日已同步”。
 fn record_last_sync(
@@ -500,6 +726,25 @@ fn record_last_sync(
     rt.last_sync_reason = reason.to_string();
     rt.last_sync_complete = complete;
     rt.last_sync_ok = ok;
+}
+
+/// 「上次更新新增」持久计数：写进 `online_index.json`，重启后设置页仍能提示。
+/// 只在数值真的变化时落盘，避免每轮同步都多一次 IO。
+fn set_new_mods_count(app: &tauri::AppHandle, count: usize) {
+    let changed = {
+        let Ok(mut guard) = ensure_loaded(app) else { return };
+        let Some(mem) = guard.as_mut() else { return };
+        if mem.store.new_mods_count == count {
+            false
+        } else {
+            mem.store.new_mods_count = count;
+            mem.dirty = true;
+            true
+        }
+    };
+    if changed {
+        flush(app);
+    }
 }
 
 pub fn path_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -576,24 +821,68 @@ fn write_store(path: &Path, store: &Store) -> Result<(), String> {
     }
 }
 
-fn ensure_loaded(app: &tauri::AppHandle) -> Result<std::sync::MutexGuard<'static, Option<Memory>>, String> {
-    let path = path_for(app)?;
-    let mut guard = MEM.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+/// 内存索引需要从磁盘载入（首次 / 数据目录切换）时执行的共享逻辑。
+fn reload_memory(guard: &mut Option<Memory>, path: PathBuf) {
     let need_reload = match guard.as_ref() {
         Some(mem) => mem.path != path,
         None => true,
     };
-    if need_reload {
-        let store = read_store(&path);
+    if !need_reload {
+        return;
+    }
+    let mut store = read_store(&path);
+    // 旧索引里「有详情、没 createDate」的条目就地回填（不发网络）；有变化则标记待落盘
+    let hydrated = hydrate_create_dates_from_details(&mut store);
+    if hydrated > 0 {
         log::info!(
             target: "index",
-            "在线索引已载入内存：{} 条（{}）",
-            store.items.len(),
-            path.display()
+            "已从本地详情回填 {hydrated} 条 createDate（不请求网络）"
         );
-        *guard = Some(Memory { path, store, dirty: false });
     }
+    log::info!(
+        target: "index",
+        "在线索引已载入内存：{} 条（{}）",
+        store.items.len(),
+        path.display()
+    );
+    *guard = Some(Memory { path, store, dirty: hydrated > 0 });
+}
+
+fn ensure_loaded(app: &tauri::AppHandle) -> Result<std::sync::MutexGuard<'static, Option<Memory>>, String> {
+    let path = path_for(app)?;
+    let mut guard = MEM.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    reload_memory(&mut guard, path);
     Ok(guard)
+}
+
+/// 命令线程等待 MEM 锁的上限（ms）：与 RUNTIME 一致，超时降级返回，绝不无限等待。
+const MEM_LOCK_TIMEOUT_MS: u64 = 200;
+
+/// 带超时尝试载入内存索引；超时拿不到锁返回 `Ok(None)`（调用方读不到统计，按空降级）。
+fn try_ensure_loaded(
+    app: &tauri::AppHandle,
+) -> Result<Option<std::sync::MutexGuard<'static, Option<Memory>>>, String> {
+    use std::sync::TryLockError;
+    let path = path_for(app)?;
+    let started = now_ms();
+    loop {
+        match MEM.try_lock() {
+            Ok(mut guard) => {
+                reload_memory(&mut guard, path.clone());
+                return Ok(Some(guard));
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                reload_memory(&mut guard, path.clone());
+                return Ok(Some(guard));
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if now_ms().saturating_sub(started) >= MEM_LOCK_TIMEOUT_MS {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn flush(app: &tauri::AppHandle) {
@@ -845,7 +1134,62 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, ApiFailure> {
     })
 }
 
+/// 从 `/Find` 列表项取 `createDate`。只认官网顶层字段 `createDate`，
+/// 不用 lastUpdate / firstSeenMs 等语义不同的字段兜底。
+fn create_date_from_summary(summary: &OnlineModSummary) -> Option<String> {
+    summary
+        .create_date
+        .clone()
+        .or_else(|| pick_str(&summary.raw, &["createDate"]))
+}
+
+/// 解析官网无时区 ISO 时间串 `YYYY-MM-DDTHH:MM:SS[.fff]`。
+///
+/// 这是**纯比较基准**，不是时区换算：官网字段没有 offset，这里按同一固定基准
+/// 解析成毫秒，只用于本地排序；绝不把它当作 UTC 再转换到本地时间。
+fn parse_create_date_ms(text: &str) -> Option<i64> {
+    let s = text.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') || bytes.get(10) != Some(&b'T')
+    {
+        return None;
+    }
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let year = s.get(0..4)?.parse::<i32>().ok()?;
+    let month = s.get(5..7)?.parse::<u8>().ok()?;
+    let day = s.get(8..10)?.parse::<u8>().ok()?;
+    let hour = s.get(11..13)?.parse::<u8>().ok()?;
+    let minute = s.get(14..16)?.parse::<u8>().ok()?;
+    let second = s.get(17..19)?.parse::<u8>().ok()?;
+    let rest = &s[19..];
+    let nanos = if rest.is_empty() {
+        0u32
+    } else if let Some(frac) = rest.strip_prefix('.') {
+        if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let padded = format!("{frac:0<9}");
+        padded.parse::<u32>().ok()?
+    } else {
+        // 当前列表/详情证据都是无时区格式；带 Z/offset 的变体不在本方案里猜测。
+        return None;
+    };
+    let month = Month::try_from(month).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms_nano(hour, minute, second, nanos).ok()?;
+    let dt = PrimitiveDateTime::new(date, time).assume_utc();
+    let ns = dt.unix_timestamp_nanos();
+    i64::try_from(ns / 1_000_000).ok()
+}
+
 fn index_item_from(summary: &OnlineModSummary) -> IndexItem {
+    let create_date = create_date_from_summary(summary);
+    let create_date_ms = create_date.as_deref().and_then(parse_create_date_ms);
     IndexItem {
         mod_id: summary.mod_id,
         title: summary.title.trim().to_string(),
@@ -857,7 +1201,13 @@ fn index_item_from(summary: &OnlineModSummary) -> IndexItem {
         tag_names: summary.tag_names.clone(),
         last_update: pick_str(&summary.raw, &["lastUpdate", "lastUpdateDate", "updateDate"])
             .unwrap_or_default(),
+        file_size: summary.file_size.filter(|size| *size > 0),
+        create_date,
+        create_date_ms,
         first_seen_ms: now_ms(),
+        // 详情由后台补齐 / 详情命令单独写入，列表骨架构建时一律为空
+        detail: None,
+        detail_fetched_at: None,
     }
 }
 
@@ -886,13 +1236,56 @@ fn upsert_items(store: &mut Store, items: &[OnlineModSummary]) -> UpsertCount {
         let mut next = index_item_from(summary);
         // 首次出现时间保持不变（用于观察老模组是否被服务端下线）
         match store.items.get(&key) {
-            Some(previous) => next.first_seen_ms = previous.first_seen_ms,
+            Some(previous) => {
+                next.first_seen_ms = previous.first_seen_ms;
+                // 详情是后台补齐的昂贵数据（每条一次 /Detail 请求）：列表页 upsert
+                // 只刷新骨架字段，绝不能把已取到的 detail 冲成 None。
+                next.detail = previous.detail.clone();
+                next.detail_fetched_at = previous.detail_fetched_at;
+                // createDate 是稳定元数据：新页没给 / 给空 / 给非法值时，
+                // 保留已有有效值，绝不用本次空值或非法值覆盖历史有效日期。
+                if next.create_date_ms.is_none() && previous.create_date_ms.is_some() {
+                    next.create_date = previous.create_date.clone();
+                    next.create_date_ms = previous.create_date_ms;
+                } else if next.create_date.is_none() {
+                    next.create_date = previous.create_date.clone();
+                    next.create_date_ms = previous.create_date_ms;
+                }
+            }
             None => count.added += 1,
         }
         store.items.insert(key, next);
         count.written += 1;
     }
     count
+}
+
+/// 最新 `/Find` 列表成功返回后，索引开关开启时立即 upsert 一页。
+/// 这是「用户不需要手动建索引」的最新数据链路；不推进主同步分区 cursor，
+/// 也不触发整轮扫描，避免把一次普通浏览变成 830 页后台任务。
+pub fn ingest_find_page(app: &tauri::AppHandle, items: &[OnlineModSummary]) {
+    if items.is_empty() || !is_enabled(app) {
+        return;
+    }
+    let Ok(mut guard) = ensure_loaded(app) else { return };
+    let Some(mem) = guard.as_mut() else { return };
+    let count = upsert_items(&mut mem.store, items);
+    if count.written == 0 {
+        return;
+    }
+    // 浏览触发的自动入库：把真正新增的条数累进持久计数（更新不算新增）
+    if count.added > 0 {
+        mem.store.new_mods_count = mem.store.new_mods_count.saturating_add(count.added);
+    }
+    mem.dirty = true;
+    drop(guard);
+    flush(app);
+    log::info!(
+        target: "index",
+        "最新 /Find 自动入库：处理 {}，新增/更新 {}",
+        items.len(),
+        count.written
+    );
 }
 
 /// 把一页写进内存索引，并把**当前分区**的游标往前推
@@ -1403,6 +1796,15 @@ fn begin_run() -> Result<(), ApiFailure> {
     if rt.syncing {
         return Err(ApiFailure::new("busy", user_err("index.alreadyRunning", json!({})), None));
     }
+    // createDate 历史补齐与主索引同步共用 /Find 限速通道：补齐运行期间禁止启动主同步，
+    // 避免两条 830 页级别的循环同时打官网。
+    if rt.backfill_running {
+        return Err(ApiFailure::new("busy", user_err("index.createDateBusy", json!({})), None));
+    }
+    // 详情静默补齐同样走 /api：运行期间不再起第二条循环，避免两条线程同时打官网
+    if rt.detail_running {
+        return Err(ApiFailure::new("busy", user_err("index.alreadyRunning", json!({})), None));
+    }
     let now = now_ms();
     if rt.cooldown_until_ms > now {
         let minutes = (rt.cooldown_until_ms - now + 59_999) / 60_000;
@@ -1485,6 +1887,8 @@ pub fn sync_blocking(app: &tauri::AppHandle, reason: &str) -> Result<SyncReport,
                     report.failed,
                     reason,
                 );
+                // 持久化「上次更新新增」：金额取本轮真实新增（更新不算），0 也写明避免旧数字残留
+                set_new_mods_count(app, report.added);
             }
             log::info!(
                 target: "index",
@@ -2081,7 +2485,13 @@ pub fn spawn_background(app: tauri::AppHandle) {
             return;
         }
         match sync_blocking(&app, "startup") {
-            Ok(_) => {}
+            Ok(_) => {
+                // 索引骨架建好之后顺带把详情静默补一遍（同一开关、同一限速通道；
+                // 互斥失败只是「这次没跑」，下一轮启动会继续，不打扰用户）
+                if let Err(err) = start_detail_backfill(&app) {
+                    log::info!(target: "index", "启动详情补齐未执行：{err}");
+                }
+            }
             Err(err) => log::info!(
                 target: "index",
                 "启动索引同步未执行：{}（kind={}）",
@@ -2095,7 +2505,11 @@ pub fn spawn_background(app: tauri::AppHandle) {
 // ---------------- 对外命令实现 ----------------
 
 pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
-    let snap = snapshot(app).unwrap_or_else(|_| Snapshot {
+    // 设置开关先于任何索引锁读取：避免持有 RUNTIME 期间做文件 IO。
+    let enabled = is_enabled(app);
+
+    // 短超时内一次性读取内存索引；拿不到锁就降级为默认统计，命令立即返回，绝不阻塞。
+    let mut snap = Snapshot {
         items: 0,
         partitions: 0,
         active: 0,
@@ -2107,7 +2521,42 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
         last_error: String::new(),
         plan_version: 0,
         unindexable_gap: 0,
-    });
+    };
+    let mut create_date_coverage = 0;
+    let mut create_date_backfill: Option<CreateDateBackfill> = None;
+    let mut detail_cached = 0;
+    let mut new_mods_count = 0;
+    if let Ok(Some(guard)) = try_ensure_loaded(app) {
+        if let Some(mem) = guard.as_ref() {
+            snap = Snapshot {
+                items: mem.store.items.len(),
+                partitions: mem.store.partitions.len(),
+                active: mem.store.active,
+                total: mem.store.total_count,
+                done: mem.store.done,
+                updated_at_ms: mem.store.updated_at_ms,
+                full_synced_at_ms: mem.store.full_synced_at_ms,
+                paused: mem.store.paused,
+                last_error: mem.store.last_error.clone(),
+                plan_version: mem.store.plan_version,
+                unindexable_gap: mem.store.unindexable_gap,
+            };
+            create_date_coverage = mem
+                .store
+                .items
+                .values()
+                .filter(|item| item.create_date_ms.is_some() && item.create_date.is_some())
+                .count();
+            detail_cached = mem
+                .store
+                .items
+                .values()
+                .filter(|item| item.detail.is_some())
+                .count();
+            create_date_backfill = Some(mem.store.create_date_backfill.clone());
+            new_mods_count = mem.store.new_mods_count;
+        }
+    }
     let indexed = snap.items;
     let total = snap.total;
     let scanned = snap.items as i64;
@@ -2118,9 +2567,34 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
     let last_error = snap.last_error.clone();
     // 有断点：未完成 / 主动暂停 / 上次中断过
     let resumable = !done || paused || !last_error.is_empty();
-    let rt = lock_runtime();
-    // v1.2：开关关闭时一律报「disabled」，前端指示灯直接用 ⚪（不展示同步中）
-    let enabled = is_enabled(app);
+
+    // RUNTIME 同样短超时获取；超时返回保守默认状态，下一次轮询再收敛，命令不得卡死。
+    let Some(rt) = try_lock_runtime_bounded() else {
+        return IndexStatus {
+            indexed,
+            total_count: total,
+            scanned,
+            done,
+            indexing_enabled: enabled,
+            updated_at_ms,
+            full_synced_at_ms,
+            paused,
+            last_error,
+            resumable,
+            create_date_backfill: CreateDateBackfillStatus {
+                state: create_date_backfill.unwrap_or_default(),
+                running: false,
+                coverage: create_date_coverage,
+                indexed,
+                message: String::new(),
+            },
+            detail_cached,
+            detail_skipped: Some(0),
+            new_mods_count: Some(new_mods_count),
+            ..Default::default()
+        };
+    };
+
     let phase = if !enabled {
         "disabled".to_string()
     } else if !rt.syncing && paused {
@@ -2160,7 +2634,710 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
         last_sync_reason: rt.last_sync_reason.clone(),
         last_sync_complete: rt.last_sync_complete,
         last_sync_ok: rt.last_sync_ok,
+        create_date_backfill: CreateDateBackfillStatus {
+            state: create_date_backfill.unwrap_or_default(),
+            running: rt.backfill_running,
+            coverage: create_date_coverage,
+            indexed: snap.items,
+            message: rt.backfill_message.clone(),
+        },
+        detail_cached,
+        detail_running: rt.detail_running,
+        detail_skipped: Some(rt.detail_skipped),
+        new_mods_count: Some(new_mods_count),
     }
+}
+
+/// 一页 createDate 补齐的纯写入结果（脱离网络可单测）。
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct CreateDateApplyCount {
+    processed: usize,
+    written: usize,
+    already: usize,
+    missing: usize,
+    invalid: usize,
+}
+
+/// 只补 createDate，不覆盖其他索引字段。
+/// 已有有效日期时，即使新页缺字段也保留旧值；新页字段非法也不伪造。
+fn apply_create_date_page(store: &mut Store, items: &[OnlineModSummary]) -> CreateDateApplyCount {
+    let mut count = CreateDateApplyCount::default();
+    for summary in items {
+        if summary.mod_id <= 0 || summary.title.trim().is_empty() {
+            continue;
+        }
+        count.processed += 1;
+        let raw_date = create_date_from_summary(summary);
+        let parsed = raw_date.as_deref().and_then(parse_create_date_ms);
+        let key = summary.mod_id.to_string();
+        if let Some(existing) = store.items.get_mut(&key) {
+            if existing.create_date_ms.is_some() && existing.create_date.is_some() {
+                count.already += 1;
+            } else if let (Some(date), Some(ms)) = (raw_date.clone(), parsed) {
+                existing.create_date = Some(date);
+                existing.create_date_ms = Some(ms);
+                count.written += 1;
+            } else if raw_date.is_some() {
+                count.invalid += 1;
+            } else {
+                count.missing += 1;
+            }
+        } else {
+            // 补齐期间服务端新增的条目：完整插入一条新索引项；不存在的旧字段不会被“覆盖”。
+            let mut item = index_item_from(summary);
+            item.create_date = raw_date.clone();
+            item.create_date_ms = parsed;
+            if item.create_date_ms.is_some() {
+                count.written += 1;
+            } else if raw_date.is_some() {
+                count.invalid += 1;
+            } else {
+                count.missing += 1;
+            }
+            store.items.insert(key, item);
+        }
+    }
+    count
+}
+
+/// 一页成功后的断点推进（纯函数，脱离 AppHandle 可单测）。
+/// 任何失败都不调用它，因此 cursor 不会越过失败页。
+fn advance_create_date_page(
+    state: &mut CreateDateBackfill,
+    page: i64,
+    total_pages: i64,
+    start_total: i64,
+    count: CreateDateApplyCount,
+) {
+    state.cursor = page.saturating_add(1);
+    state.total_pages = total_pages;
+    state.start_total = start_total;
+    state.processed = state.processed.saturating_add(count.processed);
+    state.valid_written = state.valid_written.saturating_add(count.written);
+    state.already_present = state.already_present.saturating_add(count.already);
+    state.missing = state.missing.saturating_add(count.missing);
+    state.invalid = state.invalid.saturating_add(count.invalid);
+    state.last_success_at_ms = now_ms();
+    state.last_error.clear();
+}
+
+/// 一页补齐成功后的断点更新：先写内存，再由调用方 flush；任何失败都不动 cursor。
+fn record_create_date_page(
+    app: &tauri::AppHandle,
+    page: i64,
+    total_pages: i64,
+    start_total: i64,
+    count: CreateDateApplyCount,
+) -> Result<(), String> {
+    let mut guard = ensure_loaded(app)?;
+    let mem = guard.as_mut().ok_or_else(|| user_err("index.notReady", json!({})))?;
+    advance_create_date_page(&mut mem.store.create_date_backfill, page, total_pages, start_total, count);
+    mem.dirty = true;
+    Ok(())
+}
+
+fn record_create_date_failure(
+    app: &tauri::AppHandle,
+    page: i64,
+    reason: &str,
+) {
+    if let Ok(mut guard) = ensure_loaded(app) {
+        if let Some(mem) = guard.as_mut() {
+            let state = &mut mem.store.create_date_backfill;
+            state.complete = false;
+            state.verified = false;
+            state.last_error = reason.to_string();
+            if !state.failed_pages.iter().any(|f| f.page == page) {
+                state.failed_pages.push(BackfillPageFailure {
+                    page,
+                    reason: reason.to_string(),
+                    at_ms: now_ms(),
+                });
+                if state.failed_pages.len() > 20 {
+                    state.failed_pages.remove(0);
+                }
+            }
+            mem.dirty = true;
+        }
+    }
+    flush(app);
+}
+
+fn finish_create_date_backfill(app: &tauri::AppHandle, verified: bool) {
+    if let Ok(mut guard) = ensure_loaded(app) {
+        if let Some(mem) = guard.as_mut() {
+            let state = &mut mem.store.create_date_backfill;
+            // 走到计划末页只代表“这一轮扫完了”；verified 还要求总数未漂移、没有失败页。
+            state.complete = true;
+            state.verified = verified;
+            if verified {
+                state.last_error.clear();
+            }
+            mem.dirty = true;
+        }
+    }
+    flush(app);
+}
+
+/// 拉取一页 createDate 补齐数据：网络类错误最多重试 2 次；401 / 429 立即停手，
+/// 避免用重试掩盖登录失效或限流。
+fn fetch_create_date_page(fetcher: &mut Fetcher, page: i64) -> Result<FindResult, ApiFailure> {
+    let mut attempt = 0u32;
+    loop {
+        match fetcher.find(page, SORTS[0], &[], "") {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if attempt >= 2
+                    || err.kind == "unauthenticated"
+                    || err.status == Some(401)
+                    || err.status == Some(429)
+                {
+                    return Err(err);
+                }
+                attempt += 1;
+                log::warn!(
+                    target: "index",
+                    "createDate 补齐第 {page} 页失败（第 {attempt} 次重试）：{}",
+                    err.message
+                );
+                sleep_gap();
+            }
+        }
+    }
+}
+
+/// 补齐的起始页：正常从断点续跑；若上一轮到了末页但没有通过验证，
+/// 必须从第 1 页重新验证，不能凭 cursor 直接宣称完成。
+fn create_date_start_page(cursor: i64, total_pages: i64, previously_verified: bool) -> i64 {
+    let cursor = cursor.max(1);
+    if cursor > total_pages && !previously_verified {
+        1
+    } else {
+        cursor
+    }
+}
+
+/// 本页条目 → 前端卡片行（只读刚写入的索引，不额外请求详情）。
+fn create_date_page_items(app: &tauri::AppHandle, summaries: &[OnlineModSummary]) -> Vec<SearchItem> {
+    let mut ids: BTreeMap<i64, ()> = BTreeMap::new();
+    for summary in summaries {
+        if summary.mod_id > 0 {
+            ids.insert(summary.mod_id, ());
+        }
+    }
+    let Ok(guard) = ensure_loaded(app) else { return Vec::new() };
+    let Some(mem) = guard.as_ref() else { return Vec::new() };
+    ids.into_keys()
+        .filter_map(|id| mem.store.items.get(&id.to_string()))
+        .map(|item| search_item_from_index_item(item, None, "createDate"))
+        .collect()
+}
+
+/// 历史补齐页同时写入列表缓存（与 `online_find` 同一 key 口径），
+/// 索引开启时用户无需再手动建立索引；缓存失败只打日志，不影响补齐本身。
+fn cache_create_date_page(app: &tauri::AppHandle, page: i64, result: &FindResult) {
+    let key = crate::cache::find_key("", page, PAGE_SIZE, SORTS[0], ORDER, &[]);
+    if let Ok(value) = serde_json::to_value(result) {
+        crate::cache::put_for_app(app, &key, "find", value);
+    }
+}
+
+/// 一批 = 一页。只拉取、写入、缓存并立即返回；**绝不在这里循环下一页**。
+fn run_create_date_batch_inner(
+    app: &tauri::AppHandle,
+) -> Result<CreateDateBatchResult, String> {
+    if crate::online::session::current_cookie_header(app).is_err() {
+        return Err(user_err("index.needLogin", json!({})));
+    }
+    let snap = snapshot(app).map_err(|e| e.message)?;
+    let mut fetcher = Fetcher::new(app).map_err(|e| e.message)?;
+    let mut total = snap.total;
+    let mut start_total = total;
+    let mut total_pages = if total <= 0 { 1 } else { last_page(total) };
+    let mut total_stable = true;
+    let (mut page, previously_verified) = {
+        let guard = ensure_loaded(app)?;
+        guard
+            .as_ref()
+            .map(|m| {
+                let state = &m.store.create_date_backfill;
+                (state.cursor.max(1), state.verified)
+            })
+            .unwrap_or((1, false))
+    };
+    page = create_date_start_page(page, total_pages, previously_verified);
+    {
+        let mut guard = ensure_loaded(app)?;
+        let mem = guard.as_mut().ok_or_else(|| user_err("index.notReady", json!({})))?;
+        let state = &mut mem.store.create_date_backfill;
+        if state.cursor <= 0 {
+            state.cursor = 1;
+        }
+        state.complete = false;
+        state.verified = false;
+        state.last_error.clear();
+        state.failed_pages.clear();
+        state.start_total = total;
+        state.total_pages = total_pages;
+        mem.dirty = true;
+    }
+    flush(app);
+
+    if is_create_date_backfill_pause_requested() {
+        if let Ok(mut guard) = ensure_loaded(app) {
+            if let Some(mem) = guard.as_mut() {
+                let state = &mut mem.store.create_date_backfill;
+                state.last_error = user_err("index.createDatePaused", json!({}));
+                mem.dirty = true;
+            }
+        }
+        flush(app);
+        return Ok(CreateDateBatchResult {
+            status: status_for_app(app),
+            page,
+            total_pages,
+            items: Vec::new(),
+            has_more: true,
+            batch_size: 0,
+            total,
+        });
+    }
+    if total_pages > MAX_FIND_PAGES {
+        let reason = user_err(
+            "index.createDatePageLimit",
+            json!({ "pages": total_pages, "limit": MAX_FIND_PAGES }),
+        );
+        record_create_date_failure(app, page, &reason);
+        return Err(reason);
+    }
+    if page > total_pages {
+        finish_create_date_backfill(app, total_stable);
+        return Ok(CreateDateBatchResult {
+            status: status_for_app(app),
+            page,
+            total_pages,
+            items: Vec::new(),
+            has_more: false,
+            batch_size: 0,
+            total,
+        });
+    }
+    if page > 1 {
+        sleep_gap();
+    }
+    let result = match fetch_create_date_page(&mut fetcher, page) {
+        Ok(result) => result,
+        Err(err) => {
+            record_create_date_failure(app, page, &err.message);
+            return Err(err.message);
+        }
+    };
+    if let Some(next_total) = result.total_count.filter(|t| *t > 0) {
+        if start_total == 0 {
+            start_total = next_total;
+        }
+        if next_total != total {
+            total_stable = false;
+            log::info!(
+                target: "index",
+                "createDate 补齐：总数从 {total} 变为 {next_total}（page={page}），重新计算末页"
+            );
+            total = next_total;
+            total_pages = last_page(total);
+        }
+    }
+    if result.items.is_empty() {
+        let reason = user_err("index.createDateEmptyPage", json!({ "page": page }));
+        record_create_date_failure(app, page, &reason);
+        return Err(reason);
+    }
+    if total_pages <= 0 {
+        total_pages = 1;
+    }
+    let batch_size = result.items.len();
+    let summaries = result.items.clone();
+    let count = {
+        let mut guard = ensure_loaded(app)?;
+        let mem = guard.as_mut().ok_or_else(|| user_err("index.notReady", json!({})))?;
+        apply_create_date_page(&mut mem.store, &summaries)
+    };
+    record_create_date_page(app, page, total_pages, start_total, count)?;
+    flush(app);
+    cache_create_date_page(app, page, &result);
+    log::info!(
+        target: "index",
+        "createDate 补齐第 {page}/{total_pages} 页：处理 {}，写入 {}，已有 {}，缺失 {}，非法 {}",
+        count.processed,
+        count.written,
+        count.already,
+        count.missing,
+        count.invalid
+    );
+    emit_progress(app);
+
+    let has_more = page < total_pages;
+    if !has_more {
+        finish_create_date_backfill(app, total_stable);
+    }
+    Ok(CreateDateBatchResult {
+        status: status_for_app(app),
+        page,
+        total_pages,
+        items: create_date_page_items(app, &summaries),
+        has_more,
+        batch_size,
+        total,
+    })
+}
+
+fn begin_create_date_batch(app: &tauri::AppHandle) -> Result<(), String> {
+    if !is_enabled(app) {
+        return Err(user_err("index.disabledByUser", json!({})));
+    }
+    {
+        let Some(rt) = try_lock_runtime_bounded() else {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        };
+        if rt.backfill_running {
+            return Err(user_err("index.createDateBusy", json!({})));
+        }
+        // 主同步 / 详情静默补齐占用同一通道时，用通用“索引正忙”提示（不新增文案）
+        if rt.syncing || rt.detail_running {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        }
+    }
+    clear_create_date_backfill_pause();
+    {
+        let Some(mut rt) = try_lock_runtime_bounded() else {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        };
+        rt.backfill_running = true;
+        rt.backfill_message = user_err("index.createDateRunning", json!({}));
+    }
+    Ok(())
+}
+
+fn end_create_date_batch(app: &tauri::AppHandle) {
+    {
+        let mut rt = lock_runtime();
+        rt.backfill_running = false;
+        rt.backfill_message.clear();
+    }
+    emit_progress(app);
+}
+
+/// 供新批次命令直接等待：调用方负责 `spawn_blocking`。
+pub fn run_create_date_batch(app: &tauri::AppHandle) -> Result<CreateDateBatchResult, String> {
+    begin_create_date_batch(app)?;
+    let mut result = run_create_date_batch_inner(app);
+    end_create_date_batch(app);
+    if let Ok(batch) = result.as_mut() {
+        // inner 里 `status_for_app` 读到的 running 还是 true；结束后回读一次，
+        // 前端拿到的批次状态必须与“本批已停止”一致。
+        batch.status = status_for_app(app);
+    }
+    result
+}
+
+pub fn start_create_date_backfill(app: &tauri::AppHandle) -> Result<IndexStatus, String> {
+    begin_create_date_batch(app)?;
+    let app_for_thread = app.clone();
+    let app_for_status = app.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = run_create_date_batch_inner(&app_for_thread) {
+            log::warn!(target: "index", "createDate 补齐停止：{err}");
+        }
+        end_create_date_batch(&app_for_thread);
+    });
+    Ok(status_for_app(&app_for_status))
+}
+
+pub fn pause_create_date_backfill(app: &tauri::AppHandle) -> IndexStatus {
+    request_create_date_backfill_pause();
+    status_for_app(app)
+}
+
+/// 请求暂停详情预缓存：当前这一条写完即收手，已写入的条目全部保留。
+pub fn pause_detail_backfill(app: &tauri::AppHandle) -> IndexStatus {
+    request_detail_backfill_pause();
+    status_for_app(app)
+}
+
+// ---------------- 详情后台静默补齐 ----------------
+
+/// 单轮预算：一次最多补这么多条，其余留到下一轮（绝不无限跑）
+const DETAIL_BACKFILL_MAX_PER_RUN: usize = 120;
+/// 两条详情请求之间的固定间隔：与 `/Find` 一样宁慢勿封
+const DETAIL_BACKFILL_GAP_MS: u64 = 300;
+/// 落盘节流：整份 `online_index.json` 计入详情后会明显变大，
+/// 每写一条就整份重写会把磁盘吃满；这里每 N 条落一次盘，收尾再强制落盘。
+const DETAIL_FLUSH_EVERY: usize = 20;
+/// 单条详情入库上限：异常超长负载不写索引，只记「已尝试」避免反复重试
+const DETAIL_MAX_BYTES: usize = 96 * 1024;
+
+/// 从 `/Detail` 回包里取 `createDate`（字符串 + 毫秒），统一走 `parse_create_date_ms`。
+///
+/// 详情接口顶层 `createDate` 与 `/Find` 同格式（`2025-08-12T14:16:47.227`），
+/// 所以不需要另写一套时间解析；空值 / 非法值一律 None，绝不伪造时间。
+fn create_date_from_detail(detail: &Value) -> Option<(String, i64)> {
+    let raw = pick_str(detail, &["createDate"])?;
+    let raw = raw.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let ms = parse_create_date_ms(&raw)?;
+    Some((raw, ms))
+}
+
+/// 从 `/Detail` 回包里取 `createDate`，补齐索引条目的发布时间。
+///
+/// 只在条目**还没有**可用 `create_date_ms` 时写入：createDate 是稳定元数据，
+/// 已有有效值不被覆盖（与 `upsert_items` 的「保留旧值」规则一致）。
+/// 写入时 `create_date` 与 `create_date_ms` 来自同一个字符串，保证两者自洽。
+fn fill_create_date_from_detail(item: &mut IndexItem, detail: &Value) -> bool {
+    if item.create_date_ms.is_some() {
+        return false;
+    }
+    let Some((raw, ms)) = create_date_from_detail(detail) else {
+        return false;
+    };
+    item.create_date = Some(raw);
+    item.create_date_ms = Some(ms);
+    true
+}
+
+/// 载入索引时顺便回填：**已经存了详情**但还缺 date 的条目直接从 `detail` 里取，
+/// 不额外发任何请求（历史上详情补齐只写 detail、不写 createDate）。
+fn hydrate_create_dates_from_details(store: &mut Store) -> usize {
+    let mut filled = 0usize;
+    for item in store.items.values_mut() {
+        if item.create_date_ms.is_some() {
+            continue;
+        }
+        let Some(detail) = item.detail.as_ref() else { continue };
+        let Some((raw, ms)) = create_date_from_detail(detail) else {
+            continue;
+        };
+        item.create_date = Some(raw);
+        item.create_date_ms = Some(ms);
+        filled += 1;
+    }
+    filled
+}
+
+/// 挑下一条待补详情的 modId：骨架完整、**从未尝试过**，**最近刚入库的优先**。
+///
+/// 排序键 `(first_seen_ms, installs)` 降序：
+/// - `first_seen_ms` 是「首次被收录进索引」的时间（更新已有条目时保留原值），
+///   所以主索引同步 / `/Find` 新入库的 Mod 天然排在队首，进索引后立刻能拿到详情；
+/// - `installs` 只做同毫秒兜底，避免同一批入库时 `HashMap` 迭代顺序随机导致挑选不稳定。
+fn pick_detail_candidate(
+    store: &Store,
+    skip: &std::collections::HashSet<i64>,
+) -> Option<i64> {
+    store
+        .items
+        .values()
+        .filter(|item| item.detail.is_none() && item.detail_fetched_at.is_none())
+        .filter(|item| !skip.contains(&item.mod_id))
+        .max_by_key(|item| (item.first_seen_ms, item.installs))
+        .map(|item| item.mod_id)
+}
+
+/// 读索引里已补齐的详情（详情面板秒开用）：没有返回 None，**绝不发网络**。
+pub fn detail_for_app(app: &tauri::AppHandle, mod_id: i64) -> Option<Value> {
+    if mod_id <= 0 {
+        return None;
+    }
+    // 开关关闭时连索引文件都不读（`ensure_loaded` 会把整份 JSON 解析进内存）
+    if !is_enabled(app) {
+        return None;
+    }
+    let guard = ensure_loaded(app).ok()?;
+    let mem = guard.as_ref()?;
+    mem.store
+        .items
+        .get(&mod_id.to_string())
+        .and_then(|item| item.detail.clone())
+}
+
+/// 详情回包写回索引（`online_detail` 成功后调用）。
+/// 只更新**索引里已存在**的条目：不为陌生 modId 凭空插入一条没有 createDate 的骨架。
+pub fn remember_detail(app: &tauri::AppHandle, mod_id: i64, value: &Value) -> bool {
+    if mod_id <= 0 || value.is_null() || !is_enabled(app) {
+        return false;
+    }
+    let stored = {
+        let Ok(mut guard) = ensure_loaded(app) else { return false };
+        let Some(mem) = guard.as_mut() else { return false };
+        match mem.store.items.get_mut(&mod_id.to_string()) {
+            Some(item) => {
+                // 用户手动打开详情同样顺手补发布时间（与详情补齐同一套规则）
+                fill_create_date_from_detail(item, value);
+                item.detail = Some(value.clone());
+                item.detail_fetched_at = Some(now_ms());
+                mem.dirty = true;
+                true
+            }
+            None => false,
+        }
+    };
+    if stored {
+        // flush 内部会自己拿 MEM 锁：必须在上面那段作用域结束后再落盘
+        flush(app);
+    }
+    stored
+}
+
+/// 详情补齐主流程：一条一条取，互不重叠地写回索引。
+///
+/// 停止条件：预算用尽 / 无候选 / 索引开关被关 / 会话取消 / 401、429、网络类错误。
+/// 任何失败都不写 `detail_fetched_at`（除超长负载），下次启动会重试同一条。
+pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<usize, String> {
+    if !is_enabled(app) {
+        return Err(user_err("index.disabledByUser", json!({})));
+    }
+    if crate::online::session::current_cookie_header(app).is_err() {
+        return Err(user_err("index.needLogin", json!({})));
+    }
+    let client = api_client(app, false).map_err(|err| err.message)?;
+    let mut written = 0usize;
+    let mut since_flush = 0usize;
+    // 本轮已尝试过的 modId：失败页 / 条目消失都不会把循环卡在同一条上
+    let mut tried: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    while written < DETAIL_BACKFILL_MAX_PER_RUN {
+        if !is_enabled(app) || crate::online::session::is_sync_cancelled() {
+            break;
+        }
+        // 用户点了「暂停」：当前这一条写完就收手，断点由 detail_fetched_at 自然承担
+        if is_detail_backfill_pause_requested() {
+            break;
+        }
+        // 候选只在极短的锁窗口里取：MEM 锁绝不跨网络请求
+        let next_id = {
+            let Ok(guard) = ensure_loaded(app) else { break };
+            let Some(mem) = guard.as_ref() else { break };
+            pick_detail_candidate(&mem.store, &tried)
+        };
+        let Some(mod_id) = next_id else { break };
+        tried.insert(mod_id);
+
+        match client.detail(mod_id) {
+            Ok(value) => {
+                let bytes = serde_json::to_vec(&value).map(|buf| buf.len()).unwrap_or(0);
+                let too_big = bytes > DETAIL_MAX_BYTES || value.is_null();
+                let stored = {
+                    let Ok(mut guard) = ensure_loaded(app) else { break };
+                    let Some(mem) = guard.as_mut() else { break };
+                    match mem.store.items.get_mut(&mod_id.to_string()) {
+                        Some(item) => {
+                            if !too_big {
+                                // 详情里带 createDate：顺手补发布时间，省掉一轮独立的 createDate 补齐
+                                fill_create_date_from_detail(item, &value);
+                                item.detail = Some(value);
+                            }
+                            // 无论是否入库都记尝试时间：超长 / 空负载不再反复重试
+                            item.detail_fetched_at = Some(now_ms());
+                            mem.dirty = true;
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if stored {
+                    written += 1;
+                    since_flush += 1;
+                }
+                if since_flush >= DETAIL_FLUSH_EVERY {
+                    since_flush = 0;
+                    flush(app);
+                }
+            }
+            Err(err) => {
+                // 404 = 该 Mod 已下架 / 失效：记一次「跳过」，标记为已尝试后继续下一条。
+                // 既不让一个失效条目把整轮补齐拖停，也不在后续轮次反复请求它。
+                if err.kind == "not_found" || err.status == Some(404) {
+                    let marked = {
+                        let Ok(mut guard) = ensure_loaded(app) else { break };
+                        let Some(mem) = guard.as_mut() else { break };
+                        let mut marked = false;
+                        if let Some(item) = mem.store.items.get_mut(&mod_id.to_string()) {
+                            item.detail_fetched_at = Some(now_ms());
+                            marked = true;
+                        }
+                        if marked {
+                            mem.dirty = true;
+                        }
+                        marked
+                    };
+                    if marked {
+                        let mut rt = lock_runtime();
+                        rt.detail_skipped = rt.detail_skipped.saturating_add(1);
+                    }
+                    log::info!(target: "index", "详情补齐跳过已下架条目（modId={mod_id}）");
+                    // 与正常条目保持同样的间隔，别把 404 变成突发请求
+                    std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
+                    continue;
+                }
+                // 401 / 429 / 网络类一律立即停手：本轮不再发任何请求，保留已写入的部分
+                log::warn!(
+                    target: "index",
+                    "详情补齐停止（modId={mod_id}，kind={}，status={:?}）：{}",
+                    err.kind,
+                    err.status,
+                    err.message
+                );
+                flush(app);
+                return if written > 0 { Ok(written) } else { Err(err.message) };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
+    }
+    flush(app);
+    Ok(written)
+}
+
+/// 启动详情静默补齐：与主索引同步 / createDate 补齐互斥，后台线程跑完自动收尾。
+/// 复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
+pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
+    if !is_enabled(app) {
+        return Err(user_err("index.disabledByUser", json!({})));
+    }
+    {
+        let Some(rt) = try_lock_runtime_bounded() else {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        };
+        if rt.syncing || rt.backfill_running || rt.detail_running {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        }
+    }
+    {
+        let Some(mut rt) = try_lock_runtime_bounded() else {
+            return Err(user_err("index.alreadyRunning", json!({})));
+        };
+        rt.detail_running = true;
+        // 新一轮开始：跳过计数清零，避免上一轮的警告残留
+        rt.detail_skipped = 0;
+    }
+    // 新一轮开始前清掉上一轮的暂停标记
+    clear_detail_backfill_pause();
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        match run_detail_backfill_inner(&handle) {
+            Ok(count) => {
+                log::info!(target: "index", "详情补齐本轮完成：写入 {count} 条");
+            }
+            Err(err) => {
+                log::info!(target: "index", "详情补齐本轮未执行：{err}");
+            }
+        }
+        {
+            let mut rt = lock_runtime();
+            rt.detail_running = false;
+        }
+    });
+    Ok(true)
 }
 
 /// 批量标题翻译的候选：索引里的全部条目，**热门优先**（订阅数降序）。
@@ -2243,6 +3420,18 @@ pub fn search_for_app(
     result.total_count = snap.total;
     result.index_done = snap.done;
     result.index_pending = !snap.done || (snap.total > 0 && (snap.items as i64) < snap.total);
+    {
+        let guard = ensure_loaded(app).ok();
+        if let Some(store) = guard.as_ref().and_then(|g| g.as_ref()).map(|m| &m.store) {
+            result.create_date_coverage = store
+                .items
+                .values()
+                .filter(|item| item.create_date_ms.is_some() && item.create_date.is_some())
+                .count();
+            result.create_date_backfill_complete = store.create_date_backfill.verified;
+            result.create_date_backfill_running = lock_runtime().backfill_running;
+        }
+    }
 
     // 缓存池：online_cache.json 里全部已见过的条目（已去重、按订阅数降序）。
     // 必须在拿索引锁之前读，避免两个模块的锁交叉。
@@ -2389,30 +3578,131 @@ pub fn search_for_app(
                     continue;
                 }
                 let Some(item) = mem.store.items.get(&hit.mod_id.to_string()) else { continue };
-                result.items.push(SearchItem {
-                    mod_id: item.mod_id,
-                    title: item.title.clone(),
-                    creator: Some(item.creator.clone()).filter(|text| !text.trim().is_empty()),
-                    thumbnail: Some(item.thumbnail.clone()).filter(|text| !text.trim().is_empty()),
-                    installs: Some(item.installs).filter(|value| *value > 0),
-                    installs_truncated: false,
-                    rating: item.rating,
-                    mod_status: None,
-                    user_installed: false,
-                    user_downloaded: false,
-                    update_available: false,
-                    game_title_id: Some(GAME_AOE2DE),
-                    tag_ids: item.tag_ids.clone(),
-                    tag_names: item.tag_names.clone(),
-                    file_size: None,
-                    raw: Value::Object(Map::new()),
-                    zh_title: hit.zh_title.clone(),
-                    matched_by: hit.matched_by.to_string(),
-                });
+                result.items.push(search_item_from_index_item(
+                    item,
+                    hit.zh_title.clone(),
+                    hit.matched_by,
+                ));
             }
         }
     }
     result
+}
+
+/// 最早发布本地列表：只读 `online_index`，按有效 `createDate` 排序分页。
+///
+/// **绝不发网络请求**，也不回退到 `firstSeenMs` / `lastUpdate`：
+/// - 只纳入 `create_date` 与 `create_date_ms` 都有效的条目；
+/// - 缺字段的条目不会混进有效排序，前端通过覆盖率单独提示；
+/// - 同一时间的次级键固定为 modId，保证翻页顺序稳定。
+pub fn list_by_create_date_for_app(
+    app: &tauri::AppHandle,
+    query: &str,
+    offset: i64,
+    limit: i64,
+    order: &str,
+    tag: Option<i64>,
+    lang: &str,
+) -> SearchResult {
+    let offset = offset.max(0);
+    let limit = limit.clamp(1, SEARCH_LIMIT_MAX);
+    let query_has_cjk = has_cjk(query);
+    let term = normalize_term(query);
+    let mut result = SearchResult {
+        query: query.trim().to_string(),
+        offset,
+        limit,
+        has_cjk: query_has_cjk,
+        lang: lang.to_string(),
+        ..SearchResult::default()
+    };
+
+    let titles = crate::translator::search_titles(app, lang);
+    let Ok(guard) = ensure_loaded(app) else { return result };
+    let Some(mem) = guard.as_ref() else { return result };
+    let store = &mem.store;
+
+    result.indexed = store.items.len();
+    result.total_count = store.total_count;
+    result.index_done = store.done;
+    result.index_pending = !store.done || (store.total_count > 0 && (store.items.len() as i64) < store.total_count);
+    result.create_date_coverage = store
+        .items
+        .values()
+        .filter(|item| item.create_date_ms.is_some() && item.create_date.is_some())
+        .count();
+    result.create_date_backfill_complete = store.create_date_backfill.verified;
+    result.create_date_backfill_running = lock_runtime().backfill_running;
+
+    let mut hits: Vec<&IndexItem> = store
+        .items
+        .values()
+        .filter(|item| item.create_date_ms.is_some() && item.create_date.is_some())
+        .filter(|item| tag.map(|id| item.tag_ids.contains(&id)).unwrap_or(true))
+        .filter(|item| {
+            if term.is_empty() {
+                return true;
+            }
+            let zh = titles.get(&item.mod_id).map(|s| s.as_str()).unwrap_or("");
+            contains_fold(&item.title, &term)
+                || contains_fold(&item.creator, &term)
+                || contains_fold(zh, &term)
+                || item.tag_names.iter().any(|name| contains_fold(name, &term))
+                || item.mod_id.to_string().contains(&term)
+        })
+        .collect();
+
+    let descending = order.eq_ignore_ascii_case("DESC");
+    hits.sort_by(|a, b| {
+        let date_cmp = a.create_date_ms.unwrap_or(0).cmp(&b.create_date_ms.unwrap_or(0));
+        let date_cmp = if descending { date_cmp.reverse() } else { date_cmp };
+        date_cmp.then_with(|| a.mod_id.cmp(&b.mod_id))
+    });
+    result.total = hits.len();
+
+    let start = offset as usize;
+    if start < hits.len() {
+        let end = (start + limit as usize).min(hits.len());
+        for item in &hits[start..end] {
+            result.items.push(search_item_from_index_item(
+                item,
+                titles.get(&item.mod_id).cloned(),
+                if term.is_empty() { "createDate" } else { "title" },
+            ));
+        }
+    }
+    result
+}
+
+/// 索引条目 → 搜索结果行：作者 / 更新时间 / 体积全部直取索引已有值，
+/// 前端卡片与详情页无需再为这三项发一次详情请求。
+fn search_item_from_index_item(
+    item: &IndexItem,
+    zh_title: Option<String>,
+    matched_by: &str,
+) -> SearchItem {
+    SearchItem {
+        mod_id: item.mod_id,
+        title: item.title.clone(),
+        creator: Some(item.creator.clone()).filter(|text| !text.trim().is_empty()),
+        last_update: Some(item.last_update.clone()).filter(|text| !text.trim().is_empty()),
+        create_date: item.create_date.clone(),
+        thumbnail: Some(item.thumbnail.clone()).filter(|text| !text.trim().is_empty()),
+        installs: Some(item.installs).filter(|value| *value > 0),
+        installs_truncated: false,
+        rating: item.rating,
+        mod_status: None,
+        user_installed: false,
+        user_downloaded: false,
+        update_available: false,
+        game_title_id: Some(GAME_AOE2DE),
+        tag_ids: item.tag_ids.clone(),
+        tag_names: item.tag_names.clone(),
+        file_size: item.file_size,
+        raw: Value::Object(Map::new()),
+        zh_title,
+        matched_by: matched_by.to_string(),
+    }
 }
 
 /// 缓存池条目的分类名是否命中
@@ -2457,6 +3747,10 @@ fn cache_search_item(value: &Value, zh_title: Option<String>, matched_by: &str) 
         mod_id: value.get("modId").and_then(|v| v.as_i64()).unwrap_or(0),
         title: text("title").unwrap_or_default(),
         creator: text("creator"),
+        // 缓存池落盘时已剥离 raw，列表项本身不带更新时间：保持 None，
+        // 由索引命中（search_item_from_index_item）或后续详情回包补齐。
+        last_update: None,
+        create_date: text("createDate"),
         thumbnail: text("thumbnail"),
         installs: value.get("installs").and_then(|v| v.as_i64()),
         installs_truncated: value
@@ -2539,6 +3833,7 @@ mod tests {
             tag_ids: Vec::new(),
             tag_names: Vec::new(),
             file_size: None,
+            create_date: None,
             raw: Value::Null,
         }
     }
@@ -2554,6 +3849,167 @@ mod tests {
         assert_eq!(last_page(41323), 827);
         assert_eq!(last_page(50), 1);
         assert_eq!(last_page(0), i64::MAX);
+    }
+
+    #[test]
+    fn create_date_parser_accepts_official_format_and_rejects_garbage() {
+        assert!(parse_create_date_ms("2025-08-12T14:16:47.227").is_some());
+        assert!(parse_create_date_ms("2019-11-13T15:41:40.067").is_some());
+        assert!(parse_create_date_ms("2025-08-12T14:16:47.9").is_some());
+        assert_eq!(parse_create_date_ms("2025-08-12T14:16:47.227Z"), None);
+        assert_eq!(parse_create_date_ms(""), None);
+        assert_eq!(parse_create_date_ms("not-a-date"), None);
+        assert_eq!(parse_create_date_ms("2025-02-30T10:00:00.000"), None);
+    }
+
+    #[test]
+    fn create_date_is_extracted_from_raw_find_item_and_is_not_last_update() {
+        let raw = json!({
+            "modId": 409484,
+            "modName": "Legacy ES Maps",
+            "createDate": "2025-08-12T14:16:47.227",
+            "lastUpdate": "2025-08-13T14:31:28.84"
+        });
+        let summary = OnlineModSummary::from_value(&raw).expect("summary");
+        let item = index_item_from(&summary);
+        assert_eq!(item.create_date.as_deref(), Some("2025-08-12T14:16:47.227"));
+        assert!(item.create_date_ms.is_some());
+        assert_eq!(item.last_update, "2025-08-13T14:31:28.84");
+        assert_ne!(item.create_date.as_deref(), Some(item.last_update.as_str()));
+    }
+
+    #[test]
+    fn create_date_missing_and_invalid_are_none_without_fabrication() {
+        let mut raw = json!({ "modId": 7, "modName": "No date" });
+        let missing = OnlineModSummary::from_value(&raw).expect("summary");
+        let item = index_item_from(&missing);
+        assert!(item.create_date.is_none());
+        assert!(item.create_date_ms.is_none());
+
+        raw["createDate"] = json!("bad-date");
+        let invalid = OnlineModSummary::from_value(&raw).expect("summary");
+        let item = index_item_from(&invalid);
+        assert_eq!(item.create_date.as_deref(), Some("bad-date"));
+        assert!(item.create_date_ms.is_none());
+    }
+
+    #[test]
+    fn create_date_upsert_preserves_existing_valid_value() {
+        let mut store = Store::default();
+        let mut old = summary(11, "Old");
+        old.create_date = Some("2024-01-01T00:00:00.000".to_string());
+        let old_item = index_item_from(&old);
+        store.items.insert("11".to_string(), old_item);
+        let before = store.items.get("11").unwrap().create_date.clone();
+
+        let mut next = summary(11, "Old");
+        next.create_date = None;
+        apply_create_date_page(&mut store, &[next]);
+        assert_eq!(store.items.get("11").unwrap().create_date, before);
+
+        let mut invalid = summary(11, "Old");
+        invalid.create_date = Some("bad".to_string());
+        apply_create_date_page(&mut store, &[invalid]);
+        assert_eq!(store.items.get("11").unwrap().create_date, before);
+    }
+
+    #[test]
+    fn create_date_upsert_does_not_overwrite_valid_with_malformed() {
+        let mut store = Store::default();
+        let mut old = summary(31, "Old");
+        old.create_date = Some("2024-01-01T00:00:00.000".to_string());
+        store.items.insert("31".to_string(), index_item_from(&old));
+
+        let mut invalid = summary(31, "Old");
+        invalid.create_date = Some("2024-02-30T00:00:00.000".to_string());
+        upsert_items(&mut store, &[invalid]);
+        let item = store.items.get("31").unwrap();
+        assert_eq!(item.create_date.as_deref(), Some("2024-01-01T00:00:00.000"));
+        assert!(item.create_date_ms.is_some(), "非法新值不得清空旧的有效毫秒值");
+    }
+
+    #[test]
+    fn create_date_backfill_writes_only_missing_dates() {
+        let mut store = Store::default();
+        let mut existing = summary(21, "Existing");
+        existing.create_date = Some("2020-01-01T00:00:00.000".to_string());
+        store.items.insert("21".to_string(), index_item_from(&existing));
+
+        let mut new_item = summary(22, "New");
+        new_item.create_date = Some("2025-01-01T00:00:00.000".to_string());
+        let count = apply_create_date_page(&mut store, &[existing.clone(), new_item]);
+        assert_eq!(count.processed, 2);
+        assert_eq!(count.written, 1);
+        assert_eq!(count.already, 1);
+        assert_eq!(store.items.len(), 2);
+        assert!(store.items.get("22").unwrap().create_date_ms.is_some());
+    }
+
+    #[test]
+    fn create_date_backfill_advances_across_pages_and_resumes() {
+        let mut state = CreateDateBackfill::default();
+        advance_create_date_page(
+            &mut state,
+            1,
+            3,
+            120,
+            CreateDateApplyCount { processed: 50, written: 45, already: 3, missing: 2, invalid: 0 },
+        );
+        assert_eq!(state.cursor, 2, "成功后游标必须指向下一页");
+        assert_eq!(state.total_pages, 3);
+        assert_eq!(state.processed, 50);
+        assert_eq!(state.valid_written, 45);
+        assert_eq!(state.already_present, 3);
+
+        advance_create_date_page(
+            &mut state,
+            2,
+            3,
+            120,
+            CreateDateApplyCount { processed: 50, written: 40, already: 8, missing: 1, invalid: 1 },
+        );
+        assert_eq!(state.cursor, 3);
+        assert_eq!(state.processed, 100, "多页统计必须累加");
+        assert_eq!(state.valid_written, 85);
+
+        // 模拟中断后重启：持久化 cursor=3，从第 3 页继续，不重置前两页统计
+        let resumed = state.cursor;
+        assert_eq!(resumed, 3);
+    }
+
+    #[test]
+    fn create_date_resume_restarts_when_last_run_was_unverified() {
+        assert_eq!(create_date_start_page(5, 3, false), 1);
+        assert_eq!(create_date_start_page(5, 3, true), 5);
+        assert_eq!(create_date_start_page(2, 3, false), 2);
+        assert_eq!(create_date_start_page(0, 3, false), 1);
+    }
+
+    #[test]
+    fn create_date_backfill_failure_keeps_cursor_before_page() {
+        let mut state = CreateDateBackfill::default();
+        advance_create_date_page(
+            &mut state,
+            1,
+            3,
+            120,
+            CreateDateApplyCount { processed: 50, written: 50, already: 0, missing: 0, invalid: 0 },
+        );
+        // 失败页不调用 advance：cursor 仍停在第 2 页，重试会重拉同一页
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn create_date_store_defaults_keep_old_index_compatible() {
+        let store: Store = serde_json::from_value(json!({
+            "version": CURRENT_VERSION,
+            "items": {
+                "1": { "modId": 1, "title": "Legacy" }
+            }
+        }))
+        .expect("old store");
+        assert_eq!(store.create_date_backfill.cursor, 1);
+        assert!(store.items.get("1").unwrap().create_date.is_none());
     }
 
     #[test]
@@ -2739,5 +4195,276 @@ mod tests {
             total: 0,
             exhausted: false,
         }
+    }
+
+    // ---------------- 第八十四轮：索引固定元数据（作者 / 更新时间 / 体积） ----------------
+
+    fn summary_with_meta(
+        id: i64,
+        title: &str,
+        creator: Option<&str>,
+        last_update: Option<&str>,
+        file_size: Option<i64>,
+    ) -> OnlineModSummary {
+        let mut raw = serde_json::Map::new();
+        if let Some(text) = last_update {
+            raw.insert("lastUpdate".to_string(), Value::String(text.to_string()));
+        }
+        OnlineModSummary {
+            mod_id: id,
+            title: title.to_string(),
+            creator: creator.map(|text| text.to_string()),
+            thumbnail: None,
+            installs: Some(7),
+            installs_truncated: false,
+            rating: Some(4.5),
+            mod_status: None,
+            user_installed: false,
+            user_downloaded: false,
+            update_available: false,
+            game_title_id: Some(GAME_AOE2DE),
+            tag_ids: vec![15],
+            tag_names: vec!["Random Maps".to_string()],
+            file_size,
+            create_date: None,
+            raw: if raw.is_empty() { Value::Null } else { Value::Object(raw) },
+        }
+    }
+
+    #[test]
+    fn index_item_carries_author_update_time_and_file_size() {
+        let item = index_item_from(&summary_with_meta(
+            1001,
+            "38k_B-Mangrove",
+            Some("Myk38k"),
+            Some("2019-11-16T16:15:11.673"),
+            Some(2_048),
+        ));
+        assert_eq!(item.mod_id, 1001);
+        assert_eq!(item.title, "38k_B-Mangrove");
+        assert_eq!(item.creator, "Myk38k");
+        assert_eq!(item.last_update, "2019-11-16T16:15:11.673");
+        assert_eq!(item.file_size, Some(2_048));
+        assert!(item.first_seen_ms > 0);
+    }
+
+    #[test]
+    fn index_item_tolerates_missing_author_date_and_size() {
+        // 列表缺作者 / 缺时间 / 体积为 0（服务端占位）时不得 panic、不得伪造值
+        let item = index_item_from(&summary_with_meta(2002, "Bare Mod", None, None, Some(0)));
+        assert_eq!(item.creator, "");
+        assert_eq!(item.last_update, "");
+        assert_eq!(item.file_size, None, "0 字节不得当作真实体积");
+    }
+
+    #[test]
+    fn upsert_refreshes_last_update_and_keeps_first_seen() {
+        let mut store = Store::default();
+        upsert_items(
+            &mut store,
+            &[summary_with_meta(
+                1001,
+                "Mod A",
+                Some("old author"),
+                Some("2019-11-16T16:15:11.673"),
+                Some(1_024),
+            )],
+        );
+        let first_seen = store.items.get("1001").unwrap().first_seen_ms;
+
+        upsert_items(
+            &mut store,
+            &[summary_with_meta(
+                1001,
+                "Mod A",
+                Some("new author"),
+                Some("2026-11-25T10:00:00"),
+                Some(2_048),
+            )],
+        );
+        let item = store.items.get("1001").unwrap();
+        assert_eq!(item.last_update, "2026-11-25T10:00:00", "更新时间必须随同步刷新");
+        assert_eq!(item.creator, "new author");
+        assert_eq!(item.file_size, Some(2_048));
+        assert_eq!(item.first_seen_ms, first_seen, "首次收录时间不因更新而丢失");
+    }
+
+    #[test]
+    fn search_item_projects_index_metadata() {
+        let item = index_item_from(&summary_with_meta(
+            1001,
+            "38k_B-Mangrove",
+            Some("Myk38k"),
+            Some("2019-11-16T16:15:11.673"),
+            Some(2_048),
+        ));
+        let hit = search_item_from_index_item(&item, None, "creator");
+        assert_eq!(hit.mod_id, 1001);
+        assert_eq!(hit.title, "38k_B-Mangrove");
+        assert_eq!(hit.creator.as_deref(), Some("Myk38k"));
+        assert_eq!(hit.last_update.as_deref(), Some("2019-11-16T16:15:11.673"));
+        assert_eq!(hit.file_size, Some(2_048));
+        assert!(hit.raw.as_object().map(|map| map.is_empty()).unwrap_or(false));
+
+        // 空作者 / 空时间在结果里必须是 None，不能返回空串冒充数据
+        let bare = index_item_from(&summary_with_meta(2002, "Bare Mod", None, None, None));
+        let hit = search_item_from_index_item(&bare, None, "title");
+        assert_eq!(hit.creator, None);
+        assert_eq!(hit.last_update, None);
+        assert_eq!(hit.file_size, None);
+    }
+
+    fn temp_index_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aoe2mm-index-{tag}-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ))
+    }
+
+    #[test]
+    fn legacy_index_without_new_fields_loads_and_keeps_items() {
+        // 模拟升级前的 v2 索引文件：条目没有 fileSize 字段，读盘后不得整份丢弃
+        let mut store = Store::default();
+        upsert_items(&mut store, &[summary(1, "Legacy")]);
+        let mut value = serde_json::to_value(&store).expect("索引应可序列化");
+        for item in value["items"].as_object_mut().expect("items 是对象").values_mut() {
+            item.as_object_mut().expect("条目是对象").remove("fileSize");
+        }
+        let path = temp_index_path("legacy");
+        std::fs::write(&path, serde_json::to_vec(&value).expect("值应可序列化")).expect("写入临时索引");
+
+        let loaded = read_store(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.version, CURRENT_VERSION, "旧文件版本一致，不得触发重建");
+        assert_eq!(loaded.items.len(), 1, "旧条目必须保留");
+        let item = loaded.items.get("1").expect("旧条目应可读取");
+        assert_eq!(item.file_size, None, "缺字段按 None 处理");
+        assert_eq!(item.last_update, "");
+        assert_eq!(item.creator, "tester");
+    }
+
+    #[test]
+    fn missing_author_and_date_do_not_drop_index_entry() {
+        // 缺作者 / 缺更新时间属于正常数据，不是坏条目：读盘后必须仍在索引里（仍可被搜到）
+        let mut store = Store::default();
+        upsert_items(&mut store, &[summary_with_meta(3003, "No Meta Mod", None, None, None)]);
+        let path = temp_index_path("nometa");
+        std::fs::write(&path, serde_json::to_vec(&store).expect("值应可序列化")).expect("写入临时索引");
+
+        let loaded = read_store(&path);
+        let _ = std::fs::remove_file(&path);
+        let item = loaded.items.get("3003").expect("缺作者/时间的条目不得被剔除");
+        assert_eq!(item.creator, "");
+        assert_eq!(item.last_update, "");
+    }
+
+    #[test]
+    fn detail_candidate_prefers_newest_first_seen() {
+        let mut store = Store::default();
+        // 老条目：订阅数极高，但入库很早
+        upsert_items(&mut store, &[summary_with_meta(1001, "Old Popular", None, None, None)]);
+        {
+            let item = store.items.get_mut("1001").expect("老条目应存在");
+            item.first_seen_ms = 1_000;
+            item.installs = 90_000;
+        }
+        // 新条目：订阅数很低，但刚刚入库（模拟 /Find 新增）
+        upsert_items(&mut store, &[summary_with_meta(2002, "Fresh Mod", None, None, None)]);
+        {
+            let item = store.items.get_mut("2002").expect("新条目应存在");
+            item.first_seen_ms = 9_000;
+            item.installs = 3;
+        }
+
+        let skip = std::collections::HashSet::new();
+        assert_eq!(
+            pick_detail_candidate(&store, &skip),
+            Some(2002),
+            "新入库的 Mod 必须先抓详情，而不是先抓订阅数最高的老条目"
+        );
+
+        // 已经抓过（detail_fetched_at 非空）的条目不再入选，自动退回下一条
+        {
+            let item = store.items.get_mut("2002").expect("新条目应存在");
+            item.detail_fetched_at = Some(1);
+        }
+        assert_eq!(pick_detail_candidate(&store, &skip), Some(1001));
+
+        // 本轮已尝试过的条目（skip）不会被反复挑中
+        let mut skip = std::collections::HashSet::new();
+        skip.insert(1001);
+        assert_eq!(pick_detail_candidate(&store, &skip), None);
+    }
+
+    #[test]
+    fn detail_payload_fills_create_date_only_when_missing() {
+        // 列表里没给 createDate 的条目：详情回包补上，字符串与毫秒同源
+        let mut store = Store::default();
+        upsert_items(&mut store, &[summary_with_meta(3003, "No Date", None, None, None)]);
+        let detail = json!({
+            "modId": 3003,
+            "modName": "No Date",
+            "createDate": "2025-08-12T14:16:47.227",
+            "lastUpdate": "2025-08-13T14:31:28.84"
+        });
+        {
+            let item = store.items.get_mut("3003").expect("条目应存在");
+            assert!(item.create_date_ms.is_none());
+            assert!(fill_create_date_from_detail(item, &detail));
+            assert_eq!(item.create_date.as_deref(), Some("2025-08-12T14:16:47.227"));
+            assert!(item.create_date_ms.is_some());
+            // 发布时间绝不能被 lastUpdate 顶替
+            assert_ne!(item.create_date.as_deref(), Some(item.last_update.as_str()));
+        }
+
+        // 已有有效 createDate：不被详情里的新值覆盖
+        let mut store = Store::default();
+        let mut existing = summary_with_meta(4004, "Has Date", None, None, None);
+        existing.create_date = Some("2020-01-01T00:00:00.000".to_string());
+        upsert_items(&mut store, &[existing]);
+        let before = store.items.get("4004").and_then(|item| item.create_date_ms);
+        assert!(before.is_some());
+        let detail = json!({ "modId": 4004, "createDate": "2026-01-01T00:00:00.000" });
+        {
+            let item = store.items.get_mut("4004").expect("条目应存在");
+            assert!(!fill_create_date_from_detail(item, &detail));
+            assert_eq!(item.create_date.as_deref(), Some("2020-01-01T00:00:00.000"));
+            assert_eq!(item.create_date_ms, before);
+        }
+
+        // 详情没有 createDate / 值非法：保持 None，不伪造时间
+        let mut store = Store::default();
+        upsert_items(&mut store, &[summary_with_meta(5005, "Bad Date", None, None, None)]);
+        let detail = json!({ "modId": 5005, "createDate": "not-a-date" });
+        {
+            let item = store.items.get_mut("5005").expect("条目应存在");
+            assert!(!fill_create_date_from_detail(item, &detail));
+            assert!(item.create_date.is_none());
+            assert!(item.create_date_ms.is_none());
+        }
+    }
+
+    #[test]
+    fn hydrate_uses_cached_details_without_network() {
+        let mut store = Store::default();
+        upsert_items(&mut store, &[summary_with_meta(6006, "Cached Detail", None, None, None)]);
+        {
+            let item = store.items.get_mut("6006").expect("条目应存在");
+            assert!(item.create_date_ms.is_none());
+            item.detail = Some(json!({ "modId": 6006, "createDate": "2024-05-16T00:24:15.073" }));
+        }
+        // 另一条没有详情：不得凭 lastUpdate 编造 createDate
+        upsert_items(&mut store, &[summary_with_meta(7007, "No Detail", None, Some("2024-06-01T00:00:00.000"), None)]);
+
+        assert_eq!(hydrate_create_dates_from_details(&mut store), 1);
+        let cached = store.items.get("6006").expect("条目应存在");
+        assert_eq!(cached.create_date.as_deref(), Some("2024-05-16T00:24:15.073"));
+        assert!(cached.create_date_ms.is_some());
+        let bare = store.items.get("7007").expect("条目应存在");
+        assert!(bare.create_date.is_none());
+        assert!(bare.create_date_ms.is_none());
+        // 再跑一次：已补齐的不重复计数
+        assert_eq!(hydrate_create_dates_from_details(&mut store), 0);
     }
 }

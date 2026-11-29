@@ -20,6 +20,7 @@ vi.mock("../../online/service", () => ({
   installedMods: vi.fn(async () => ({
     totalCount: 1,
     isLoggedOn: true,
+    isLoggedOnKnown: true,
     items: [],
     serverMessage: null,
   })),
@@ -47,13 +48,16 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import {
   authState,
+  cancelLogin as controllerCancelLogin,
   closeLoginAfterSuccess,
   flowState,
   getState,
   handleAuthFailure,
   logout,
   manualActive,
+  sessionEpoch,
   sessionGeneration,
+  sessionInfo,
   silentActive,
   startLogin,
   startSilentReauth,
@@ -92,6 +96,7 @@ beforeEach(async () => {
   vi.mocked(installedMods).mockResolvedValue({
     totalCount: 1,
     isLoggedOn: true,
+    isLoggedOnKnown: true,
     items: [],
     serverMessage: null,
   });
@@ -205,6 +210,27 @@ describe("认证失败分类", () => {
     expect(authState.value).toBe("expired");
   });
 
+  it("认证成功从离线进入在线：推进 sessionEpoch，在线页能立即收到刷新信号", async () => {
+    const before = sessionEpoch.value;
+    await signIn();
+    expect(sessionEpoch.value).toBe(before + 1);
+  });
+
+  it("登录流程进行中的 401 不得把已认证状态降级（旧请求晚到）", async () => {
+    await signIn();
+    startLogin("manual");
+    await flushPromises();
+    expect(manualActive.value).toBe(true);
+
+    // 登录前发出、登录成功后才回包的旧请求：不能立刻把身份态打回 expired
+    handleAuthFailure({ kind: "http", message: "401", status: 401 });
+    expect(authState.value).toBe("authenticated");
+    expect(manualActive.value).toBe(true);
+
+    controllerCancelLogin("test-cleanup");
+    await flushPromises();
+  });
+
   it("网络故障 → networkUnreachable，不得降级成 anonymous", async () => {
     await signIn();
     isNetworkFailureMock.mockReturnValue(true);
@@ -220,6 +246,86 @@ describe("认证失败分类", () => {
   });
 });
 
+describe("服务端登录态信号", () => {
+  it("仅本地有 Cookie、官方 isLoggedOn=false：不得 authenticated，降为 expired", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 1,
+      isLoggedOn: false,
+      isLoggedOnKnown: true,
+      items: [],
+      serverMessage: null,
+    });
+
+    const ok = await ensureSession(true);
+
+    expect(ok).toBe(false);
+    expect(authState.value).toBe("expired");
+    expect(sessionInfo.value).toBeNull();
+  });
+
+  it("官方未返回 isLoggedOn：认证状态未知，不得猜成 authenticated", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 1,
+      isLoggedOn: false,
+      isLoggedOnKnown: false,
+      items: [],
+      serverMessage: null,
+    });
+
+    const ok = await ensureSession(true);
+
+    expect(ok).toBe(false);
+    expect(authState.value).toBe("unknown");
+    expect(sessionInfo.value).toBeNull();
+  });
+
+  it("官方 isLoggedOn=true：仍正常进入 authenticated", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    const ok = await ensureSession(true);
+    expect(ok).toBe(true);
+    expect(authState.value).toBe("authenticated");
+  });
+
+  it("isLoggedOn=false 但服务端返回用户已安装条目：以用户归属数据背书 authenticated", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 5,
+      isLoggedOn: false,
+      isLoggedOnKnown: true,
+      items: [
+        {
+          modId: 1,
+          userInstalled: true,
+          userDownloaded: true,
+        } as never,
+      ],
+      serverMessage: null,
+    });
+
+    const ok = await ensureSession(true);
+
+    expect(ok).toBe(true);
+    expect(authState.value).toBe("authenticated");
+  });
+
+  it("探针网络失败：networkUnreachable，不得误判成服务端确认未登录", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    vi.mocked(installedMods).mockRejectedValue({
+      kind: "network",
+      message: "aoe2mm:err:api.networkTimeout",
+      status: null,
+    });
+
+    const ok = await ensureSession(true);
+
+    expect(ok).toBe(false);
+    expect(authState.value).toBe("networkUnreachable");
+    expect(authState.value).not.toBe("expired");
+  });
+});
+
 describe("登录窗口生命周期", () => {
   it("窗口被用户关闭：当前等待中的尝试正确结束，流程回 idle", async () => {
     startLogin("manual");
@@ -232,6 +338,49 @@ describe("登录窗口生命周期", () => {
 
     expect(flowState.value).toBe("idle");
     expect(manualActive.value).toBe(false);
+  });
+
+  it("checking 阶段关窗：立即结束尝试，旧探针晚到不回写，且可再次打开登录", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveProbe!: (value: FindResult) => void;
+      vi.mocked(installedMods).mockImplementation(
+        () =>
+          new Promise<FindResult>((res) => {
+            resolveProbe = res;
+          }),
+      );
+      vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+
+      startLogin("manual");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await flushPromises();
+      expect(flowState.value).toBe("checking");
+      expect(getState().attemptVerifying).toBe(true);
+
+      const closedHandler = listenHandlers[listenEvents.indexOf("online://account-window-closed")];
+      closedHandler({ reason: "user" });
+      expect(flowState.value).toBe("idle");
+      expect(manualActive.value).toBe(false);
+
+      // 旧探针此刻才回包：attempt 已取消，不得把流程写回 waitingBrowser / success
+      resolveProbe({ totalCount: 1, isLoggedOn: true, items: [], serverMessage: null });
+      await flushPromises();
+      expect(flowState.value).toBe("idle");
+      expect(authState.value).not.toBe("authenticated");
+      expect(manualActive.value).toBe(false);
+
+      // 再次点击登录必须能创建新流程，而不是被残留 attempt 挡住
+      vi.mocked(openLogin).mockClear();
+      startLogin("manual");
+      await flushPromises();
+      expect(vi.mocked(openLogin)).toHaveBeenCalledTimes(1);
+      expect(manualActive.value).toBe(true);
+      expect(flowState.value).toBe("waitingBrowser");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

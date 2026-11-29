@@ -18,3 +18,4 @@ src-tauri/target/
 # 交接文档、内部决策、项目上下文、UI 样式规范（仅本地维护）
 docs/ddd/*
 docs/handoff/*
+docs/audit/*

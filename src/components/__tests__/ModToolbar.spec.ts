@@ -53,6 +53,7 @@ describe("ModToolbar online order control", () => {
   it("does not render the order button when order labels are absent", () => {
     const wrapper = mount(ModToolbar, { props: { order: "DESC" } });
     expect(wrapper.find(".order-toggle").exists()).toBe(false);
+    expect(wrapper.find(".search-box").classes()).not.toContain("has-order");
     expect(wrapper.find('select[aria-label="Order"]').exists()).toBe(false);
   });
 });

@@ -13,7 +13,6 @@ import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { isNetworkError, networkFailureKind, noteRequestFailure } from "../online/networkError";
 import {
-  resolveDiagnosisLabelKey,
   diagnosisPayload,
   diagnosisPrimaryError,
   diagnosisRunning,
@@ -21,6 +20,7 @@ import {
   runNetworkDiagnosis,
 } from "../online/networkDiagnosis";
 import { proxySource, refreshProxySource } from "../online/proxySourceStore";
+import { resolveAccountStatus } from "../online/statusPresentation";
 import { openExternalUrl } from "../api";
 import { translateBackendMessage } from "../format";
 import {
@@ -40,8 +40,10 @@ import {
   setStatusMessageKey,
   startLogin,
   statusMessage,
+  statusMessageKey,
 } from "../sessionState";
-import { deriveIndexBar, indexBar, retryIndexSync } from "../online/indexStatusStore";
+import { deriveIndexBar, indexBar } from "../online/indexStatusStore";
+import IndexTab from "./settings/IndexTab.vue";
 
 /**
  * 右侧状态区（原顶部 rootbar，2026-11-13 迁移到底栏，2026-11-15 收缩）：
@@ -49,7 +51,7 @@ import { deriveIndexBar, indexBar, retryIndexSync } from "../online/indexStatusS
  * 已按用户要求全部撤出底栏，右侧空间留给索引状态与代理胶囊。
  * 数据全部由 App.vue 从 LocalBrowser expose 透传，这里不重复建统计状态。
  */
-defineProps<{
+const props = defineProps<{
   mode: "local" | "online" | "favorites";
   warningCount?: number;
 }>();
@@ -61,8 +63,8 @@ const { t } = useI18n();
 const menuOpen = ref(false);
 /** 校验连接进行中（防连点） */
 const networkProbing = ref(false);
-/** 最近一次探测结果；并发调用时复用它，避免连点第二次误报「不通」 */
-const lastProbeOk = ref<boolean | null>(null);
+/** 并发调用时复用同一个在飞 Promise，避免拿旧 false 误报 */
+let activeProbe: Promise<boolean> | null = null;
 /** 退出登录进行中 / 上一次失败原因（失败必须如实显示，不能假装成功） */
 const loggingOut = ref(false);
 const logoutError = ref<string | null>(null);
@@ -75,7 +77,7 @@ const loginButtonLabel = computed(() => {
     case "openingWindow":
       return t("statusbar.loginOpening");
     case "waitingBrowser":
-      return t("statusbar.loginWaitingBrowser");
+      return t("statusbar.loginWaitingShort");
     case "checking":
       return t("statusbar.loginVerifying");
     case "success":
@@ -103,21 +105,6 @@ const usingProxy = computed(() => {
   return source === "manual" || source === "system" || source === "env";
 });
 
-/**
- * 断网提示分级（v0.4.7）：以前一律说「网络已断开」，但三种情况该修的东西完全不同。
- * - TLS 握手被中途掐断 + 已配代理 → 代理节点/规则的问题
- * - TLS 握手被中途掐断 + 直连   → 直连被拦截，需要开代理
- * - 超时 / DNS / 其他           → 网络本身不可用
- */
-const networkDownLabel = computed(() => {
-  if (!isNetworkError.value) return "";
-  if (networkFailureKind.value === "tls") {
-    return usingProxy.value ? t("statusbar.proxyDown") : t("statusbar.tlsDown");
-  }
-  if (networkFailureKind.value === "timeout") return t("statusbar.timeoutDown");
-  return t("statusbar.networkDown");
-});
-
 const networkDownHint = computed(() => {
   if (!isNetworkError.value) return "";
   if (networkFailureKind.value === "tls") {
@@ -127,19 +114,8 @@ const networkDownHint = computed(() => {
   return t("statusbar.networkDownHint");
 });
 
-/** 诊断分类结果（粗结论 + 细分类别），供标签 / 悬停 / 菜单消费 */
-const diagnosisClassified = computed(() => ({
-  verdict: diagnosisVerdict.value,
-  primaryError: diagnosisPrimaryError.value,
-}));
-
 /** 是否已拿到一轮有效诊断结论（null = 尚未诊断 / 命令失败，此时旧粘滞标志才可兜底） */
 const diagnosisHasResult = computed(() => diagnosisPayload.value !== null);
-
-/** 诊断结论 → 底栏主标签 key；无有效回包（命令失败 / 尚未诊断）时返回 null，交给旧标志兜底 */
-const diagnosisLabelKey = computed(() =>
-  diagnosisHasResult.value ? resolveDiagnosisLabelKey(diagnosisClassified.value) : null,
-);
 
 /** 诊断是否为故障类结论（失败集合：不含 unauthenticated，认证问题走身份态表达） */
 const diagnosisFailed = computed(() => {
@@ -192,26 +168,37 @@ const proxyText = computed(() => {
 });
 
 const accountText = computed(() => {
-  // 检测中：显示检查中，不继续展示过期诊断结果
-  if (diagnosisRunning.value || sessionPhase.value === "checking") return t("statusbar.checkingShort");
-  // 诊断分层结论优先：官网 / API / 代理 / 分叉各自给出可操作提示
-  if (diagnosisLabelKey.value) return t(diagnosisLabelKey.value);
-  // 旧粘滞断网标志仅在没有有效诊断结论时兜底（真实请求成功才会清零）
-  if (stickyActive.value) return networkDownLabel.value;
-  switch (authState.value) {
-    case "authenticated":
-      return t("statusbar.onlineShort");
-    case "expired":
-      return t("statusbar.expiredShort");
-    case "serverError":
-      return t("statusbar.serverError");
-    case "networkUnreachable":
-      return networkDownLabel.value || t("statusbar.networkDown");
-    default:
-      break;
+  // 连接诊断进行中：只说“连接检测中”，不继续展示上一轮结论。
+  if (diagnosisRunning.value) return t("statusbar.checkingShort");
+  // 诊断命令本身失败、没有有效结论时，旧粘滞标志只能作为“某次请求失败”的证据，
+  // 仍不能写成“网络不通”；按超时 / 其他失败分别描述。
+  if (!diagnosisHasResult.value && stickyActive.value) {
+    const connectionKey =
+      networkFailureKind.value === "timeout"
+        ? "statusbar.connectionTimeout"
+        : "statusbar.connectionFailed";
+    return t("statusbar.accountConnection", {
+      account:
+        authState.value === "authenticated"
+          ? t("statusbar.accountOnline")
+          : t("statusbar.accountNotLoggedIn"),
+      connection: t(connectionKey),
+    });
   }
-  // 未登录：不管网络通不通，只显示"离线 · 未登录"，不再提网络问题（误导用户）
-  return t("statusbar.offlineNotLoggedIn");
+  // 登录流程的 checking 阶段与网络诊断分开：这里必须明确是“认证确认中”，
+  // 不能把“服务端还没背书”提前说成未登录。
+  const status = resolveAccountStatus({
+    auth: authState.value,
+    phase: sessionPhase.value,
+    flow: flowState.value,
+    hasDiagnosis: diagnosisHasResult.value,
+    verdict: diagnosisVerdict.value,
+    primaryError: diagnosisPrimaryError.value,
+  });
+  return t(status.key, {
+    account: status.accountKey ? t(status.accountKey) : "",
+    connection: status.connectionKey ? t(status.connectionKey) : "",
+  });
 });
 
 /** 悬停：只放补充详情（来源 / Cookie / 代理事实 / 探针状态），不重复主状态文案 */
@@ -256,9 +243,18 @@ const sessionLine = computed(() => {
   return t("statusbar.offline");
 });
 
+/** 上一轮“登录 + 网络”组合失败提示，若本轮诊断已明确连接正常，则不得继续展示。 */
+const staleNetworkCheck = computed(() => {
+  if (!diagnosisHasResult.value || diagnosisFailed.value) return false;
+  const key = statusMessageKey.value;
+  return key === "statusbar.checkAllFailed" || key === "statusbar.checkNetworkFailed";
+});
+
 const middleText = computed(() => {
   // 断网时这条信息比“已从缓存加载 / 数据已刷新”更重要；仅在无有效诊断结论时由旧标志兜底
   if (stickyActive.value) return networkDownHint.value || t("statusbar.networkDownHint");
+  // 探针成功后，旧组合失败提示必须让位于当前连接事实，不能继续写“网络不通”。
+  if (staleNetworkCheck.value) return accountText.value;
   if (statusMessage.value) return statusMessage.value;
   if (sessionPhase.value === "checking") return t("statusbar.checking");
   const ms = lastCheckedMs.value;
@@ -327,9 +323,19 @@ const indexText = computed(() => {
 
 const indexTitle = computed(() => indexText.value);
 
-async function retryIndex(): Promise<void> {
-  if (indexBar.retrying) return;
-  await retryIndexSync();
+/** 底栏索引入口的唯一文案：本地索引 N 条（点击打开仪表盘弹层） */
+const indexCount = computed(() => indexBar.status?.indexed ?? 0);
+
+/** 索引仪表盘弹层（内容与「设置 → 索引」完全同一份组件） */
+const indexPanelOpen = ref(false);
+
+function toggleIndexPanel(): void {
+  if (indexView.value.kind === "hidden") return;
+  indexPanelOpen.value = !indexPanelOpen.value;
+}
+
+function closeIndexPanel(): void {
+  indexPanelOpen.value = false;
 }
 
 /** 帝国时代官网账号中心：微软 / Xbox 登录与 Steam 绑定的唯一入口（见 Rust open_external 白名单） */
@@ -365,9 +371,11 @@ const PROBE_TIMEOUT_MS = 12000;
  * 保证一次点击最多只打一个 `GET /mods/Tags`。
  */
 async function probeNetworkNow(): Promise<boolean> {
-  if (networkProbing.value) return lastProbeOk.value === true;
+  // 同一时刻只允许一个真实探针；后来的调用等待同一个 Promise，不能复用上一次的
+  // false（旧实现会在并发点击时直接返回 lastProbeOk，把已恢复的网络误报成失败）。
+  if (activeProbe) return activeProbe;
   networkProbing.value = true;
-  try {
+  const task = (async (): Promise<boolean> => {
     let timer: number | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => reject(new Error("__probe_timeout__")), PROBE_TIMEOUT_MS);
@@ -375,19 +383,22 @@ async function probeNetworkNow(): Promise<boolean> {
     try {
       // 成功 / 失败都会写进全局断网标志（由 service 的 tracked() 负责），这里只回传结果
       const ok = await Promise.race([probeNetwork(), timeout]);
-      lastProbeOk.value = ok;
       return ok;
+    } catch (e) {
+      // 失败已由 service 的 tracked() 记进全局标志；这里只补记超时（tracked 收不到 race 的超时）
+      if (e instanceof Error && e.message === "__probe_timeout__") {
+        noteRequestFailure({ kind: "timeout", message: t("statusbar.probeTimeout", { seconds: PROBE_TIMEOUT_MS / 1000 }) });
+      }
+      return false;
     } finally {
       if (timer !== undefined) window.clearTimeout(timer);
     }
-  } catch (e) {
-    // 失败已由 service 的 tracked() 记进全局标志；这里只补记超时（tracked 收不到 race 的超时）
-    if (e instanceof Error && e.message === "__probe_timeout__") {
-      noteRequestFailure({ kind: "timeout", message: t("statusbar.probeTimeout", { seconds: PROBE_TIMEOUT_MS / 1000 }) });
-    }
-    lastProbeOk.value = false;
-    return false;
+  })();
+  activeProbe = task;
+  try {
+    return await task;
   } finally {
+    if (activeProbe === task) activeProbe = null;
     networkProbing.value = false;
     // 测网结束后顺手跑一次独立诊断：区分官网/API/代理/路径分叉，不改动会话状态
     void runNetworkDiagnosis("manual");
@@ -414,7 +425,7 @@ async function recheck(): Promise<void> {
     return;
   }
   if (loggedIn) {
-    // 网络不通：具体原因（代理失败 / 超时 / 连接被中断）由 networkDownLabel 显示
+    // 连接检测失败：具体原因（代理失败 / 超时 / 连接被中断）由独立诊断显示
     setStatusMessageKey("statusbar.checkNetworkFailed");
     return;
   }
@@ -549,30 +560,45 @@ onMounted(() => {
           ⚠ {{ t("rootbar.warnings", { n: warningCount ?? 0 }) }}
         </button>
       </span>
-      <!-- 官方 Mod 本地索引（右侧状态区）：自动更新关闭时整块不渲染；失败时这里是唯一「手动重试」入口。
-           放在代理胶囊之前：代理链路始终占据最右侧 -->
+      <!-- 官方 Mod 本地索引（右侧状态区）：自动更新关闭时整块不渲染。
+           唯一入口 = 一个可点击的「本地索引 N 条」，点开就是完整仪表盘（与设置 → 索引同源） -->
       <span
         v-if="indexView.kind !== 'hidden'"
         class="sb-index"
         :class="indexView.kind"
-        :title="indexTitle"
       >
-        <span v-if="indexView.kind === 'syncing'" class="spinner sb-index-spin"></span>
-        <span class="sb-index-text">{{ indexText }}</span>
         <button
-          v-if="indexView.showRetry"
           type="button"
-          class="sb-index-retry"
-          :disabled="indexBar.retrying"
-          @click="retryIndex"
+          class="sb-index-btn"
+          :class="{ open: indexPanelOpen }"
+          :title="indexTitle"
+          :aria-expanded="indexPanelOpen"
+          @click="toggleIndexPanel"
         >
-          {{ indexBar.retrying ? t("statusbar.indexRetrying") : t("statusbar.indexRetry") }}
+          <span v-if="indexView.kind === 'syncing'" class="spinner sb-index-spin"></span>
+          <span class="sb-index-text">{{ t("index.localIndexStatus", { count: indexCount }) }}</span>
         </button>
       </span>
       <!-- 代理来源胶囊：只表达当前链路事实（手动 / 系统 / 环境变量 / 直连），不附带故障判定 -->
       <span v-if="proxyText" class="sb-pill">{{ proxyText }}</span>
 
     </span>
+
+    <!-- 索引仪表盘弹层：内容与「设置 → 索引」是同一个组件，不复制一套统计 -->
+    <div v-if="indexPanelOpen" class="sb-index-panel" role="dialog" :aria-label="t('index.title')">
+      <div class="sb-menu-head">
+        <div class="sb-menu-title">{{ t("index.title") }}</div>
+        <button
+          type="button"
+          class="sb-menu-close"
+          :aria-label="t('common.close')"
+          @click="closeIndexPanel"
+        >✕</button>
+      </div>
+      <div class="sb-index-panel-body">
+        <IndexTab />
+      </div>
+    </div>
   </footer>
 </template>
 
@@ -677,18 +703,44 @@ onMounted(() => {
 }
 
 /* 索引状态块（右侧状态区）：中性信息区，放在代理胶囊之前；
-   宽屏尽量完整显示，窄屏由省略号截断；重试按钮始终可见 */
+   整块就是一个按钮（点击打开仪表盘弹层），窄屏由省略号截断 */
 .sb-index {
   flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: min(560px, 42vw);
+  max-width: min(320px, 34vw);
   overflow: hidden;
   white-space: nowrap;
   color: var(--parch-dim);
   font-size: calc(10.5px * var(--global-scale));
+}
+/* 入口按钮：继承状态色，只加一点点 hover 反馈，不抢代理胶囊的视觉重量 */
+.sb-index-btn {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 18px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sb-index-btn:hover,
+.sb-index-btn.open {
+  border-color: var(--line);
+  background: var(--bg-hover);
+  color: var(--text-bright);
+}
+.sb-index-btn:focus-visible {
+  outline-color: var(--text-soft);
 }
 .sb-index.syncing {
   color: var(--gold-dim);
@@ -715,24 +767,6 @@ onMounted(() => {
   width: 9px;
   height: 9px;
   border-width: 1.5px;
-}
-.sb-index-retry {
-  flex: 0 0 auto;
-  padding: 1px 8px;
-  border: 1px solid rgba(var(--danger-rgb), 0.55);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--danger-text);
-  font-size: calc(10px * var(--global-scale));
-  line-height: 1.4;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.sb-index-retry:hover {
-  background: rgba(var(--danger-rgb), 0.12);
-}
-.sb-index-retry:focus-visible {
-  outline-color: var(--text-soft);
 }
 
 /* 代理来源胶囊：中性事实标签，窄窗口只省略不换行、不撑破底栏 */
@@ -804,6 +838,28 @@ onMounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+/* 索引仪表盘弹层：向上弹出，贴右边缘；宽度按内容自适应但不能挤爆窄窗口 */
+.sb-index-panel {
+  position: fixed;
+  right: 12px;
+  bottom: 28px;
+  z-index: 71;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 60px));
+  padding: 10px;
+  border: 1px solid var(--gold-dim);
+  border-radius: 4px;
+  background: linear-gradient(180deg, var(--menu-top), var(--menu-bottom));
+  box-shadow: 0 14px 32px rgba(var(--shadow-rgb), 0.62);
+  animation: sb-menu-in 0.14s ease-out;
+}
+.sb-index-panel-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .sb-menu-title {
   padding: 2px 2px 8px;

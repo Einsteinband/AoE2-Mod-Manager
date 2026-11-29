@@ -8,19 +8,19 @@
  *
  * 这里不再启动任何登录轮询 / silent timer，也不直接修改全局 authState。
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { messageOf } from "../../online/errors";
 import { msgText, type Msg } from "../../format";
 import { modTags, probeAccountWindow } from "../../online/service";
 import { FALLBACK_TAGS, type ModTag, type SessionStatus } from "../../online/types";
 import {
+  authState,
   ensureSession,
   handleAuthFailure,
   manualActive,
   sessionError as sharedSessionError,
   sessionInfo,
-  sessionPhase,
   silentActive,
   silentNote,
   flowState,
@@ -42,7 +42,18 @@ export function useOnlineSession(_deps: {
 
   // ---------------- Controller 状态镜像 ----------------
 
-  const session = ref<SessionStatus | null>(null);
+  /**
+   * 登录态的唯一判据是 Controller 的服务端背书结果 authState，不是 Rust 快照里的
+   * cookie 候选字段。sessionInfo 只负责 Cookie 数量 / 来源等展示信息。
+   * 这样即使 /Installed 探针返回顶层 isLoggedOn=false，只要服务端用户归属数据已确认，
+   * UI 也不会继续显示“未登录”。
+   */
+  const loggedIn = computed(() => authState.value === "authenticated");
+  const session = computed<SessionStatus | null>(() => {
+    const info = sessionInfo.value;
+    if (!info) return null;
+    return { ...info, loggedIn: loggedIn.value };
+  });
   const sessionErrorState = ref<Msg | null>(null);
   const sessionError = computed(() => msgText(sessionErrorState.value));
 
@@ -52,14 +63,6 @@ export function useOnlineSession(_deps: {
   const loginFlowState = computed(() => flowState.value);
   const silentAuth = computed(() => silentActive.value);
   const silentAuthNote = computed(() => silentNote.value);
-
-  watch(
-    sessionInfo,
-    (info) => {
-      session.value = info;
-    },
-    { immediate: true },
-  );
 
   // ---------------- 诊断探针（业务片段，非登录生命周期） ----------------
 
@@ -80,10 +83,6 @@ export function useOnlineSession(_deps: {
 
   async function loadTags(): Promise<void> {
     tagsErrorState.value = null;
-    if (sessionPhase.value !== "online") {
-      tags.value = FALLBACK_TAGS;
-      return;
-    }
     try {
       const list = await withTimeoutMsg(modTags(), TAGS_TIMEOUT_MS, t("sidebar.officialTags"));
       if (list.length) {
@@ -138,7 +137,6 @@ export function useOnlineSession(_deps: {
   async function refreshSession(): Promise<void> {
     sessionErrorState.value = null;
     await ensureSession(true);
-    session.value = sessionInfo.value;
     sessionErrorState.value = sharedSessionError.value;
   }
 
@@ -156,9 +154,9 @@ export function useOnlineSession(_deps: {
     await controllerCloseSuccess();
   }
 
-  /** 401 统一入口：把结构化错误透传给 Controller 分类身份态，并按策略触发静默恢复 */
+  /** 401 统一入口：把结构化错误透传给 Controller 分类身份态，并按策略触发静默恢复。
+   *  这里不得先把本地 session 清空：旧请求的 401 可能晚于登录成功到达。 */
   function reportUnauthorized(error: unknown, message: string): void {
-    session.value = null;
     handleAuthFailure(error, message);
   }
 
@@ -167,6 +165,7 @@ export function useOnlineSession(_deps: {
 
   return {
     session,
+    loggedIn,
     sessionError,
     waitingLogin,
     loginFlowState,

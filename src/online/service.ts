@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { translate } from "../i18n";
 import { noteRequestFailure, noteRequestSuccess } from "./networkError";
 import type {
+  CreateDateBatchResult,
   DownloadProgress,
   FindResult,
   IndexClearReport,
@@ -387,6 +388,61 @@ export function searchLocalMods(params: IndexSearchParams): Promise<IndexSearchR
 /** 清空索引（下次登录后会自动重建） */
 export function indexClear(): Promise<IndexClearReport> {
   return invoke<IndexClearReport>("online_index_clear");
+}
+
+/** 最早发布本地列表：只读索引，零网络。 */
+export function listIndexByCreateDate(params: {
+  query?: string;
+  offset?: number;
+  limit?: number;
+  order?: "ASC" | "DESC";
+  tag?: number | null;
+  targetLang?: string;
+}): Promise<IndexSearchResult> {
+  return invoke<IndexSearchResult>("online_index_list", {
+    query: params.query ?? "",
+    offset: params.offset ?? 0,
+    limit: params.limit ?? 24,
+    order: params.order ?? "ASC",
+    tag: params.tag ?? null,
+    targetLang: params.targetLang ?? null,
+  });
+}
+
+/** 明确点击「补齐发布时间」后才启动；不会自动跑。 */
+export function indexCreateDateBackfillStart(): Promise<IndexStatus> {
+  return invoke<IndexStatus>("online_index_create_date_backfill_start");
+}
+
+/** 用户点击历史卡片后只拉一页；返回本次条目，不循环。 */
+export function indexCreateDateBackfillBatch(): Promise<CreateDateBatchResult> {
+  return invoke<CreateDateBatchResult>("online_index_create_date_backfill_batch");
+}
+
+/** 请求暂停补齐；当前页完成后保存断点。 */
+export function indexCreateDateBackfillPause(): Promise<IndexStatus> {
+  return invoke<IndexStatus>("online_index_create_date_backfill_pause");
+}
+
+/**
+ * 读本地索引里已补齐的详情（后台静默补齐写入）：命中即秒开，**零网络**。
+ * 返回 null = 索引里还没有这条详情，调用方再走缓存 / 网络。
+ */
+export function indexDetail(modId: number): Promise<Record<string, unknown> | null> {
+  return invoke<Record<string, unknown> | null>("online_index_detail", { modId });
+}
+
+/**
+ * 启动后台详情静默补齐（Rust 启动时也会自动跑一轮）。
+ * 复用既有的「本地中文搜索与自动索引」开关：开关关闭时后端直接拒绝，不新增 UI 开关。
+ */
+export function indexDetailBackfillStart(): Promise<boolean> {
+  return invoke<boolean>("online_index_detail_backfill_start");
+}
+
+/** 请求暂停详情预缓存；当前这一条写完即收手，返回最新状态。 */
+export function indexDetailBackfillPause(): Promise<IndexStatus> {
+  return invoke<IndexStatus>("online_index_detail_backfill_pause");
 }
 
 /**

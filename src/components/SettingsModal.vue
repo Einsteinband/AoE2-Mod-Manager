@@ -17,6 +17,7 @@ import GeneralTab from "./settings/GeneralTab.vue";
 import NetworkTab from "./settings/NetworkTab.vue";
 import LocalTab from "./settings/LocalTab.vue";
 import OnlineTab from "./settings/OnlineTab.vue";
+import IndexTab from "./settings/IndexTab.vue";
 import StorageTab from "./settings/StorageTab.vue";
 import { CARD_SIZE_MAX, CARD_SIZE_MIN, CARD_SIZE_STEP, clampCardSize } from "../composables/useViewPrefs";
 import {
@@ -50,7 +51,15 @@ const props = withDefaults(
     /** 当前根目录（只用于展示，不参与业务） */
     rootPath?: string;
     /** 打开时直接切到哪个 Tab（顶栏「启动游戏」缺配置时传 general） */
-    initialTab?: "general" | "appearance" | "network" | "local" | "online" | "storage" | "about";
+    initialTab?:
+      | "general"
+      | "appearance"
+      | "network"
+      | "local"
+      | "online"
+      | "index"
+      | "storage"
+      | "about";
     /** 打开后滚动并高亮「游戏根目录」一行 */
     focusGameRoot?: boolean;
   }>(),
@@ -75,7 +84,15 @@ const { t, locale } = useI18n();
  * 「已保存：127.0.0.1:7897」「已打开日志文件夹」都是这个原因）。
  * string 分支留给后端原始错误串（本身不随界面语言变化）。
  */
-type Tab = "general" | "appearance" | "network" | "local" | "online" | "storage" | "about";
+type Tab =
+  | "general"
+  | "appearance"
+  | "network"
+  | "local"
+  | "online"
+  | "index"
+  | "storage"
+  | "about";
 const tab = ref<Tab>(props.initialTab);
 
 /** 卡片最小宽度：与主界面滑块、Rust 侧 clamp 同口径 */
@@ -491,6 +508,31 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="settings-tab"
+            :class="{ active: tab === 'index' }"
+            @click="tab = 'index'"
+          >
+            <svg
+              class="settings-tab-icon"
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <ellipse cx="8" cy="3.5" rx="5" ry="2" fill="none" stroke="currentColor" stroke-width="1.2" />
+              <path
+                d="M3 3.5v9c0 1.1 2.24 2 5 2s5-.9 5-2v-9"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.2"
+              />
+              <path d="M3 8c0 1.1 2.24 2 5 2s5-.9 5-2" fill="none" stroke="currentColor" stroke-width="1.2" />
+            </svg>
+            {{ t("index.title") }}
+          </button>
+          <button
+            type="button"
+            class="settings-tab"
             :class="{ active: tab === 'storage' }"
             @click="tab = 'storage'"
           >
@@ -524,6 +566,9 @@ onBeforeUnmount(() => {
 
           <!-- 模组翻译：目标语言 / 翻译引擎 / 批量标题翻译 / 翻译缓存统计（只读） -->
           <OnlineTab v-else-if="tab === 'online'" />
+
+          <!-- 索引（v3.x）：整体状态 / 列表索引 / 两个补齐任务的仪表盘 -->
+          <IndexTab v-else-if="tab === 'index'" />
 
           <!-- 数据与缓存（v1.x）：单目录 + 二次确认迁移 -->
           <StorageTab v-else-if="tab === 'storage'" />
@@ -621,6 +666,13 @@ onBeforeUnmount(() => {
   color: var(--parch);
   background: var(--bg-panel);
   border-color: transparent;
+}
+/* SVG 图标（索引 Tab）：与 emoji 基线对齐，跟着文字颜色走 */
+.settings-tab-icon {
+  display: inline-block;
+  vertical-align: -1px;
+  margin-right: 2px;
+  flex: 0 0 auto;
 }
 .settings-tab.active {
   color: var(--text-on-accent);

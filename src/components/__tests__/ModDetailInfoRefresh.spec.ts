@@ -63,6 +63,8 @@ vi.mock("../../userData", () => ({
 vi.mock("../../online/service", () => ({
   openModWebpage: vi.fn(() => Promise.resolve()),
   modDetail: mocks.modDetail,
+  // 详情面板数据层新增「先读本地索引详情」：显式存在并默认未命中，继续走缓存 / 网络
+  indexDetail: vi.fn(async () => null),
 }));
 
 vi.mock("../../favoriteMeta", () => ({

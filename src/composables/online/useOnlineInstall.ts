@@ -179,7 +179,12 @@ export function useOnlineInstall(deps: {
     if (!mod) return;
     // v0.6：离线拦截（本地收藏 / 备注不受影响，只有下载被挡）
     if (sessionPhase.value !== "online") {
-      deps.showToast(t("online.offlineBlocked"), "error");
+      deps.showToast(
+        sessionPhase.value === "checking"
+          ? t("statusbar.accountChecking")
+          : t("online.offlineBlocked"),
+        "error",
+      );
       return;
     }
     const result = enqueueDownload({

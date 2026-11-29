@@ -12,12 +12,15 @@
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
+  indexCreateDateBackfillBatch,
+  indexCreateDateBackfillPause,
+  indexCreateDateBackfillStart,
   indexPause,
   indexStatus as fetchIndexStatus,
   indexSync,
 } from "../../online/service";
 import { kickIndexSync } from "../../online/indexSync";
-import type { IndexStatus } from "../../online/types";
+import type { CreateDateBatchResult, IndexStatus } from "../../online/types";
 import { sessionEpoch, setStatusMessageKey } from "../../sessionState";
 
 /** 索引进度轮询间隔（纯内存读，开销可忽略） */
@@ -37,6 +40,10 @@ export function useIndexSync(deps: {
   const indexSyncBusy = ref(false);
   /** 「暂停 / 继续」正在进行（按钮防连点） */
   const indexPauseBusy = ref(false);
+  /** createDate 历史补齐按钮防连点 */
+  const createDateBackfillBusy = ref(false);
+  /** 单批补齐防连点（卡片点击用） */
+  const createDateBatchBusy = ref(false);
   /** 本会话是否已经自动补建过索引（登录成功只补一次） */
   let indexSyncRequested = false;
 
@@ -71,6 +78,11 @@ export function useIndexSync(deps: {
   /** 索引还没建完：与指示灯同一套判定（空态提示 / 轮询都用它） */
   const indexBuilding = computed(() => indexPhaseKind.value === "syncing");
 
+  /** createDate 历史补齐状态（后端未返回旧版本时为空） */
+  const createDateBackfill = computed(() => indexStatus.value?.createDateBackfill ?? null);
+  const createDateBackfillRunning = computed(() => createDateBackfill.value?.running === true);
+  const createDateBackfillVerified = computed(() => createDateBackfill.value?.verified === true);
+
   /** 一行进度文案：同步中带「已收集 N / M 条」 */
   const indexStatusText = computed(() => {
     const st = indexStatus.value;
@@ -93,8 +105,9 @@ export function useIndexSync(deps: {
   });
 
   function indexNeedsPolling(): boolean {
-    if (indexSyncBusy.value || indexPauseBusy.value) return true;
+    if (indexSyncBusy.value || indexPauseBusy.value || createDateBackfillBusy.value) return true;
     const st = indexStatus.value;
+    if (st?.createDateBackfill?.running) return true;
     if (!st || !st.indexingEnabled) return false;
     if (st.syncing) return true;
     // 用户主动暂停 / 有断点等点「继续」：不再轮询（否则每 6 秒白刷一次）
@@ -193,6 +206,59 @@ export function useIndexSync(deps: {
     }
   }
 
+  /** 明确用户操作：启动 createDate 补齐（绝不自动触发）。 */
+  async function startCreateDateBackfill(): Promise<void> {
+    if (createDateBackfillBusy.value) return;
+    if (indexStatus.value && !indexStatus.value.indexingEnabled) return;
+    createDateBackfillBusy.value = true;
+    try {
+      indexStatus.value = await indexCreateDateBackfillStart();
+      setStatusMessageKey("online.createDateBackfillStarted");
+    } catch {
+      /* 未登录 / busy / 分页上限：状态轮询会显示真实原因，不弹无意义错误 */
+    } finally {
+      createDateBackfillBusy.value = false;
+      scheduleIndexPoll();
+      await refreshIndexStatus();
+    }
+  }
+
+  /** 请求暂停补齐；当前页完成后保存断点。 */
+  async function pauseCreateDateBackfill(): Promise<void> {
+    if (createDateBackfillBusy.value) return;
+    createDateBackfillBusy.value = true;
+    try {
+      indexStatus.value = await indexCreateDateBackfillPause();
+    } catch {
+      await refreshIndexStatus();
+    } finally {
+      createDateBackfillBusy.value = false;
+      scheduleIndexPoll();
+    }
+  }
+
+  /**
+   * 卡片的一批：只请求一页（最多 50 条），成功后立即返回条目并停止。
+   * 失败时刷新状态后把错误抛给卡片展示，不静默吞掉。
+   */
+  async function fetchCreateDateBatch(): Promise<CreateDateBatchResult | null> {
+    if (createDateBatchBusy.value) return null;
+    if (indexStatus.value && !indexStatus.value.indexingEnabled) return null;
+    createDateBatchBusy.value = true;
+    try {
+      const result = await indexCreateDateBackfillBatch();
+      indexStatus.value = result.status;
+      deps.afterIndexChange();
+      return result;
+    } catch (error) {
+      await refreshIndexStatus();
+      throw error;
+    } finally {
+      createDateBatchBusy.value = false;
+      scheduleIndexPoll();
+    }
+  }
+
   /** `online://index-progress` 事件：实时刷进度行，并节流触发本地结果重算 */
   function applyProgress(status: IndexStatus): void {
     indexStatus.value = status;
@@ -211,6 +277,11 @@ export function useIndexSync(deps: {
     indexStatus,
     indexSyncBusy,
     indexPauseBusy,
+    createDateBackfillBusy,
+    createDateBatchBusy,
+    createDateBackfill,
+    createDateBackfillRunning,
+    createDateBackfillVerified,
     indexReady,
     indexPhaseKind,
     indexBuilding,
@@ -218,6 +289,9 @@ export function useIndexSync(deps: {
     refreshIndexStatus,
     triggerIndexSync,
     toggleIndexPause,
+    startCreateDateBackfill,
+    pauseCreateDateBackfill,
+    fetchCreateDateBatch,
     applyProgress,
     resetSyncGuard,
     stopIndexPoll,

@@ -23,11 +23,13 @@ pub struct ApiFailure {
     pub kind: String,
     pub message: String,
     pub status: Option<u16>,
+    /// 429 / 503 响应头 Retry-After 的秒数；只在能解析成整数秒时给出，前端缺省按 60 秒兜底
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiFailure {
     pub fn new(kind: &str, message: impl Into<String>, status: Option<u16>) -> Self {
-        Self { kind: kind.to_string(), message: message.into(), status }
+        Self { kind: kind.to_string(), message: message.into(), status, retry_after_secs: None }
     }
     pub fn unauthenticated() -> Self {
         // v0.4.9：不再硬编码中文，走 aoe2mm:err 错误码协议，前端按 i18n 三语展示。
@@ -39,6 +41,16 @@ impl ApiFailure {
     }
     pub fn parse(msg: impl Into<String>) -> Self {
         Self::new("parse", msg.into(), None)
+    }
+}
+
+/// 官方业务错误（如 200 + errorCode=-1）与「解析不了 JSON/结构」必须可区分：
+/// 前者是 kind=server，后者是 kind=parse；否则前端无法给出正确状态。
+fn find_parse_failure(message: String) -> ApiFailure {
+    if message.starts_with("aoe2mm:err:online.findServiceRejected") {
+        ApiFailure::new("server", message, Some(200))
+    } else {
+        ApiFailure::parse(message)
     }
 }
 
@@ -102,7 +114,13 @@ impl ApiClient {
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let allow = resp.header("Allow").unwrap_or("").to_string();
-                log::warn!(target: "http", "HTTP {code}（{url}）Allow={allow}");
+                // Retry-After 只保证是「秒数」或 HTTP-date；这里只解析整数秒，
+                // HTTP-date 交给前端兜底（60 秒），绝不瞎猜一个更短的冷却。
+                let retry_after_secs = resp
+                    .header("Retry-After")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .filter(|secs| *secs > 0);
+                log::warn!(target: "http", "HTTP {code}（{url}）Allow={allow} Retry-After={retry_after_secs:?}");
                 let body = resp.into_string().unwrap_or_default();
                 if code == 401 {
                     return Err(ApiFailure::unauthenticated());
@@ -110,7 +128,7 @@ impl ApiClient {
                 let server_msg = serde_json::from_str::<Value>(&body)
                     .ok()
                     .and_then(|v| pick_str(&v, &["errorMessage", "message"]));
-                Err(ApiFailure::new(
+                let mut failure = ApiFailure::new(
                     if code == 404 { "not_found" } else { "http" },
                     user_err("api.serverHttpError", json!({
                         "code": code,
@@ -118,7 +136,9 @@ impl ApiClient {
                         "allow": if code == 405 { allow } else { String::new() },
                     })),
                     Some(code),
-                ))
+                );
+                failure.retry_after_secs = retry_after_secs;
+                Err(failure)
             }
             Err(ureq::Error::Transport(t)) => {
                 let msg = t.to_string();
@@ -175,8 +195,55 @@ impl ApiClient {
             "start": start,
             "count": count,
         });
+        log::info!(
+            target: "online",
+            "/Find request sort={sort} order={order} start={start} count={count} tags={tags:?} q_len={}",
+            query.chars().count()
+        );
         let value = self.post("/Find", &body)?;
-        Ok(FindResult::from_value(&value))
+        let result = FindResult::from_value(&value).map_err(|message| {
+            log::warn!(
+                target: "online",
+                "/Find invalid payload sort={sort} order={order} start={start} count={count} stage=parse detail=\"{}\" message={message}",
+                FindResult::diagnose_payload(&value)
+            );
+            find_parse_failure(message)
+        })?;
+        result.validate_page(start, count).map_err(|message| {
+            log::warn!(
+                target: "online",
+                "/Find invalid page sort={sort} order={order} start={start} count={count} items={} total={:?} server_code={:?} logged_on={} logged_on_known={} detail=\"{}\" message={message}",
+                result.items.len(),
+                result.total_count,
+                result.server_code,
+                result.is_logged_on,
+                result.is_logged_on_known,
+                FindResult::diagnose_payload(&value)
+            );
+            ApiFailure::parse(message)
+        })?;
+        if result.data_accepted_despite_code {
+            log::warn!(
+                target: "online",
+                "/Find accepted non-zero server code sort={sort} order={order} start={start} count={count} items={} total={:?} server_code={:?} logged_on={} logged_on_known={} data_valid=true accepted=true cache_eligible=true",
+                result.items.len(),
+                result.total_count,
+                result.server_code,
+                result.is_logged_on,
+                result.is_logged_on_known
+            );
+        } else {
+            log::info!(
+                target: "online",
+                "/Find response sort={sort} order={order} start={start} count={count} items={} total={:?} server_code={:?} logged_on={} logged_on_known={} data_valid=true accepted=true cache_eligible=true",
+                result.items.len(),
+                result.total_count,
+                result.server_code,
+                result.is_logged_on,
+                result.is_logged_on_known
+            );
+        }
+        Ok(result)
     }
 
     /// POST {F}/Installed —— 已订阅模组列表（官网 subscribed 页使用）
@@ -194,7 +261,31 @@ impl ApiClient {
             "count": count,
         });
         let value = self.post("/Installed", &body)?;
-        Ok(FindResult::from_value(&value))
+        let result = FindResult::from_value_lenient(&value);
+        let user_scoped = result
+            .items
+            .iter()
+            .filter(|item| item.user_installed || item.user_downloaded)
+            .count();
+        let top_keys = value
+            .as_object()
+            .map(|obj| {
+                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys.join(",")
+            })
+            .unwrap_or_else(|| "<not-object>".to_string());
+        log::info!(
+            target: "account",
+            "/Installed probe start={start} count={count} items={} total={:?} logged_on={} logged_on_known={} server_code={:?} accepted_with_nonzero_code={} user_scoped_items={user_scoped} top_keys=[{top_keys}]",
+            result.items.len(),
+            result.total_count,
+            result.is_logged_on,
+            result.is_logged_on_known,
+            result.server_code,
+            result.data_accepted_despite_code
+        );
+        Ok(result)
     }
 
     /// POST {F}/Detail/{id}
@@ -271,7 +362,9 @@ impl ApiClient {
             "tags": [], "sort": "recentpopular", "order": "DESC", "start": 1, "count": count,
         });
         let value = self.post("/Featured", &body)?;
-        Ok(FindResult::from_value(&value))
+        let result = FindResult::from_value(&value).map_err(ApiFailure::parse)?;
+        result.validate_page(1, count).map_err(ApiFailure::parse)?;
+        Ok(result)
     }
 }
 
@@ -377,6 +470,18 @@ mod tests {
         assert!(is_connection_dropped("peer closed connection"));
         assert!(!is_connection_dropped("connection refused"));
         assert!(!is_connection_dropped("dns error: Failed to lookup address information"));
+    }
+
+    #[test]
+    fn official_find_business_error_is_server_kind_not_parse() {
+        let failure = find_parse_failure(
+            "aoe2mm:err:online.findServiceRejectedNoMessage:{\"code\":-1}".to_string(),
+        );
+        assert_eq!(failure.kind, "server");
+        assert_eq!(failure.status, Some(200));
+
+        let failure = find_parse_failure("aoe2mm:err:online.findMissingList:{}".to_string());
+        assert_eq!(failure.kind, "parse");
     }
 
     #[test]

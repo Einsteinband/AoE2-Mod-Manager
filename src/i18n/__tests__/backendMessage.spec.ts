@@ -106,12 +106,14 @@ describe("P0/P1 迁移回归：复用已有 code 的参数传递", () => {
     ["session.interfaceUpgradeFailed", { error: "E6" }, "E6"],
     ["session.cookieManagerFailed", { error: "E7" }, "E7"],
     ["net.configInvalid", { error: "E8" }, "E8"],
+    ["online.findServiceRejected", { code: -1, message: "" }, "-1"],
+    ["online.findServiceRejectedNoMessage", { code: -1 }, "-1"],
   ];
 
   beforeEach(() => applyLocale("zh"));
   afterEach(() => applyLocale("zh"));
 
-  it("zh：8 个 code 都有文案，参数被填进去且不留协议/占位符", () => {
+  it("zh：全部 code 都有文案，参数被填进去且不留协议/占位符", () => {
     for (const [code, params, expectParam] of cases) {
       const text = translateBackendMessage(ENVELOPE(code, params));
       expect(text, code).not.toContain("aoe2mm:err:");

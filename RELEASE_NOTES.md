@@ -1,3 +1,21 @@
+# v0.6.1 — 2026-11-29
+
+## v0.6.1 - What's New
+
+- **⚡ Index Fully Local:** Release-date ascending / descending sorting now runs entirely on the local index, so the list orders instantly even when offline.
+- **📊 New Index Dashboard:** A dedicated index page lives in Settings, reachable in one click from the status bar popup. It shows live progress, filters out delisted mods, and reports how many mods were newly added.
+- **🚀 Instant Details & Background Cache:** While browsing the list, mod details and publish dates are cached in the background; opening a mod's information has zero delay.
+- **🛡️ Stability Fixes:** Resolved the underlying lock issue that could freeze the UI when clicking pause / resume during a long background sync or after a network switch.
+
+## v0.6.1 - 更新内容
+
+- **⚡ 索引彻底本地化：** 按发布时间正序 / 倒序完全依赖本地索引，断网也能极速排序。
+- **📊 全新索引仪表盘：** 设置里新增独立索引页，底栏弹窗一键直达，实时展示进度、自动过滤下架 Mod、提示新增 Mod 数量。
+- **🚀 详情秒开与后台缓存：** 浏览列表时自动在后台缓存详情与发布时间，点开 Mod 信息零延迟。
+- **🛡️ 稳定性修复：** 解决长时间后台同步或网络切换时，点击暂停 / 继续导致界面卡死的底层死锁问题。
+
+---
+
 # v0.6.0 — 2026-11-25
 
 ## v0.6.0 - What's New

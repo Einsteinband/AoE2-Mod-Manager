@@ -49,6 +49,7 @@ import { startNetworkMonitoring, stopNetworkMonitoring } from "./online/networkM
 import { hydrateFavoriteMeta } from "./favoriteMeta";
 import { normalizeBackendError } from "./format";
 import { SORT_OPTIONS } from "./online/types";
+import { supportsOnlineOrderToggle } from "./online/sortDirection";
 import { useToast } from "./composables/useToast";
 import { useFavorites } from "./favorites/useFavorites";
 import { useViewPrefs } from "./composables/useViewPrefs";
@@ -202,6 +203,7 @@ const onlineOrderLabels = computed(() => ({
   desc: t("online.sortDesc"),
   asc: t("online.sortAsc"),
 }));
+const onlineShowOrderToggle = computed(() => supportsOnlineOrderToggle(onlineSort.value));
 
 watch(onlineSizeSortEnabled, () => {
   onlineSort.value = normalizeOnlineSortForSetting(onlineSort.value);
@@ -837,7 +839,7 @@ onBeforeUnmount(() => {
         :clear-visible="Boolean(onlineQueryDraft || onlineQuery)"
         :sort-options="onlineSortOptions"
         :sort-title="t('toolbar.sortLabel')"
-        :order-labels="onlineOrderLabels"
+        :order-labels="onlineShowOrderToggle ? onlineOrderLabels : null"
         :order-title="t('online.orderLabel')"
         :show-view-switch="false"
         @clear="resetOnlineSearch"

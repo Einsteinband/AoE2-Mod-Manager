@@ -597,14 +597,20 @@ async fn online_session_status(app: tauri::AppHandle) -> SessionStatus {
     match probed {
         Ok(Ok(probe)) => {
             let count = probe.header.split(';').count();
+            // `probe_session` 返回 Ok 只代表“拿到了候选 header”，不等于登录票据完整：
+            // 刚跳回 AoE 站点时可能先出现 .AgeOfEmpiresServices，wordpress_logged_in 稍后才落地。
+            // 这里必须按 API 真正可见的完整凭证判定，否则登录轮询会在半截凭证上提前进入
+            // /Installed 探针，造成“网页已登录、管理器短暂假已登录、下载仍 401”的竞态。
+            let credential_complete = online::session::has_real_credential(&probe.header);
             log::info!(
                 target: "account",
-                "会话探测成功：来源={} Cookie 数={}（内容不打印）",
+                "会话探测成功：来源={} Cookie 数={} 完整凭证={}（内容不打印）",
                 probe.source.as_str(),
-                count
+                count,
+                credential_complete
             );
             SessionStatus {
-                logged_in: true,
+                logged_in: credential_complete,
                 cookie_count: count,
                 window_ready: probe.source == online::session::SessionSource::Webview,
                 storage: storage_note(probe.source),
@@ -644,14 +650,19 @@ async fn online_startup_session(app: tauri::AppHandle) -> SessionStatus {
         match online::session::probe_session(&handle) {
             Ok(probe) => {
                 let count = probe.header.split(';').count();
+                // 与 online_session_status 同一口径：候选 header ≠ 完整登录凭证。
+                // 启动时也不得在半截 Cookie 上让前端进入认证探针，否则会在用户刚登录
+                // 完的窗口期误判 authenticated，随后下载又 401。
+                let credential_complete = online::session::has_real_credential(&probe.header);
                 log::info!(
                     target: "startup",
-                    "启动会话检查：已有候选凭证（来源={} Cookie 数={}，待 API 探针背书），无需静默重登",
+                    "启动会话检查：已有候选凭证（来源={} Cookie 数={} 完整凭证={}，待 API 探针背书），无需静默重登",
                     probe.source.as_str(),
-                    count
+                    count,
+                    credential_complete
                 );
                 SessionStatus {
-                    logged_in: true,
+                    logged_in: credential_complete,
                     cookie_count: count,
                     window_ready: probe.source == online::session::SessionSource::Webview,
                     storage: storage_note(probe.source),
@@ -1246,7 +1257,21 @@ async fn online_find(
         // 只有成功才写缓存：把 401 / 网络错误写进去会变成「缓存里永远没数据」
         if let Ok(value) = serde_json::to_value(&result) {
             cache::put_for_app(&handle, &key, "find", value);
+            log::info!(
+                target: "cache",
+                "/Find 写入缓存 key={key} start={start} count={count} items={} total={:?} server_code={:?} accepted_with_nonzero_code={} logged_on={} logged_on_known={}",
+                result.items.len(),
+                result.total_count,
+                result.server_code,
+                result.data_accepted_despite_code,
+                result.is_logged_on,
+                result.is_logged_on_known
+            );
+        } else {
+            log::warn!(target: "cache", "/Find 结果无法序列化，未写缓存 key={key}");
         }
+        // 索引开关开启时，最新列表数据自动入库；关闭时该函数立即返回，不产生任何写入。
+        online_index::ingest_find_page(&handle, &result.items);
         Ok(result)
     })
     .await
@@ -1287,6 +1312,8 @@ async fn online_detail(
         let value = client.detail(mod_id)?;
         if !value.is_null() {
             cache::put_for_app(&handle, &key, "detail", value.clone());
+            // 同一份回包写回本地索引：详情面板下次命索引即可秒开（零网络）
+            online_index::remember_detail(&handle, mod_id, &value);
         }
         Ok(value)
     })
@@ -1547,6 +1574,97 @@ async fn search_local_mods(
     })
     .await
     .unwrap_or_default()
+}
+
+/// 最早发布本地列表：只读 `online_index` 的有效 createDate，绝不请求 `/Find`。
+#[tauri::command]
+async fn online_index_list(
+    app: tauri::AppHandle,
+    query: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+    order: Option<String>,
+    tag: Option<i64>,
+    target_lang: Option<String>,
+) -> online_index::SearchResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lang = translator::resolve_lang(&app, target_lang.as_deref());
+        online_index::list_by_create_date_for_app(
+            &app,
+            query.as_deref().unwrap_or(""),
+            offset.unwrap_or(0),
+            limit.unwrap_or(24),
+            order.as_deref().unwrap_or("ASC"),
+            tag,
+            &lang,
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// createDate 历史补齐：**必须由用户明确点击触发**，绝不自动启动。
+#[tauri::command]
+async fn online_index_create_date_backfill_start(
+    app: tauri::AppHandle,
+) -> Result<online_index::IndexStatus, String> {
+    online_index::start_create_date_backfill(&app)
+}
+
+/// 一次点击只补齐一页（最多 50 条）：返回本页条目供前端追加到列表。
+#[tauri::command]
+async fn online_index_create_date_backfill_batch(
+    app: tauri::AppHandle,
+) -> Result<online_index::CreateDateBatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || online_index::run_create_date_batch(&app))
+        .await
+        .map_err(|e| {
+            user_err(
+                "lib.taskRequestFailed",
+                serde_json::json!({ "error": e.to_string() }),
+            )
+        })?
+}
+
+/// 读本地索引里已补齐的详情（详情面板秒开）：只读内存，**绝不发网络**。
+#[tauri::command]
+async fn online_index_detail(
+    app: tauri::AppHandle,
+    mod_id: i64,
+) -> Option<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || online_index::detail_for_app(&app, mod_id))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// 详情静默补齐：启动时由 Rust 内部自动触发，也可由前端显式调用。
+/// 复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
+#[tauri::command]
+async fn online_index_detail_backfill_start(app: tauri::AppHandle) -> Result<bool, String> {
+    online_index::start_detail_backfill(&app)
+}
+
+/// 请求暂停详情预缓存：当前这一条写完即收手，返回最新状态。
+#[tauri::command]
+async fn online_index_detail_backfill_pause(
+    app: tauri::AppHandle,
+) -> online_index::IndexStatus {
+    let probe = app.clone();
+    tauri::async_runtime::spawn_blocking(move || online_index::pause_detail_backfill(&probe))
+        .await
+        .unwrap_or_default()
+}
+
+/// 暂停 createDate 补齐：当前页完成后保存断点并停止。
+#[tauri::command]
+async fn online_index_create_date_backfill_pause(
+    app: tauri::AppHandle,
+) -> online_index::IndexStatus {
+    let probe = app.clone();
+    tauri::async_runtime::spawn_blocking(move || online_index::pause_create_date_backfill(&probe))
+        .await
+        .unwrap_or_default()
 }
 
 /// v1.2：开关「本地中文搜索与自动索引」（设置 → 通用）。
@@ -3971,6 +4089,13 @@ pub fn run() {
             online_index_sync,
             online_index_pause,
             online_index_search,
+            online_index_list,
+            online_index_create_date_backfill_start,
+            online_index_create_date_backfill_batch,
+            online_index_create_date_backfill_pause,
+            online_index_detail,
+            online_index_detail_backfill_start,
+            online_index_detail_backfill_pause,
     search_local_mods,
     set_enable_indexing,
     set_enable_local_search,

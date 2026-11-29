@@ -26,6 +26,15 @@ export type LoginFlowState =
   | "failed"
   | "cancelled";
 
+/**
+ * 账号窗口关闭时，当前交互流程是否必须立即结束。
+ * `checking` 必须包含：用户可能在验证请求在飞时直接关窗；
+ * 否则 currentAttempt 残留，登录按钮会一直 disabled。
+ */
+export function shouldEndFlowOnWindowClose(state: LoginFlowState): boolean {
+  return state === "openingWindow" || state === "waitingBrowser" || state === "checking";
+}
+
 /** 一轮登录流程的来源 */
 export type LoginKind = "manual" | "silent" | "startup";
 

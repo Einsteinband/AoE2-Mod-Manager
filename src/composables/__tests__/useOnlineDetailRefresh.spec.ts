@@ -39,7 +39,11 @@ vi.mock("../../online/networkError", async () => {
   };
 });
 
-vi.mock("../../online/service", () => ({ modDetail: vi.fn() }));
+// `loadDetail` 先查本地索引详情（命中即零网络）；本文件只测「刷新」路径，索引默认未命中
+vi.mock("../../online/service", () => ({
+  modDetail: vi.fn(),
+  indexDetail: vi.fn(async () => null),
+}));
 
 vi.mock("../../online/translation", () => ({
   activeTranslation: vi.fn(() => null),

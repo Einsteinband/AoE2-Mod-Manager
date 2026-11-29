@@ -20,11 +20,14 @@ const LOCAL_SEARCH_LIMIT = 60;
 const DEBOUNCE_MS = 300;
 
 /** 本地索引搜索命中的一条 → 前端卡片用的 OnlineMod（字段与 OnlineModSummary 同形） */
-function toOnlineMod(item: IndexSearchItem): OnlineMod {
+export function toOnlineMod(item: IndexSearchItem): OnlineMod {
   return {
     modId: item.modId,
     title: item.title,
     creator: item.creator ?? null,
+    // 索引里已存的更新时间：详情页在详情未回包前可直接显示（不额外请求）
+    lastUpdate: item.lastUpdate ?? null,
+    createDate: item.createDate ?? null,
     thumbnail: item.thumbnail ?? null,
     installs: item.installs ?? null,
     installsTruncated: item.installsTruncated ?? false,

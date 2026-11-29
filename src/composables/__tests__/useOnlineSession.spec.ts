@@ -9,6 +9,17 @@ import { flushPromises } from "@vue/test-utils";
  */
 
 const manualActiveMock = vi.hoisted(() => ({ value: false }));
+const authStateMock = vi.hoisted(() => ({ value: "anonymous" }));
+const sessionInfoMock = vi.hoisted(() => ({
+  value: null as null | {
+    loggedIn: boolean;
+    cookieCount: number;
+    windowReady: boolean;
+    storage: string;
+    cookieSource: null;
+    error: null;
+  },
+}));
 
 vi.mock("vue-i18n", async (importOriginal) => {
   const actual = await importOriginal<typeof import("vue-i18n")>();
@@ -33,11 +44,12 @@ vi.mock("../../online/service", () => ({
 }));
 
 vi.mock("../../sessionState", () => ({
+  authState: authStateMock,
   ensureSession: vi.fn(async () => true),
   handleAuthFailure: vi.fn(),
   manualActive: manualActiveMock,
   sessionError: ref(null),
-  sessionInfo: ref(null),
+  sessionInfo: sessionInfoMock,
   sessionPhase: ref("offline"),
   silentActive: ref(false),
   silentNote: ref(null),
@@ -53,7 +65,44 @@ import { probeAccountWindow } from "../../online/service";
 beforeEach(() => {
   vi.clearAllMocks();
   manualActiveMock.value = false;
+  authStateMock.value = "anonymous";
+  sessionInfoMock.value = null;
   vi.mocked(probeAccountWindow).mockResolvedValue("probe-ok");
+});
+
+describe("登录态镜像以 authState 为准", () => {
+  it("服务端已背书 authenticated 时，即使快照 loggedIn=false，UI 也显示已登录", () => {
+    authStateMock.value = "authenticated";
+    sessionInfoMock.value = {
+      loggedIn: false,
+      cookieCount: 9,
+      windowReady: true,
+      storage: "",
+      cookieSource: null,
+      error: null,
+    };
+    const session = useOnlineSession({ reloadAfterLogout: async () => undefined });
+
+    expect(session.loggedIn.value).toBe(true);
+    expect(session.session.value?.loggedIn).toBe(true);
+  });
+
+  it("旧请求 401 不把已认证的本地 session 置空", () => {
+    authStateMock.value = "authenticated";
+    sessionInfoMock.value = {
+      loggedIn: true,
+      cookieCount: 9,
+      windowReady: true,
+      storage: "",
+      cookieSource: null,
+      error: null,
+    };
+    const session = useOnlineSession({ reloadAfterLogout: async () => undefined });
+
+    session.reportUnauthorized({ status: 401 }, "401");
+    expect(session.session.value).not.toBeNull();
+    expect(session.loggedIn.value).toBe(true);
+  });
 });
 
 describe("runProbe 避让 manual 流程", () => {
@@ -80,3 +129,5 @@ describe("runProbe 避让 manual 流程", () => {
     expect(session.probing.value).toBe(false);
   });
 });
+
+

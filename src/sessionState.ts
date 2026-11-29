@@ -13,6 +13,7 @@ export {
   sessionGeneration,
   lastCheckedMs,
   statusMessage,
+  statusMessageKey,
   sessionPhase,
   manualRefreshNonce,
   openSettingsNonce,

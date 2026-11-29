@@ -9,6 +9,14 @@ export interface OnlineMod {
   modId: number;
   title: string;
   creator: string | null;
+  /**
+   * 服务端 `lastUpdate` 原文（ISO 时间串）。仅「本地索引命中」会携带：
+   * 索引里已存该字段，详情未回包前详情页可直接显示，不必为它再发详情请求。
+   * 详情返回后一律以详情值为准（详情是权威源）。
+   */
+  lastUpdate?: string | null;
+  /** 官网 `/Find` 顶层 createDate；本地索引/最早发布使用，缺失为 null。 */
+  createDate?: string | null;
   thumbnail: string | null;
   installs: number | null;
   installsTruncated: boolean;
@@ -211,7 +219,13 @@ export function tagLabel(tag: { modTypeId: number; modTypeName: string }): strin
 export interface FindResult {
   totalCount: number | null;
   isLoggedOn: boolean;
+  /** 官方是否真的给了 isLoggedOn；缺失时不能把它当成“确认未登录” */
+  isLoggedOnKnown?: boolean;
   items: OnlineMod[];
+  /** 官方 errorCode 原值，仅用于诊断；非零不等于列表不可用 */
+  serverCode?: number | null;
+  /** 非零 errorCode 但数据结构完整、分页校验通过时为 true */
+  dataAcceptedDespiteCode?: boolean;
   serverMessage: string | null;
 }
 
@@ -219,6 +233,8 @@ export interface ApiFailure {
   kind: string;
   message: string;
   status: number | null;
+  /** 429 / 503 响应头 Retry-After 的秒数（Rust 侧解析；缺省时前端按 60 秒兜底） */
+  retryAfterSecs?: number | null;
 }
 
 // ---------------- v0.6：离线缓存（%APPDATA%\com.aoe2.modmanager\online_cache.json） ----------------
@@ -587,6 +603,42 @@ export interface IndexStatus {
   lastSyncComplete: boolean;
   /** 最近一轮是否成功 */
   lastSyncOk: boolean;
+  /** 发布时间历史补齐（独立于主索引同步） */
+  createDateBackfill?: CreateDateBackfillStatus;
+  /** 已写入详情的条目数（详情预缓存覆盖率；后端只读统计） */
+  detailCached?: number;
+  /** 详情预缓存是否在跑 */
+  detailRunning?: boolean;
+  /** 本轮详情补齐因下架（404）被跳过的条数（仅内存；新一轮开始清零） */
+  detailSkipped?: number;
+  /** 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增） */
+  newModsCount?: number;
+}
+
+export interface BackfillPageFailure {
+  page: number;
+  reason: string;
+  atMs: number;
+}
+
+export interface CreateDateBackfillStatus {
+  running: boolean;
+  cursor: number;
+  totalPages: number;
+  processed: number;
+  validWritten: number;
+  alreadyPresent: number;
+  missing: number;
+  invalid: number;
+  failedPages: BackfillPageFailure[];
+  lastSuccessAtMs: number;
+  complete: boolean;
+  verified: boolean;
+  startTotal: number;
+  lastError: string;
+  coverage: number;
+  indexed: number;
+  message: string;
 }
 
 /** 本地索引搜索命中的一条：与 OnlineMod 同形，另带中文标题与命中字段 */
@@ -598,8 +650,7 @@ export interface IndexSearchItem extends OnlineMod {
 }
 
 export interface IndexSearchResult {
-  query: string;
-  /** 命中总数（用于分页与「共 N 条」） */
+  query: string;  /** 命中总数（用于分页与「共 N 条」） */
   total: number;
   offset: number;
   limit: number;
@@ -614,8 +665,25 @@ export interface IndexSearchResult {
   cached: number;
   /** 查询里是否含汉字 */
   hasCjk: boolean;
+  /** 当前索引中有有效 createDate、可供本地最早排序的条数 */
+  createDateCoverage?: number;
+  /** 历史 createDate 补齐是否已完成全量覆盖校验 */
+  createDateBackfillComplete?: boolean;
+  /** 历史 createDate 补齐是否正在进行 */
+  createDateBackfillRunning?: boolean;
   lang: string;
   items: IndexSearchItem[];
+}
+
+/** 一次历史补齐点击只返回一页（最多 50 条） */
+export interface CreateDateBatchResult {
+  status: IndexStatus;
+  page: number;
+  totalPages: number;
+  items: IndexSearchItem[];
+  hasMore: boolean;
+  batchSize: number;
+  total: number;
 }
 
 export interface IndexSyncReport {

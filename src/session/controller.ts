@@ -37,6 +37,7 @@ import type {
   SessionAuthState,
   SessionSnapshot,
 } from "./types";
+import { shouldEndFlowOnWindowClose } from "./types";
 import { sessionLog } from "./log";
 
 // ---------------- 超时 / 节拍常量 ----------------
@@ -52,6 +53,8 @@ const NETWORK_PROBE_INTERVAL_MS = 30_000;
 const ACCOUNT_WINDOW_CLOSED_EVENT = "online://account-window-closed";
 /** 真正清除会话凭证后的失效事件（与索引中止事件 `online://index-cancelled` 分离） */
 const SESSION_INVALIDATED_EVENT = "online://session-invalidated";
+
+
 
 // ---------------- 身份 / 流程状态（唯一真源） ----------------
 
@@ -86,6 +89,11 @@ export const statusMessage = computed(() => {
   if (!spec) return "";
   return spec.kind === "key" ? translate(spec.key, spec.params) : spec.text;
 });
+
+/** 当前状态栏消息的 i18n key（纯文本消息返回 null）；供界面判断是否仍在展示过期组合提示。 */
+export const statusMessageKey = computed(() =>
+  statusMessageSpec.value?.kind === "key" ? statusMessageSpec.value.key : null,
+);
 
 export const sessionError = computed(() =>
   sessionErrorRaw.value ? translateBackendMessage(sessionErrorRaw.value) : null,
@@ -240,6 +248,10 @@ function markAuthenticated(status: SessionSnapshot | null, attempt?: ActiveAttem
     sessionErrorRaw.value = errorText(status.error);
   }
   const alreadyAuthenticated = authState.value === "authenticated";
+  // 必须在写入 authState 之前取旧阶段：sessionPhase 是派生值，写入后立刻变 online。
+  // 旧实现先写 authenticated 再判断 wasOnline，导致登录成功永远不会推进 sessionEpoch，
+  // 在线页只能等下一次轮询/刷新才恢复。
+  const wasOnline = sessionPhase.value === "online";
   authState.value = "authenticated";
   if (!alreadyAuthenticated) {
     sessionLog("info", "auth state -> authenticated", {
@@ -247,7 +259,6 @@ function markAuthenticated(status: SessionSnapshot | null, attempt?: ActiveAttem
       kind: attempt?.kind ?? "-",
       generation: sessionGeneration.value,
     });
-    const wasOnline = sessionPhase.value === "online";
     if (!wasOnline) sessionEpoch.value += 1;
   }
   probeNetworkIfNeeded();
@@ -283,18 +294,59 @@ function applyFailure(error: unknown, attempt?: ActiveAttempt): void {
   notify();
 }
 
+/**
+ * 官方 /Installed 明确回 `isLoggedOn=false`：本地有候选凭证，但服务端确认未登录。
+ * 这不是网络/5xx，也不是“公开列表不可用”；只把身份态降为 expired，公开列表仍可浏览。
+ */
+function applyServerLoggedOut(attempt?: ActiveAttempt): void {
+  if (attempt && discardStale(attempt, "applyServerLoggedOut")) return;
+  sessionInfo.value = null;
+  authState.value = "expired";
+  sessionErrorRaw.value = "aoe2mm:err:account.sessionExpired";
+  lastCheckedMs.value = Date.now();
+  sessionLog("info", "server confirmed logged out", {
+    authState: authState.value,
+    probe: "/Installed",
+    attempt: attempt?.id ?? "-",
+  });
+  notify();
+}
+
+/** 探针 200，但官方没有给可解析的 isLoggedOn：认证状态未知，不能猜成已登录。 */
+function applyAuthUnknown(attempt?: ActiveAttempt): void {
+  if (attempt && discardStale(attempt, "applyAuthUnknown")) return;
+  sessionInfo.value = null;
+  authState.value = "unknown";
+  sessionErrorRaw.value = "aoe2mm:err:account.authStateUnknown";
+  lastCheckedMs.value = Date.now();
+  sessionLog("warn", "auth state unknown: probe response has no isLoggedOn", {
+    authState: authState.value,
+    probe: "/Installed",
+    attempt: attempt?.id ?? "-",
+  });
+  notify();
+}
+
 // ---------------- 真实认证探针（只读 API 背书） ----------------
 
 /**
- * 只读认证探针：`online_installed`（/Installed，count=1）需要登录态、零副作用。
- * Cookie / DPAPI / 本地缓存存在都不能背书，必须真实回包 200。
+ * 只读认证探针：`online_installed`（/Installed，count=1）。
+ * Cookie / DPAPI / 本地缓存存在都不能背书；接受两类**服务端**证据：
+ * 1. 官方 `isLoggedOn=true`；
+ * 2. `/Installed` 返回 `totalCount>0` 且含 `userInstalled/userDownloaded=true` 的条目。
+ *
+ * 第93轮实证：官方 `/Installed` 会在**已识别账号**时返回用户自己的已安装列表
+ * （缓存 1794247841242 的 5 条全部 `userInstalled=true`），但顶层 `isLoggedOn`
+ * 仍为 false；官方网页脚本也只以 401/200 判定，不读 `isLoggedOn`。因此不能把
+ * 这个字段当成唯一判据；也不能仅凭 HTTP 200 / Cookie 存在就登录。
+ * isLoggedOn=false 且无任何用户归属条目 → expired；字段缺失且无用户条目 → unknown。
  */
 export function verifyAuthenticated(): Promise<boolean> {
   if (verifyInflight) return verifyInflight;
   const generation = sessionGeneration.value;
   const attemptId = currentAttempt.value?.id ?? null;
   const task = installedMods(1, 1)
-    .then(() => {
+    .then((result) => {
       if (generation !== sessionGeneration.value) return false;
       // 同一代际内旧 attempt 已被新流程抢占：晚到探针不得写回身份态
       if (attemptId !== null && currentAttempt.value?.id !== attemptId) {
@@ -304,8 +356,44 @@ export function verifyAuthenticated(): Promise<boolean> {
         });
         return false;
       }
-      markAuthenticated(sessionInfo.value);
-      return true;
+
+      // 旧载荷可能没有 isLoggedOnKnown；仅在明确 false 时才当作“未知”。
+      const loggedOnKnown = result.isLoggedOnKnown ?? true;
+      const userScoped = result.items.some(
+        (item) => item.userInstalled || item.userDownloaded,
+      );
+      sessionLog("info", "auth probe result", {
+        probe: "/Installed",
+        loggedOn: result.isLoggedOn,
+        loggedOnKnown,
+        serverCode: result.serverCode ?? null,
+        userScopedItems: result.items.filter((item) => item.userInstalled || item.userDownloaded).length,
+        totalCount: result.totalCount,
+        attempt: attemptId ?? "-",
+      });
+
+      if (result.isLoggedOn) {
+        markAuthenticated(sessionInfo.value);
+        return true;
+      }
+      // 服务端返回了“这个账号已安装”的用户归属数据：这是比 isLoggedOn 更强的身份证据。
+      // 仅 HTTP 200 或 items 非空还不够，必须是 userInstalled/userDownloaded=true。
+      if (userScoped) {
+        sessionLog("info", "auth accepted by server user-scoped data", {
+          probe: "/Installed",
+          totalCount: result.totalCount,
+          loggedOn: result.isLoggedOn,
+          attempt: attemptId ?? "-",
+        });
+        markAuthenticated(sessionInfo.value);
+        return true;
+      }
+      if (loggedOnKnown) {
+        applyServerLoggedOut();
+        return false;
+      }
+      applyAuthUnknown();
+      return false;
     })
     .catch((error: unknown) => {
       if (generation !== sessionGeneration.value) return false;
@@ -356,6 +444,9 @@ function runCheck(
         if (ok) {
           markAuthenticated(status);
           statusMessageSpec.value = { kind: "key", key: "statusbar.onlineReady" };
+        } else {
+          // 候选凭证存在但官方未确认：不能继续显示“正在校验”或绿灯。
+          statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
         }
         return ok;
       }
@@ -585,6 +676,7 @@ export function startLogin(reason: LoginReason = "manual"): void {
         }
         // 有名但探针未过：保留窗口，继续等下一轮
         setFlow("waitingBrowser", attempt);
+        statusMessageSpec.value = { kind: "key", key: "statusbar.loginWaitingBrowser" };
       } catch (e) {
         attempt.verifying = false;
         sessionLog("info", "manual poll tick did not finish", {
@@ -606,6 +698,7 @@ export function cancelLogin(reason = "user-cancelled"): void {
   cancelAttempt(attempt, reason);
   void closeLoginWindow().catch(() => undefined);
   setFlow("idle", attempt);
+  statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
   notify();
 }
 
@@ -682,18 +775,34 @@ export function startSilentReauth(reason: string): void {
 /**
  * 所有业务模块的认证失败统一走这里：分类 → 身份态 → 按策略触发静默恢复。
  * 下载队列 / 列表 / 详情 / 探针不得各自维护认证状态。
+ *
+ * 登录流程进行中（manual / silent）收到 401 时不得立刻把身份态降为 expired：
+ * 这类 401 往往来自“登录前发出、登录后才回包”的旧请求，属于确认期噪声。
+ * 流程本身仍必须由服务端探针背书，未通过不会显示 authenticated。
  */
 export function handleAuthFailure(error: unknown, message?: string): void {
+  const category = classifyAuthError(error);
+  if (category === "unauthenticated" && currentAttempt.value) {
+    if (message) sessionErrorRaw.value = message;
+    sessionLog("info", "401 ignored while auth attempt active", {
+      attempt: currentAttempt.value.id,
+      kind: currentAttempt.value.kind,
+      flowState: flowState.value,
+      authState: authState.value,
+    });
+    notify();
+    return;
+  }
   applyFailure(error);
   if (message) sessionErrorRaw.value = message;
-  if (classifyAuthError(error) === "unauthenticated") {
+  if (category === "unauthenticated") {
     // manual 流程活动期间不打断用户操作；其余情况尝试一次静默恢复
     if (currentAttempt.value?.kind !== "manual") {
       startSilentReauth(translate("online.reasonUnauthorized"));
     }
   }
   sessionLog("info", "auth failure handled", {
-    kind: classifyAuthError(error),
+    kind: category,
     authState: authState.value,
   });
   notify();
@@ -792,11 +901,17 @@ function onAccountWindowClosed(payload: unknown): void {
     // 成功后用户手动关窗：保持 authenticated，只把流程收回 idle。
     dismissActiveAttempt(attempt, `window-${reason}`);
     setFlow("idle", attempt);
+    statusMessageSpec.value = { kind: "key", key: "statusbar.onlineReady" };
+    notify();
     return;
   }
-  if (flowState.value === "openingWindow" || flowState.value === "waitingBrowser") {
+  if (shouldEndFlowOnWindowClose(flowState.value)) {
+    // 关键：checking 阶段也必须结束。cancelAttempt 会停轮询 / 标记取消，
+    // isLive=false 使旧 Promise 晚返回时无法再写 waitingBrowser。
     cancelAttempt(attempt, `window-${reason}`);
     setFlow("idle", attempt);
+    statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
+    notify();
   }
 }
 

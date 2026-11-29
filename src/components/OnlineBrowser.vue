@@ -159,6 +159,9 @@ const {
   hasMore,
   onlySubscribed,
   noCacheOffline,
+  localEarliest,
+  restoreServerRecent,
+  createDateCoverage,
   activeTag,
   sentinel,
   reload,
@@ -398,7 +401,12 @@ async function onMenuSelect(itemId: string): Promise<void> {
     case "install": {
       cardMenu.close();
       if (sessionPhase.value !== "online") {
-        showToast(t("online.offlineBlocked"), "error");
+        showToast(
+          sessionPhase.value === "checking"
+            ? t("statusbar.accountChecking")
+            : t("online.offlineBlocked"),
+          "error",
+        );
         return;
       }
       const entry = installed.localIndex.value[id] ?? null;
@@ -542,6 +550,7 @@ function closeMenuRename(): void {
 
 const {
   session,
+  loggedIn,
   sessionError,
   waitingLogin,
   loginFlowState,
@@ -580,6 +589,7 @@ async function openAccountCenter(): Promise<void> {
 const {
   indexStatus,
   indexSyncBusy,
+  createDateBackfillVerified,
   indexReady,
   indexBuilding,
   refreshIndexStatus,
@@ -602,6 +612,18 @@ const {
 
 const selected = selection.selected;
 
+/** 最早发布本地结果的覆盖提示：只展示真实覆盖，不把部分数据说成完整 */
+const earliestCoverageText = computed(() => {
+  const indexed = indexStatus.value?.indexed ?? 0;
+  const covered = createDateCoverage.value;
+  if (!indexed) return "";
+  return t("online.earliestCoverage", { n: covered, total: indexed });
+});
+
+const earliestIncomplete = computed(
+  () => createDateCoverage.value < (indexStatus.value?.indexed ?? 0) || !createDateBackfillVerified.value,
+);
+
 /** 本机安装索引的读取错误（详情面板「本地状态」行下方显示） */
 const localIndexError = installed.localIndexError;
 
@@ -613,7 +635,7 @@ const loginStageText = computed(() => {
     case "openingWindow":
       return t("statusbar.loginOpening");
     case "waitingBrowser":
-      return t("statusbar.loginWaitingBrowser");
+      return t("statusbar.loginWaitingShort");
     case "checking":
       return t("statusbar.loginVerifying");
     case "success":
@@ -626,12 +648,38 @@ const loginStageText = computed(() => {
 // ---------------- 派生视图 ----------------
 
 /**
+ * 发布时间排序（最新 / 最早）的卡片状态补全。
+ *
+ * 纯索引条目只有列表骨架，服务端字段 `userInstalled` / `updateAvailable` 一律是默认值，
+ * 直接渲染会让状态区整片空白。这里只用**本机安装索引**（磁盘事实）补「已安装 / 已订阅」，
+ * 不猜测未下载的订阅态，也不伪造 `updateAvailable`（离线没有版本对比的可靠依据）。
+ */
+function withLocalState(mods: OnlineMod[]): OnlineMod[] {
+  if (!mods.length) return mods;
+  let changed = false;
+  const next = mods.map((mod) => {
+    const installedHere = installedEntryOf(mod.modId) !== null;
+    if (mod.userInstalled === installedHere) return mod;
+    changed = true;
+    return { ...mod, userInstalled: installedHere };
+  });
+  return changed ? next : mods;
+}
+
+/**
  * 网格实际渲染的列表。
- * 本地搜索态 → 本地索引结果；收藏 → 按 modId 过滤已加载条目（绝不重新请求）；否则官方列表。
+ * 本地搜索态 → 本地索引结果；发布时间（最新 / 最早）→ 本地索引列表（已在 useOnlineList 里分流）；
+ * 收藏 → 按 modId 过滤已加载条目（绝不重新请求）；否则官方列表。
  * 单一出口：模板里所有「有没有内容」的判断都读它，避免两套搜索互相串台。
  */
 const visibleItems = computed<OnlineMod[]>(() => {
-  const base = localMode.value ? localItems.value : list.visibleOfficialItems.value;
+  // createDate 的两个方向都只读 online_index：这里的数据源只能是索引列表，
+  // 不能再掺入 online_cache / 服务器页，否则又会出现三来源混拼的乱序。
+  let base: OnlineMod[];
+  if (localMode.value) base = localItems.value;
+  else if (localEarliest.value) base = withLocalState(list.visibleOfficialItems.value);
+  else base = list.visibleOfficialItems.value;
+
   if (sort.value !== ONLINE_SIZE_SORT) return base;
   const sizedBase = localMode.value
     ? base
@@ -702,7 +750,8 @@ function coverPlanOf(mod: OnlineMod | null) {
     origin: useLocal ? "local" : "online",
     localPaths: useLocal && entry ? localCoverPaths(modRoot.value, entry.kind, entry.folderName) : [],
     cachedUrl: thumbs.localThumbs[mod.modId] ?? null,
-    remoteUrl: mod.thumbnail,
+    // 本地缓存查询完成前，绝不把官网 URL 交给 <img>：否则已缓存封面会先发起网络加载。
+    remoteUrl: thumbs.isChecked(mod.modId) ? mod.thumbnail : null,
     toAssetUrl: assetUrl,
   });
 }
@@ -764,6 +813,7 @@ function refreshSelectedCover(): void {
 
 /** 后台封面下载失败回执：仅把本次手动重试对应的失败提示为「下载失败」 */
 function handleImagesFailed(images: FailedImage[]): void {
+  thumbs.markFailed(images);
   for (const item of images) {
     if (retryCoverModId.value === item.modId) {
       retryCoverModId.value = null;
@@ -996,9 +1046,11 @@ async function boot(): Promise<void> {
     return;
   }
 
-  // ④ 离线：分类字典用内置兜底；静默 SSO 由 Controller 按策略统一发起，本页不另起流程
+  // ④ 未登录也必须加载公开列表：/Find 与 /Tags 是公开接口，登录态只限制下载 /
+  //    订阅 / 收藏等受保护操作。先展示本地缓存，没有缓存再由列表层请求 /Find。
   await loadTags();
   setStatusMessageKey("statusbar.offlineHint");
+  await reload(false);
 }
 
 onMounted(() => {
@@ -1066,10 +1118,22 @@ onUnmounted(() => {
             <template v-if="localSearching">{{ t("online.loadingSuffix") }}</template>
           </template>
           <template v-else>
-            {{ activeTagName }} ·
-            {{ items.length
-            }}<template v-if="totalCount !== null">{{ t("online.totalSuffix", { n: totalCount }) }}</template>
-            <template v-if="loading">{{ t("online.loadingSuffix") }}</template>
+            <!-- 只有「最早发布」需要说明数据来自本地索引并给出切回入口；
+                 最新发布（DESC）同样是本地索引，但顺序与总数和普通列表一致，走下面的常规提示。 -->
+            <template v-if="localEarliest && order === 'ASC'">
+              {{ t("online.earliestLocal") }} · {{ earliestCoverageText }}
+              <template v-if="earliestIncomplete"> · {{ t("online.earliestPartial") }}</template>
+              <button type="button" class="lt-link" @click="restoreServerRecent">
+                {{ t("online.earliestBackToRecent") }}
+              </button>
+            </template>
+            <template v-else>
+              {{ activeTagName }} ·
+              {{ items.length
+              }}<template v-if="totalCount !== null">{{ t("online.totalSuffix", { n: totalCount }) }}</template>
+              <template v-if="loading">{{ t("online.loadingSuffix") }}</template>
+              <template v-if="sort === ONLINE_SIZE_SORT"> · {{ t("online.sizeSortPartial") }}</template>
+            </template>
           </template>
         </span>
       </div>
@@ -1107,7 +1171,21 @@ onUnmounted(() => {
         <!-- v0.6：已删除全屏「正在检查登录状态」蒙层。有缓存就直接出列表；
              既没缓存又没登录才显示登录面板，校验进行中只在面板里加一行 🟡 提示。 -->
         <!-- v1.1：本地搜索态下不管登录/官方列表，直接走下面的本地分支 -->
-        <div v-if="!localMode && !items.length && !session?.loggedIn" class="state-panel">
+        <!-- v0.6.1：登录面板只用于「已订阅」这种确实需要账号的空态。
+             公开列表即使未登录，也必须优先显示 loading / error / offline / empty，
+             不能被登录面板挡住；否则一次 /Find 超时就会被误判成“必须登录才能浏览”。 -->
+        <div
+          v-if="
+            !localMode &&
+            onlySubscribed &&
+            !items.length &&
+            !loggedIn &&
+            !loading &&
+            !error &&
+            sessionPhase !== 'checking'
+          "
+          class="state-panel"
+        >
           <h2>{{ t("online.sessionConnectTitle") }}</h2>
           <p>{{ t("online.sessionConnectBody") }}</p>
           <p v-if="loginStageText" class="online-silent">
@@ -1156,7 +1234,7 @@ onUnmounted(() => {
               {{ t("online.localSearchDisabledHint") }}
             </p>
             <p v-else>{{ t("online.localSearchEmptyBody") }}</p>
-            <p v-if="!session?.loggedIn" class="note">{{ t("online.localSearchNeedLogin") }}</p>
+            <p v-if="!loggedIn" class="note">{{ t("online.localSearchNeedLogin") }}</p>
             <p v-else-if="indexSyncBusy" class="note">{{ t("online.localSearchBuildingShort") }}</p>
             <p v-else-if="!indexReady" class="note">{{ t("online.localSearchNotReady") }}</p>
             <p v-else-if="indexBuilding" class="note">
@@ -1164,7 +1242,7 @@ onUnmounted(() => {
             </p>
             <!-- v2.0：正常状态不再提供「立即建立索引」——自动任务与失败重试统一在底部状态栏 -->
             <div class="login-actions">
-              <button v-if="!session?.loggedIn" type="button" @click="startLogin()">
+              <button v-if="!loggedIn" type="button" @click="startLogin()">
                 {{ t("online.openLogin") }}
               </button>
               <button
@@ -1202,6 +1280,13 @@ onUnmounted(() => {
             <p class="note">{{ t("online.listLoadingBody", { n: PAGE_SIZE }) }}</p>
           </div>
 
+          <div v-else-if="localEarliest && !visibleItems.length && !loading" class="state-panel">
+            <h2>{{ t("online.earliestEmptyTitle") }}</h2>
+            <p>{{ t("online.earliestEmptyBody") }}</p>
+            <p v-if="earliestIncomplete" class="note">{{ t("online.earliestNeedBackfill") }}</p>
+            <p v-if="earliestIncomplete" class="note">{{ t("online.earliestSyncHint") }}</p>
+          </div>
+
           <div v-else-if="!visibleItems.length" class="state-panel">
             <h2>{{ t("online.listEmptyTitle") }}</h2>
             <p>{{ t("online.listEmptyBody") }}</p>
@@ -1210,13 +1295,17 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <div v-else-if="sessionPhase === 'checking' && !localMode" class="offline-strip">
+            🟡 {{ loginStageText || t("statusbar.accountChecking") }}
+          </div>
           <!-- 离线 + 有缓存：列表照常展示，只在上方加一条不可下载的提示（本地搜索视图不插这条） -->
-          <div v-else-if="!session?.loggedIn && !localMode" class="offline-strip">
+          <div v-else-if="!loggedIn && !localMode" class="offline-strip">
             ⚪ {{ t("online.offlineCacheNotice") }}
           </div>
         </template>
 
-        <!-- 卡片本体：本地与在线共用同一套网格骨架（.card-grid + --card-size + list-mode） -->
+        <!-- 卡片本体：本地与在线共用同一套网格骨架（.card-grid + --card-size + list-mode）
+             单一数据源：visibleItems（本地搜索 / 发布时间索引流 / 官方列表） -->
         <template #cards>
           <OnlineModCard
             v-for="mod in visibleItems"
@@ -1247,7 +1336,7 @@ onUnmounted(() => {
                 <span class="spinner"></span>{{ t("online.loadingMore") }}
               </template>
               <template v-else-if="hasMore">{{ t("online.scrollMore") }}</template>
-              <template v-else>{{ t("online.endOfList", { n: items.length }) }}</template>
+              <template v-else>{{ t("online.endOfList", { n: visibleItems.length }) }}</template>
             </div>
           </template>
         </template>

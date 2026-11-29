@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use cookie::Expiration;
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::models::Settings;
@@ -427,18 +428,32 @@ pub fn clear_login_cache(app: &AppHandle) -> Result<String, String> {
 /// 先用 cookies_for_url(api) 精确匹配目标域，避免把 www.ageofempires.com 上的
 /// WordPress/Analytics Cookie 误判成登录态（这正是之前登录窗口“秒关”的原因）。
 pub fn collect_cookie_header(webview: &WebviewWindow) -> Result<String, String> {
+    collect_cookie_header_inner(webview, true)
+}
+
+/// 认证探针专用：跳过 5 秒内存缓存，保证登录窗口刚落下的 Cookie 立刻参与探针。
+/// 普通业务请求仍走缓存，避免每页 /Find 都全量遍历 WebView2 Cookie。
+pub fn collect_cookie_header_fresh(webview: &WebviewWindow) -> Result<String, String> {
+    collect_cookie_header_inner(webview, false)
+}
+
+fn collect_cookie_header_inner(webview: &WebviewWindow, use_cache: bool) -> Result<String, String> {
     // 缓存命中：5 秒内复用上次拼装结果，避免轮询时重复全量遍历 WebView2 Cookie。
     // 登录成功 / 退出登录时会主动调 invalidate_cookie_header_cache() 失效。
-    if let Ok(slot) = COOKIE_HEADER_CACHE.lock() {
-        if let Some((at, header)) = slot.as_ref() {
-            if at.elapsed() < COOKIE_HEADER_TTL {
-                log::debug!(
-                    target: "account",
-                    "Cookie 头缓存命中（{} 秒前拼，{} 字节）",
-                    at.elapsed().as_secs(),
-                    header.len()
-                );
-                return Ok(header.clone());
+    // 认证探针必须传 use_cache=false：登录跳转完成与 Cookie 落盘之间没有可靠的失效点，
+    // 5 秒缓存会让刚登录后的第一次探针继续拿登录前的旧 header。
+    if use_cache {
+        if let Ok(slot) = COOKIE_HEADER_CACHE.lock() {
+            if let Some((at, header)) = slot.as_ref() {
+                if at.elapsed() < COOKIE_HEADER_TTL {
+                    log::debug!(
+                        target: "account",
+                        "Cookie 头缓存命中（{} 秒前拼，{} 字节）",
+                        at.elapsed().as_secs(),
+                        header.len()
+                    );
+                    return Ok(header.clone());
+                }
             }
         }
     }
@@ -470,22 +485,22 @@ pub fn collect_cookie_header(webview: &WebviewWindow) -> Result<String, String> 
     let mut header_source = "cookies_for_url(api)";
     let mut chosen = targeted;
     if chosen.is_empty() {
-        // 退回全量过滤（同样只记录名称与域，不记录值）
+        // 退回全量后仍必须按目标 URL 的 scheme/host/path/过期时间逐条过滤。
+        // 不能用“域名以 ageofempires.com 结尾”一把抓：那会把 auth / www 子域上的
+        // AgeAuthSession、PHPSESSID 塞进 api 请求，浏览器绝不会这样发。
         let all = webview.cookies().unwrap_or_default();
+        let now = time::OffsetDateTime::now_utc();
         let filtered: Vec<_> = all
             .into_iter()
-            .filter(|c| {
-                let host = c.domain().unwrap_or_default().trim_start_matches('.').to_lowercase();
-                host.ends_with("ageofempires.com")
-            })
+            .filter(|c| cookie_applies_to_target(c, "https", "api.ageofempires.com", "/", now))
             .collect();
         log::info!(
             target: "account",
-            "api 目标域无 Cookie，退回全量过滤得到 {} 条：{}",
+            "api 目标域无 Cookie，按目标域过滤后得到 {} 条：{}",
             filtered.len(),
             describe_cookies(&filtered)
         );
-        header_source = "全量 fallback(domain=ageofempires.com)";
+        header_source = "全量 fallback(target-scope)";
         chosen = filtered;
     }
 
@@ -497,21 +512,12 @@ pub fn collect_cookie_header(webview: &WebviewWindow) -> Result<String, String> 
         }
         let name = cookie.name().to_string();
         if let Some(slot) = jar.iter_mut().find(|(n, _)| n == &name) {
+            // 同名只保留一条；cookies_for_url 已按作用域过滤，这里按最后出现的
+            // 新值覆盖旧值。绝不跨域补入，避免旧域凭证覆盖新登录。
             slot.1 = value;
         } else {
             jar.push((name, value));
         }
-    }
-
-    // 病灶B：jar 里没有真凭证时，补入 auth / www 域的关键 Cookie
-    // （只在缺凭证时多一次全量读取，正常已登录的请求不受影响）
-    if !has_real_credential(&join_header(&jar)) {
-        let added = merge_auth_credentials(webview, &mut jar);
-        log::info!(
-            target: "account",
-            "补入 auth/www 域凭证：{}",
-            if added.is_empty() { "(无)".to_string() } else { added.join(", ") }
-        );
     }
 
     // 诊断：这个 header 实际装了哪些 name，以及它是从哪个渠道来的
@@ -538,6 +544,50 @@ pub fn collect_cookie_header(webview: &WebviewWindow) -> Result<String, String> 
     }
 
     Ok(header)
+}
+
+/// 判断一条 Cookie 是否真的会随浏览器请求发往目标 URL。
+/// 规则对齐 RFC 6265：Domain 必须匹配目标 host（含子域），Path 必须前缀匹配，
+/// 已过期的持久 Cookie 不再发送。用于全量 fallback，避免跨子域注入凭证。
+fn cookie_applies_to_target(
+    cookie: &cookie::Cookie<'static>,
+    scheme: &str,
+    host: &str,
+    request_path: &str,
+    now: time::OffsetDateTime,
+) -> bool {
+    let target_host = host.trim_start_matches('.').to_ascii_lowercase();
+    let Some(cookie_domain) = cookie.domain().map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+    else {
+        // host-only Cookie 的原始 host 无法从 cookie crate 恢复；fallback 宁可漏发，
+        // 也不能把 auth/www 子域的 host-only Cookie 注入 api 请求。
+        return false;
+    };
+    let domain_ok = target_host == cookie_domain
+        || target_host.ends_with(&format!(".{cookie_domain}"));
+    if !domain_ok {
+        return false;
+    }
+
+    let cookie_path = cookie.path().unwrap_or("/");
+    let path_ok = if cookie_path == "/" || request_path == cookie_path {
+        true
+    } else {
+        request_path.starts_with(cookie_path)
+            && request_path[cookie_path.len()..].starts_with('/')
+    };
+    if !path_ok {
+        return false;
+    }
+
+    if cookie.secure().unwrap_or(false) && scheme != "https" {
+        return false;
+    }
+
+    match cookie.expires() {
+        Some(Expiration::DateTime(expires)) => expires > now,
+        _ => true,
+    }
 }
 
 /// 会话来源：webview = WebView2 内实时 Cookie；cache = DPAPI 加密缓存
@@ -625,7 +675,8 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
     let settings: Settings = settings::load_for_app(app);
     log_remember_login_once(settings.remember_login);
     let window = ensure_account_window(app, HOME_URL, false, None, "session-probe")?;
-    let header = collect_cookie_header(&window)?;
+    let header = collect_cookie_header_fresh(&window)?;
+    let live_candidate = !header.is_empty() && has_auth_candidate(&header);
 
     if !header.is_empty() && has_real_credential(&header) {
         // 诊断：先回答“这份 header 里到底有没有真凭证”
@@ -685,6 +736,19 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
         // 登录成功后的第一次探测：把全量 Cookie 快照打一次（全进程仅一次）
         log_all_cookies_once(&window);
         log::info!(target: "account", "credential-candidate：取到 WebView2 Cookie 头，长度={} 字节（内容不打印；仍非 authenticated，待 API 探针背书）", header.len());
+        return Ok(SessionProbe { header, source: SessionSource::Webview });
+    }
+
+    // 实时 header 有 WordPress / 官方票据，但缺 API 域票据：仍然必须使用实时值，
+    // 不能回退 DPAPI 旧缓存。旧缓存会覆盖用户刚刚完成的网页登录，是“官网已登录、
+    // 管理器仍用旧凭证”的另一条路径。是否真登录交给 API 探针，不在这里伪造。
+    if live_candidate {
+        log::info!(
+            target: "account",
+            "credential-candidate：WebView2 有实时登录候选（{} 字节），但缺 API 域完整票据；使用实时 header，不回退旧缓存",
+            header.len()
+        );
+        log_key_credentials(&header);
         return Ok(SessionProbe { header, source: SessionSource::Webview });
     }
 
@@ -868,92 +932,47 @@ fn log_cookie_names_diagnostic(header: &str) {
     );
     log::info!(
         target: "account",
-        "凭证判定明细：wordpress_logged_in={} AgeAuthSession={} PHPSESSID={}",
+        "凭证判定明细：wordpress_logged_in={} AgeOfEmpiresServices={} AgeAuthSession={} PHPSESSID={}",
         has(WP_LOGIN_KEY),
+        has(AGE_SERVICES_KEY),
         has(AGE_AUTH_KEY),
         has(PHP_SESSID_KEY)
     );
 }
 
-/// 真正的登录凭证 Cookie 名（子串匹配：`wordpress_logged_in_` 后面还带 hash）
-const AUTH_CRED_KEYS: [&str; 3] = ["AgeAuthSession", "wordpress_logged_in", "PHPSESSID"];
-
 /// 一等凭证：WordPress 登录 Cookie（真实名字带 hash 后缀，用子串匹配）
 const WP_LOGIN_KEY: &str = "wordpress_logged_in";
-/// 辅助凭证：`AgeAuthSession` 单独存在不算登录，必须同时有 `PHPSESSID` 才认
+/// API 域上的官方认证票据（ASP.NET Cookie，名字本身以点开头）。
+/// 这是浏览器访问 `api.ageofempires.com` 时**真正会带上的**凭证；
+/// `AgeAuthSession` 作用域是 `.auth.ageofempires.com`，浏览器不会把它发给 api。
+const AGE_SERVICES_KEY: &str = "AgeOfEmpiresServices";
+/// 登录站辅助标记（仅用于诊断 / 登录完成判定，不进入 api Cookie 头）
 const AGE_AUTH_KEY: &str = "AgeAuthSession";
 const PHP_SESSID_KEY: &str = "PHPSESSID";
 
-/// 这份 Cookie 头里是否含真实登录凭证（只判 name，不判 domain / expires）。
-///
-/// v0.4.9 收紧（假登录根因）：
-/// - **必须同时有 `wordpress_logged_in_*` 与 `AgeAuthSession` 才算真登录**；
-/// - 只有 `wordpress_logged_in`（缺 `AgeAuthSession`）= 授权跳链未走完，API 实际会 401；
-/// - 只有 `AgeAuthSession`（缺 `wordpress_logged_in`）= 登录未完成，同样不算；
-/// - 游客态的 `PHPSESSID` / 单独某条凭证一律不认。
+/// 这份 Cookie 头里是否含“登录已完成”的候选凭证（只判 name）。
 pub fn has_real_credential(header: &str) -> bool {
     let names = header_names(header);
     let has = |key: &str| names.iter().any(|n| n.contains(key));
-    has(WP_LOGIN_KEY) && has(AGE_AUTH_KEY)
+    has(WP_LOGIN_KEY) && has(AGE_SERVICES_KEY)
 }
 
-/// 把 jar 拼回 Cookie 头字符串
-/// `CreateCookie` 要求域级 Cookie 的 domain 带前导点；cookie crate 给出的 domain 不带点，
-/// 直接沿用会变成 host-only cookie（`api.ageofempires.com` 收不到），冷启动后登录态就丢了。
-/// 空串原样返回（保持调用方原意图），已有点的也原样返回。
+/// 是否出现了任一登录候选（用于决定“用 WebView 实时 header”还是“回退 DPAPI 缓存”）。
+/// 只要实时 header 里有 WordPress 登录态或官方票据，就必须用实时值；绝不能拿旧缓存覆盖新登录。
+pub fn has_auth_candidate(header: &str) -> bool {
+    let names = header_names(header);
+    let has = |key: &str| names.iter().any(|n| n.contains(key));
+    has(WP_LOGIN_KEY) || has(AGE_SERVICES_KEY) || has(AGE_AUTH_KEY)
+}
+
+/// 把 cookie crate 去掉前导点的 domain 还原成 WebView2 `CreateCookie` 需要的域级形式。
+/// 空串原样返回（host-only），已有点的也原样返回。
 fn ensure_dot_prefix(d: &str) -> String {
     if d.is_empty() || d.starts_with('.') {
         d.to_string()
     } else {
         format!(".{d}")
     }
-}
-
-fn join_header(jar: &[(String, String)]) -> String {
-    jar.iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// 病灶B：`cookies_for_url(api)` 只返回“能发给 api 域的那批”，天然排除了
-/// `AgeAuthSession[domain=auth.ageofempires.com]` 与 `PHPSESSID[domain=www.ageofempires.com]`。
-/// 这里把 auth / www 域上的关键凭证补进 jar；**已存在的同名项一律跳过（不覆盖游客 Cookie）**。
-fn merge_auth_credentials(webview: &WebviewWindow, jar: &mut Vec<(String, String)>) -> Vec<String> {
-    let all = match webview.cookies() {
-        Ok(all) => all,
-        Err(e) => {
-            log::warn!(target: "account", "补入凭证时读取全量 Cookie 失败：{e}");
-            return Vec::new();
-        }
-    };
-
-    let mut added: Vec<String> = Vec::new();
-    for cookie in all.iter() {
-        let name = cookie.name().to_string();
-        if !AUTH_CRED_KEYS.iter().any(|key| name.contains(key)) {
-            continue;
-        }
-        let domain = cookie
-            .domain()
-            .unwrap_or_default()
-            .trim_start_matches('.')
-            .to_lowercase();
-        if !(domain.ends_with("auth.ageofempires.com") || domain.ends_with("www.ageofempires.com")) {
-            continue;
-        }
-        let value = cookie.value().to_string();
-        if value.is_empty() {
-            continue;
-        }
-        // 不覆盖 jar 里已有的同名项
-        if jar.iter().any(|(n, _)| n == &name) {
-            continue;
-        }
-        added.push(name.clone());
-        jar.push((name, value));
-    }
-    added
 }
 
 fn now_ms() -> u64 {
@@ -1410,7 +1429,7 @@ fn is_aoe_host(host: &str) -> bool {
 /// **必须在非主线程调用**（内部会创建/复用 WebView2 窗口）。
 pub fn ensure_session(app: &AppHandle) -> Result<String, String> {
     let before = match ensure_account_window(app, HOME_URL, false, None, "startup-session") {
-        Ok(win) => collect_cookie_header(&win).unwrap_or_default(),
+        Ok(win) => collect_cookie_header_fresh(&win).unwrap_or_default(),
         Err(e) => {
             log::warn!(target: "account", "自动重登前读取旧 Cookie 失败：{e}");
             String::new()
@@ -1474,7 +1493,7 @@ pub fn ensure_session(app: &AppHandle) -> Result<String, String> {
         }
 
         // ② 已离开 SSO 域名：按 Cookie 判定
-        let header = match collect_cookie_header(&window) {
+        let header = match collect_cookie_header_fresh(&window) {
             Ok(h) => h,
             Err(_) => continue,
         };
@@ -1559,16 +1578,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cookie_domain_filter_accepts_subdomains() {
-        let accept = |domain: &str| {
-            let host = domain.trim_start_matches('.').to_lowercase();
-            host.ends_with("ageofempires.com")
+    fn cookie_domain_filter_accepts_api_scope_only() {
+        let now = time::OffsetDateTime::now_utc();
+        let make = |domain: &str, path: &str, expires: Option<time::OffsetDateTime>| {
+            let mut builder = cookie::Cookie::build(("k", "v"))
+                .domain(domain.to_string())
+                .path(path.to_string())
+                .secure(true);
+            if let Some(expires) = expires {
+                builder = builder.expires(expires);
+            }
+            builder.build()
         };
-        assert!(accept(".ageofempires.com"));
-        assert!(accept("api.ageofempires.com"));
-        assert!(accept("auth.ageofempires.com"));
-        assert!(!accept(".ageofempires.com.evil.tld"));
-        assert!(!accept("login.live.com"));
+
+        // api.ageofempires.com 会收到父域 .ageofempires.com 的 Cookie
+        assert!(cookie_applies_to_target(
+            &make(".ageofempires.com", "/", None),
+            "https",
+            "api.ageofempires.com",
+            "/",
+            now
+        ));
+        // 浏览器绝不会把 auth/www 子域 Cookie 发给 api
+        assert!(!cookie_applies_to_target(
+            &make(".auth.ageofempires.com", "/", None),
+            "https",
+            "api.ageofempires.com",
+            "/",
+            now
+        ));
+        assert!(!cookie_applies_to_target(
+            &make(".www.ageofempires.com", "/", None),
+            "https",
+            "api.ageofempires.com",
+            "/",
+            now
+        ));
+        // Path 不匹配 / 已过期也不能带
+        assert!(!cookie_applies_to_target(
+            &make(".ageofempires.com", "/wp-admin", None),
+            "https",
+            "api.ageofempires.com",
+            "/",
+            now
+        ));
+        assert!(!cookie_applies_to_target(
+            &make(".ageofempires.com", "/", Some(now - time::Duration::seconds(1))),
+            "https",
+            "api.ageofempires.com",
+            "/",
+            now
+        ));
+    }
+
+    #[test]
+    fn api_credential_requires_wordpress_and_api_domain_ticket() {
+        // API 域真实可见的组合：WP + .AgeOfEmpiresServices
+        assert!(has_real_credential(
+            "wordpress_logged_in_x=1; .AgeOfEmpiresServices=ticket"
+        ));
+        // 只有跨域 AgeAuthSession 不算 API 凭证
+        assert!(!has_real_credential(
+            "wordpress_logged_in_x=1; AgeAuthSession=old"
+        ));
+        assert!(!has_real_credential(".AgeOfEmpiresServices=ticket"));
+        assert!(!has_real_credential("PHPSESSID=guest"));
+        // 但实时 header 出现 WP 时仍应阻止回退旧缓存
+        assert!(has_auth_candidate("wordpress_logged_in_x=1; PHPSESSID=guest"));
     }
 
     /// 登录入口只剩微软 / Xbox 一条（v3.3 用户指令：移除 Steam 与 PlayStation）。

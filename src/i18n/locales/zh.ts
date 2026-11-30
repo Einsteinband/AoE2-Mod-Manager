@@ -9,7 +9,7 @@ export default {
     nameShort2: "帝国 II · 模组管理器",
     mediumName: "帝国 II · 模组",
     shortName: "帝国 II",
-    taglinePrefix: "v0.6.1 · by ",
+    taglinePrefix: "v0.6.2 · by ",
     author: "Einsteinband",
     authorTitle: "打开作者 GitHub 主页（系统浏览器）",
     windowTitle: "AoE2 Mod Manager",
@@ -814,6 +814,7 @@ export default {
     progress: "进度：{current} / {total}",
     idle: "空闲/未开始",
     syncing: "同步中...",
+    allDone: "已全部完成",
     invalidNote: "失效条目是按「索引总条目 − 官网在架数量」推算的，只有完整同步过一轮后才准确。",
     dataSyncNote:
       "一次性获取完整的发布时间、简介、版本号等详情。完成后，按时间排序和点开详情都将纯本地秒开（首次需较长时间，支持断点续传）。",

@@ -79,6 +79,7 @@ function status(overrides: Record<string, unknown> = {}) {
     lastSyncOk: false,
     detailCached: 0,
     detailRunning: false,
+    detailPending: 0,
     ...overrides,
   };
 }
@@ -254,6 +255,32 @@ describe("IndexTab 仪表盘", () => {
     await start.trigger("click");
     await flushPromises();
     expect(indexDetailBackfillStart).toHaveBeenCalled();
+  });
+
+  it("数据同步角标三态：空闲待补 0 → 已全部完成；空闲有待补 → 空闲；补齐中 → 同步中", async () => {
+    // 空闲 + 待补 0 → 已全部完成
+    indexBar.status = status({ indexed: 120, detailCached: 120, detailPending: 0 }) as never;
+    let wrapper = mount(IndexTab);
+    await flushPromises();
+    let cards = wrapper.findAll(".index-card");
+    let card = cards[cards.length - 1];
+    expect(card.find(".index-phase").text()).toBe("index.allDone");
+
+    // 空闲 + 待补 > 0 → 空闲
+    indexBar.status = status({ indexed: 120, detailCached: 30, detailPending: 90 }) as never;
+    wrapper = mount(IndexTab);
+    await flushPromises();
+    cards = wrapper.findAll(".index-card");
+    card = cards[cards.length - 1];
+    expect(card.find(".index-phase").text()).toBe("index.idle");
+
+    // 补齐中 → 同步中
+    indexBar.status = status({ detailRunning: true, detailPending: 90 }) as never;
+    wrapper = mount(IndexTab);
+    await flushPromises();
+    cards = wrapper.findAll(".index-card");
+    card = cards[cards.length - 1];
+    expect(card.find(".index-phase").text()).toBe("index.syncing");
   });
 
   it("统计提示：新增 Mod 显示在列表索引卡，跳过的失效条目显示在数据同步卡（0 时不显示）", async () => {

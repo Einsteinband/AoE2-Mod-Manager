@@ -471,6 +471,8 @@ pub struct IndexStatus {
     pub detail_running: bool,
     /// 本轮详情补齐里因 404（已下架 / 失效）被跳过的数量（仅内存；新一轮开始清零）
     pub detail_skipped: Option<usize>,
+    /// 待补齐详情的条目数量（`detail` 与 `detail_fetched_at` 均为空；只读统计）
+    pub detail_pending: usize,
     /// 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增可提示）
     pub new_mods_count: Option<usize>,
 }
@@ -2525,6 +2527,7 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
     let mut create_date_coverage = 0;
     let mut create_date_backfill: Option<CreateDateBackfill> = None;
     let mut detail_cached = 0;
+    let mut detail_pending = 0;
     let mut new_mods_count = 0;
     if let Ok(Some(guard)) = try_ensure_loaded(app) {
         if let Some(mem) = guard.as_ref() {
@@ -2552,6 +2555,12 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
                 .items
                 .values()
                 .filter(|item| item.detail.is_some())
+                .count();
+            detail_pending = mem
+                .store
+                .items
+                .values()
+                .filter(|item| item.detail.is_none() && item.detail_fetched_at.is_none())
                 .count();
             create_date_backfill = Some(mem.store.create_date_backfill.clone());
             new_mods_count = mem.store.new_mods_count;
@@ -2590,6 +2599,7 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
             },
             detail_cached,
             detail_skipped: Some(0),
+            detail_pending,
             new_mods_count: Some(new_mods_count),
             ..Default::default()
         };
@@ -2644,6 +2654,7 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
         detail_cached,
         detail_running: rt.detail_running,
         detail_skipped: Some(rt.detail_skipped),
+        detail_pending,
         new_mods_count: Some(new_mods_count),
     }
 }
@@ -3065,13 +3076,15 @@ pub fn pause_detail_backfill(app: &tauri::AppHandle) -> IndexStatus {
 
 // ---------------- 详情后台静默补齐 ----------------
 
-/// 单轮预算：一次最多补这么多条，其余留到下一轮（绝不无限跑）
+/// 单片预算：一次 inner 切片最多补这么多条；外层线程循环会自动开下一片，直到候选抽干
 const DETAIL_BACKFILL_MAX_PER_RUN: usize = 120;
 /// 两条详情请求之间的固定间隔：与 `/Find` 一样宁慢勿封
 const DETAIL_BACKFILL_GAP_MS: u64 = 300;
+/// 两片之间的休息间隔：给网络与索引锁留出喘息窗口，避免连续切片突发请求
+const DETAIL_ROUND_GAP_MS: u64 = 1000;
 /// 落盘节流：整份 `online_index.json` 计入详情后会明显变大，
 /// 每写一条就整份重写会把磁盘吃满；这里每 N 条落一次盘，收尾再强制落盘。
-const DETAIL_FLUSH_EVERY: usize = 20;
+const DETAIL_FLUSH_EVERY: usize = 100;
 /// 单条详情入库上限：异常超长负载不写索引，只记「已尝试」避免反复重试
 const DETAIL_MAX_BYTES: usize = 96 * 1024;
 
@@ -3182,28 +3195,34 @@ pub fn remember_detail(app: &tauri::AppHandle, mod_id: i64, value: &Value) -> bo
             None => false,
         }
     };
-    if stored {
-        // flush 内部会自己拿 MEM 锁：必须在上面那段作用域结束后再落盘
-        flush(app);
-    }
+    // 只打脏标记，不在这里整份落盘：手动点开详情时避免每次全量克隆 + 序列化卡界面；
+    // 由后台补齐切片的节流落盘 / 下一次索引同步统一写回磁盘。
     stored
 }
 
-/// 详情补齐主流程：一条一条取，互不重叠地写回索引。
+/// 一片详情补齐的结果：`written` 为本片真正入库条数；`drained` 表示已无候选（全部抓完）。
+#[derive(Clone, Debug, Default)]
+pub struct BackfillResult {
+    pub written: usize,
+    pub drained: bool,
+}
+
+/// 详情补齐单片流程：一条一条取，互不重叠地写回索引。
 ///
-/// 停止条件：预算用尽 / 无候选 / 索引开关被关 / 会话取消 / 401、429、网络类错误。
+/// 停止条件：单片预算用尽 / 无候选 / 索引开关被关 / 会话取消 / 401、429、网络类错误。
 /// 任何失败都不写 `detail_fetched_at`（除超长负载），下次启动会重试同一条。
-pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<usize, String> {
+pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResult, ApiFailure> {
     if !is_enabled(app) {
-        return Err(user_err("index.disabledByUser", json!({})));
+        return Err(ApiFailure::new("disabled", user_err("index.disabledByUser", json!({})), None));
     }
     if crate::online::session::current_cookie_header(app).is_err() {
-        return Err(user_err("index.needLogin", json!({})));
+        return Err(auth_failed_error());
     }
-    let client = api_client(app, false).map_err(|err| err.message)?;
+    let client = api_client(app, false)?;
     let mut written = 0usize;
     let mut since_flush = 0usize;
-    // 本轮已尝试过的 modId：失败页 / 条目消失都不会把循环卡在同一条上
+    let mut drained = false;
+    // 本片已尝试过的 modId：失败页 / 条目消失都不会把循环卡在同一条上
     let mut tried: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
     while written < DETAIL_BACKFILL_MAX_PER_RUN {
@@ -3220,7 +3239,10 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<usize, String
             let Some(mem) = guard.as_ref() else { break };
             pick_detail_candidate(&mem.store, &tried)
         };
-        let Some(mod_id) = next_id else { break };
+        let Some(mod_id) = next_id else {
+            drained = true;
+            break;
+        };
         tried.insert(mod_id);
 
         match client.detail(mod_id) {
@@ -3280,7 +3302,7 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<usize, String
                     std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
                     continue;
                 }
-                // 401 / 429 / 网络类一律立即停手：本轮不再发任何请求，保留已写入的部分
+                // 401 / 429 / 网络类一律立即停手：本片不再发任何请求，保留已写入的部分
                 log::warn!(
                     target: "index",
                     "详情补齐停止（modId={mod_id}，kind={}，status={:?}）：{}",
@@ -3289,17 +3311,17 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<usize, String
                     err.message
                 );
                 flush(app);
-                return if written > 0 { Ok(written) } else { Err(err.message) };
+                return Err(err);
             }
         }
         std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
     }
     flush(app);
-    Ok(written)
+    Ok(BackfillResult { written, drained })
 }
 
-/// 启动详情静默补齐：与主索引同步 / createDate 补齐互斥，后台线程跑完自动收尾。
-/// 复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
+/// 启动详情静默补齐：与主索引同步 / createDate 补齐互斥，后台线程**自循环**跑到候选抽干、
+/// 被暂停或遇到致命错误再收尾。复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
 pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
     if !is_enabled(app) {
         return Err(user_err("index.disabledByUser", json!({})));
@@ -3324,12 +3346,36 @@ pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
     clear_detail_backfill_pause();
     let handle = app.clone();
     std::thread::spawn(move || {
-        match run_detail_backfill_inner(&handle) {
-            Ok(count) => {
-                log::info!(target: "index", "详情补齐本轮完成：写入 {count} 条");
+        let mut total_written = 0usize;
+        loop {
+            // 开关关闭 / 会话取消 / 用户暂停：整条链退出，不再开下一片
+            if !is_enabled(&handle)
+                || crate::online::session::is_sync_cancelled()
+                || is_detail_backfill_pause_requested()
+            {
+                break;
             }
-            Err(err) => {
-                log::info!(target: "index", "详情补齐本轮未执行：{err}");
+            match run_detail_backfill_inner(&handle) {
+                Ok(result) => {
+                    total_written += result.written;
+                    // 无候选（drained）或本片 0 入库：视为已到尽头，收尾退出
+                    if result.drained || result.written == 0 {
+                        log::info!(target: "index", "详情补齐已全部完成：累计写入 {total_written} 条");
+                        break;
+                    }
+                    // 仍有候选：休息一片再继续，直到抽干 / 被暂停 / 出错
+                    std::thread::sleep(Duration::from_millis(DETAIL_ROUND_GAP_MS));
+                }
+                Err(err) => {
+                    log::info!(
+                        target: "index",
+                        "详情补齐停止（kind={}，status={:?}）：{}",
+                        err.kind,
+                        err.status,
+                        err.message
+                    );
+                    break;
+                }
             }
         }
         {

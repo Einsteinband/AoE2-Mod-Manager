@@ -48,10 +48,24 @@ const invalidEstimated = computed(() => status.value?.done !== true || totalCoun
 
 const detailCached = computed(() => status.value?.detailCached ?? 0);
 const detailRunning = computed(() => status.value?.detailRunning === true);
+/** 待补齐详情的条目数（后端只读统计；0 = 已全部完成） */
+const detailPending = computed(() => status.value?.detailPending ?? 0);
 /** 本轮详情补齐跳过的失效条目数（0 = 不显示警告） */
 const detailSkipped = computed(() => status.value?.detailSkipped ?? 0);
 /** 上次主同步 / 自动入库真正新增的 Mod 数（持久化，0 = 不显示提示） */
 const newModsCount = computed(() => status.value?.newModsCount ?? 0);
+
+/**
+ * 数据同步卡角标三态：
+ * - 补齐中 → 同步中；
+ * - 空闲且待补为 0 → 已全部完成；
+ * - 空闲但仍有待补 → 空闲/已暂停。
+ */
+const detailBadgeText = computed(() => {
+  if (detailRunning.value) return t("index.syncing");
+  if (detailPending.value === 0) return t("index.allDone");
+  return t("index.idle");
+});
 
 const syncProgressTotal = computed(() => (totalCount.value > 0 ? totalCount.value : indexed.value));
 const syncProgressCurrent = computed(() =>
@@ -262,7 +276,7 @@ onMounted(() => {
       <header class="index-head">
         <span class="index-title">{{ t("index.dataSyncTitle") }}</span>
         <span class="index-phase" :class="{ syncing: detailRunning }">
-          {{ detailRunning ? t("index.syncing") : t("index.idle") }}
+          {{ detailBadgeText }}
         </span>
       </header>
 

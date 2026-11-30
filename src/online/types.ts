@@ -609,6 +609,8 @@ export interface IndexStatus {
   detailCached?: number;
   /** 详情预缓存是否在跑 */
   detailRunning?: boolean;
+  /** 待补齐详情的条目数（detail 与 detailFetchedAt 均为空） */
+  detailPending?: number;
   /** 本轮详情补齐因下架（404）被跳过的条数（仅内存；新一轮开始清零） */
   detailSkipped?: number;
   /** 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增） */

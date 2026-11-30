@@ -1,3 +1,19 @@
+# v0.6.2 — 2026-11-30
+
+## v0.6.2 - What's New
+
+- **🚀 Background Data Sync:** The index sync task now runs in a continuous loop until all details are cached, no longer requiring manual restarts every 120 items.
+- **🛡️ UI Status Fix:** Resolved the issue where the progress panel falsely displayed "Idle" after a batch finished. Added an "All done" status when the queue is completely empty.
+- **⚡ Performance:** Optimized disk writing strategy to reduce UI stuttering during large background syncs.
+
+## v0.6.2 - 更新内容
+
+- **🚀 后台数据同步：** 索引同步任务现在会自动连续运行直到全量完成，不再需要每次手动重新点击。
+- **🛡️ 状态显示修复：** 修复了批次抓取结束后进度面板误显示“空闲”的问题，并新增“已全部完成”状态。
+- **⚡ 性能优化：** 优化了磁盘写入策略，降低了海量数据同步时的界面卡顿感。
+
+---
+
 # v0.6.1 — 2026-11-29
 
 ## v0.6.1 - What's New

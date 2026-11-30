@@ -10,7 +10,7 @@ export default {
     nameShort2: "AoE II · Mod Manager",
     mediumName: "AoE II · MM",
     shortName: "AoE II",
-    taglinePrefix: "v0.6.1 · by ",
+    taglinePrefix: "v0.6.2 · by ",
     author: "Einsteinband",
     authorTitle: "Open the author's GitHub profile in your browser",
     windowTitle: "AoE2 Mod Manager",
@@ -828,6 +828,7 @@ export default {
     progress: "Progress: {current} / {total}",
     idle: "Idle / not started",
     syncing: "Syncing...",
+    allDone: "All done",
     invalidNote: "Delisted entries are estimated as total index entries minus mods still listed on the official site; this is only accurate after one full sync.",
     dataSyncNote:
       "Fetch full publish dates and details. Once done, sorting by time and opening details will be instant and offline.",

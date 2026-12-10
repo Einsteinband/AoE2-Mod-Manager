@@ -159,6 +159,10 @@ pub struct Settings {
     /// **默认关闭**——关闭时冷启动不落盘任何 AoE 凭证，改为隐藏窗口静默重登兜底。
     #[serde(default)]
     pub remember_login: bool,
+    /// 官网 Mod 详情页打开方式："webview"（默认，管理器内置 WebView 查看器）|
+    /// "browser"（系统默认浏览器）。非法 / 旧文件缺值一律归一化为 webview。
+    #[serde(default = "default_webpage_open_mode")]
+    pub webpage_open_mode: String,
     /// 界面语言："en" | "zh"；空字符串 = 尚未选择（前端按系统语言推断后回写）
     #[serde(default)]
     pub locale: String,
@@ -603,6 +607,19 @@ fn default_translate_provider() -> String {
     "auto".to_string()
 }
 
+/// 官网详情页默认走管理器内置 WebView（保持 R157 起的既有行为，避免升级后突然改走系统浏览器）
+fn default_webpage_open_mode() -> String {
+    "webview".to_string()
+}
+
+/// 归一化官网打开方式：只认 "browser"，其余（含空串 / 旧文件缺值 / 非法值）一律回退 webview。
+pub fn normalize_webpage_open_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "browser" => "browser".to_string(),
+        _ => default_webpage_open_mode(),
+    }
+}
+
 
 
 impl Default for Settings {
@@ -613,6 +630,7 @@ impl Default for Settings {
             proxy_mode: default_proxy_mode(),
             proxy_url: None,
             remember_login: true,
+            webpage_open_mode: default_webpage_open_mode(),
             locale: String::new(),
             target_language: String::new(),
             translate_provider: default_translate_provider(),
@@ -667,6 +685,21 @@ mod tests {
         assert!(settings.installed_card_bg_enabled);
         assert!(settings.installed_card_bar_enabled);
         assert!(settings.installed_card_stripes_enabled);
+    }
+
+    #[test]
+    fn webpage_open_mode_normalizes_to_webview_by_default() {
+        // 显式浏览器档位保留；大小写 / 首尾空格归一化
+        assert_eq!(normalize_webpage_open_mode("browser"), "browser");
+        assert_eq!(normalize_webpage_open_mode("BROWSER"), "browser");
+        assert_eq!(normalize_webpage_open_mode("  browser  "), "browser");
+        // 其余一切（空串 / 旧文件缺值 / 非法值）回退默认内置 WebView
+        assert_eq!(normalize_webpage_open_mode("webview"), "webview");
+        assert_eq!(normalize_webpage_open_mode(""), "webview");
+        assert_eq!(normalize_webpage_open_mode("   "), "webview");
+        assert_eq!(normalize_webpage_open_mode("external"), "webview");
+        // 默认设置即内置 WebView，保持 R157 起的既有行为
+        assert_eq!(Settings::default().webpage_open_mode, "webview");
     }
 
     #[test]

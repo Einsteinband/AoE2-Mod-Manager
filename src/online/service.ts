@@ -229,6 +229,34 @@ export function openModWebpage(modId: number): Promise<string> {
 }
 
 /**
+ * 在管理器内置 WebView 窗口打开 https://www.ageofempires.com/mods/details/{modId}/ 。
+ * 与登录窗口相互独立：不读取 / 不同步登录 Cookie，不参与会话判定。
+ */
+export function openModWebviewWindow(modId: number): Promise<string> {
+  return invoke<string>("open_mod_webview_window", { modId });
+}
+
+/** 统一官网详情打开结果：mode 标明本次实际走内置 WebView 还是系统浏览器 */
+export interface OpenWebsiteResult {
+  url: string;
+  mode: "webview" | "browser";
+}
+
+/**
+ * 统一官网详情打开入口：后端按当前设置选择内置 WebView 查看器或系统默认浏览器。
+ * 所有详情 / 列表 / 收藏入口都应复用本函数，不得各自写死打开方式。
+ * 前端只传数字 Mod ID，URL 由后端按官网源站拼装，不存在注入面。
+ */
+export function openModWebsite(modId: number, title?: string): Promise<OpenWebsiteResult> {
+  return invoke<OpenWebsiteResult>("open_mod_website", { modId, title: title ?? null });
+}
+
+/** 保存官网详情页打开方式，立即生效并落盘 settings.json */
+export function setWebpageOpenMode(mode: string): Promise<void> {
+  return invoke<void>("set_webpage_open_mode", { mode });
+}
+
+/**
  * 一键翻译（模组标题 + 描述 → 目标语言）。
  *
  * - `targetLang` 由前端状态层统一传入（小写：zh-cn / ja …），Rust 会给设置兼底；

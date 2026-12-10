@@ -35,7 +35,7 @@ import { buildOnlineMenuItems } from "../../composables/online/useOnlineModMenu"
 import { useFavorites } from "../../favorites/useFavorites";
 import { favoriteIsInstalled } from "../../favorites/model";
 import { deleteModFiles, revealModFolder, toggleModEnabled } from "../../api";
-import { openModWebpage } from "../../online/service";
+import { openModWebsite } from "../../online/service";
 import {
   hasTranslatableText,
   isDescriptionLoaded,
@@ -378,7 +378,7 @@ async function onMenuSelect(itemId: string): Promise<void> {
       cardMenu.close();
       if (id <= 0) return;
       try {
-        await openModWebpage(id);
+        await openModWebsite(id);
       } catch (e) {
         showToast(normalizeBackendError(e), "error");
       }

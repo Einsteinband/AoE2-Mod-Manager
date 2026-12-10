@@ -16,6 +16,7 @@ import {
   setLocale,
   setModRoot,
 } from "../../api";
+import { setWebpageOpenMode } from "../../online/service";
 import type { ScanReport } from "../../types";
 import { msgText, normalizeBackendError, type Msg } from "../../format";
 import {
@@ -60,6 +61,25 @@ async function applyAndSaveLocale(next: Locale): Promise<void> {
 function onLocaleChange(e: Event): void {
   const next = (e.target as HTMLSelectElement).value as Locale;
   void applyAndSaveLocale(next);
+}
+
+// ---------------- 官网详情打开方式 ----------------
+const webpageMode = ref<"webview" | "browser">("webview");
+const webpageModeError = ref<string | null>(null);
+
+async function applyWebpageMode(next: "webview" | "browser"): Promise<void> {
+  webpageMode.value = next;
+  webpageModeError.value = null;
+  try {
+    await setWebpageOpenMode(next);
+  } catch (e) {
+    webpageModeError.value = normalizeBackendError(e);
+  }
+}
+
+function onWebpageModeChange(e: Event): void {
+  const next = (e.target as HTMLSelectElement).value as "webview" | "browser";
+  void applyWebpageMode(next);
 }
 
 // ---------------- 模组根目录 ----------------
@@ -131,6 +151,7 @@ async function loadGameRoot(): Promise<void> {
   try {
     const settings = await getSettings();
     gameRoot.value = settings.gameRootDir ?? null;
+    webpageMode.value = settings.webpageOpenMode === "browser" ? "browser" : "webview";
   } catch {
     gameRoot.value = null;
   }
@@ -222,6 +243,23 @@ onMounted(() => {
     <div v-if="localeError" class="settings-msg error">{{ localeError }}</div>
 
     <div class="settings-sep"></div>
+
+    <div class="settings-row">
+      <div class="row-label">
+        <span class="row-title">{{ t("settings.websiteOpenMode") }}</span>
+        <span class="row-note">{{ t("settings.websiteOpenModeNote") }}</span>
+      </div>
+      <select
+        class="settings-select"
+        :value="webpageMode"
+        :aria-label="t('settings.websiteOpenMode')"
+        @change="onWebpageModeChange"
+      >
+        <option value="webview">{{ t("settings.websiteOpenModeWebview") }}</option>
+        <option value="browser">{{ t("settings.websiteOpenModeBrowser") }}</option>
+      </select>
+    </div>
+    <div v-if="webpageModeError" class="settings-msg error">{{ webpageModeError }}</div>
 
     <div class="settings-row">
       <div class="row-label">

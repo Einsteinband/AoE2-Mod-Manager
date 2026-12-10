@@ -220,6 +220,8 @@ export interface AppSettings {
    * 这里只用于展示与前置校验；null = 未配置。
    */
   gameRootDir?: string | null;
+  /** v0.7：官网 Mod 详情页打开方式："webview"（内置查看器，默认）| "browser"（系统默认浏览器） */
+  webpageOpenMode?: string;
   /** v2.3 遗留：扁平界面字号。v2.4 起只用于一次性迁移，新数据一律为 null，前端不再读取 */
   uiFontSize?: number | null;
   /** v2.3 遗留：扁平行距（已废弃，仅迁移用） */

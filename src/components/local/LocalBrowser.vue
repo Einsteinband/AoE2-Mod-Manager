@@ -42,7 +42,7 @@ import {
   translationLangEpoch,
   translationOf,
 } from "../../online/translation";
-import { openModWebpage } from "../../online/service";
+import { openModWebsite } from "../../online/service";
 import {
   customNameOf,
   ensureUserData,
@@ -501,7 +501,7 @@ async function openWebsiteFromMenu(mod: ModEntry): Promise<void> {
   if (id <= 0 || webOpeningId.value) return;
   webOpeningId.value = mod.id;
   try {
-    await openModWebpage(id);
+    await openModWebsite(id);
   } catch (e) {
     showToast(normalizeBackendError(e), "error");
   } finally {

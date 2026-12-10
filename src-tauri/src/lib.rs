@@ -2903,6 +2903,73 @@ fn open_mod_webpage(mod_id: i64) -> Result<String, String> {
     }
 }
 
+/// 在管理器内置 WebView 窗口打开官方模组页面。
+/// URL 完全由后端按 `WEBSITE_ORIGIN` 拼装，前端只传数字 ID，不存在注入面。
+/// 与登录窗口（`session.rs`）相互独立：不读取 / 不同步登录 Cookie，不参与会话判定。
+#[tauri::command]
+async fn open_mod_webview_window(
+    app: tauri::AppHandle,
+    mod_id: i64,
+    title: Option<String>,
+) -> Result<String, String> {
+    if mod_id <= 0 {
+        return Err(user_err("webpage.invalidModId", json!({})));
+    }
+    let url = format!("{}/mods/details/{mod_id}/", online::api::WEBSITE_ORIGIN);
+    online::webpage::open_webpage(&app, &url, title.as_deref())?;
+    Ok(url)
+}
+
+/// 统一官网详情打开结果：`mode` 标明本次实际走的是内置 WebView 还是系统浏览器。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenWebsiteView {
+    url: String,
+    mode: String,
+}
+
+/// 保存官网详情页打开方式（`webview` 内置查看器 | `browser` 系统默认浏览器）。
+/// 只写 settings.json，立即生效；非法值由后端归一化为 webview。
+#[tauri::command]
+fn set_webpage_open_mode(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<models::Settings, String> {
+    let mut settings = settings::load_for_app(&app);
+    settings.webpage_open_mode = models::normalize_webpage_open_mode(&mode);
+    settings::save_for_app(&app, &settings)?;
+    log::info!(
+        target: "webpage-window",
+        "官网详情打开方式已更新：{}",
+        settings.webpage_open_mode
+    );
+    Ok(settings)
+}
+
+/// 统一官网详情打开入口：按当前设置选择内置 WebView 查看器或系统默认浏览器。
+/// URL 完全由后端按 `WEBSITE_ORIGIN` 拼装，前端只传数字 Mod ID，不存在注入面。
+/// 所有详情 / 列表 / 收藏入口都必须走本命令，不得各自写死打开方式。
+#[tauri::command]
+async fn open_mod_website(
+    app: tauri::AppHandle,
+    mod_id: i64,
+    title: Option<String>,
+) -> Result<OpenWebsiteView, String> {
+    if mod_id <= 0 {
+        return Err(user_err("webpage.invalidModId", json!({})));
+    }
+    let url = format!("{}/mods/details/{mod_id}/", online::api::WEBSITE_ORIGIN);
+    let current = settings::load_for_app(&app);
+    let mode = models::normalize_webpage_open_mode(&current.webpage_open_mode);
+    match mode.as_str() {
+        "browser" => online::webpage::open_url_in_browser(&url)?,
+        _ => {
+            let _ = online::webpage::open_webpage(&app, &url, title.as_deref())?;
+        }
+    }
+    Ok(OpenWebsiteView { url, mode })
+}
+
 /// 用系统默认浏览器打开外链（作者主页 / 官网）。
 /// 不需要 opener 插件：与 open_mod_webpage 一样走 explorer.exe，但这里接受任意 URL，
 /// 因此必须自己把关：强制 https + 主机名白名单，避免前端被注入 file:// / javascript: 之类。
@@ -4148,6 +4215,9 @@ pub fn run() {
             import::cancel_import_task,
             installed_local_index,
             open_mod_webpage,
+            open_mod_webview_window,
+            open_mod_website,
+            set_webpage_open_mode,
             presets_list,
             preset_save,
             preset_delete,

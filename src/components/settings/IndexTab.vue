@@ -14,14 +14,17 @@ import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { translateBackendMessage } from "../../format";
 import { i18n } from "../../i18n";
-import { indexDetailBackfillPause, indexDetailBackfillStart } from "../../online/service";
+import { indexDetailBackfillPause, indexDetailBackfillStart, indexDetailRetry } from "../../online/service";
 import { applyIndexStatus, indexBar, refreshIndexStatus, retryIndexSync } from "../../online/indexStatusStore";
+import type { DetailProblem } from "../../online/types";
 
 const { t, locale } = useI18n();
 
 /** 三个动作各自防连点，互不阻塞 */
 const syncBusy = ref(false);
 const detailBusy = ref(false);
+/** 问题 Mod 重试动作防连点 */
+const problemBusy = ref(false);
 
 const status = computed(() => indexBar.status);
 /** 未读到状态时先当「可用」处理，避免面板刚打开就弹一条红字 */
@@ -39,21 +42,83 @@ const scanned = computed(() => status.value?.scanned ?? 0);
 const activeMods = computed(() => (totalCount.value > 0 ? totalCount.value : indexed.value));
 
 /**
- * 已下架 / 失效：索引**只增不删**，官网查不到的条目会留在索引里，
- * 因此「索引条数 − 官网总量」就是这批遗留条目的近似值（负数一律记 0）。
+ * 本地索引比当前 API 多出的条数：仅为「索引条数 − 官网总量」的数量差，
+ * 没有逐条联网确认是否下架；负数一律记 0。
  */
-const invalidMods = computed(() => Math.max(0, indexed.value - totalCount.value));
-/** 推算值只在「完整同步过 + 拿到官网总量」时可信，其余情况要标注 */
+const localExtraMods = computed(() => Math.max(0, indexed.value - totalCount.value));
+/** 差值只在「完整同步过 + 拿到官网总量」时可作参考，其余情况要标注 */
 const invalidEstimated = computed(() => status.value?.done !== true || totalCount.value <= 0);
 
-const detailCached = computed(() => status.value?.detailCached ?? 0);
 const detailRunning = computed(() => status.value?.detailRunning === true);
-/** 待补齐详情的条目数（后端只读统计；0 = 已全部完成） */
+/** 未解决条目数（从未尝试 + 临时失败 + 历史未分类；后端只读统计） */
 const detailPending = computed(() => status.value?.detailPending ?? 0);
-/** 本轮详情补齐跳过的失效条目数（0 = 不显示警告） */
+/** 本轮详情补齐跳过的条目数（仅内存；新一轮开始清零） */
 const detailSkipped = computed(() => status.value?.detailSkipped ?? 0);
 /** 上次主同步 / 自动入库真正新增的 Mod 数（持久化，0 = 不显示提示） */
 const newModsCount = computed(() => status.value?.newModsCount ?? 0);
+
+/** 持久化分类计数（与后端 IndexStatus 一一对应，只读展示） */
+const detailSuccess = computed(() => status.value?.detailCached ?? 0);
+const detailPermanent = computed(() => status.value?.detailPermanentSkipped ?? 0);
+const detailTransientCount = computed(() => status.value?.detailTransient ?? 0);
+const detailLegacyCount = computed(() => status.value?.detailLegacy ?? 0);
+/** 已处理 = 成功缓存 + 已确认永久跳过；临时失败 / 历史未分类 / 未尝试均不计入 */
+const detailProcessed = computed(() => detailSuccess.value + detailPermanent.value);
+/** 尚未处理（从未尝试）= 未解决 − 临时失败 − 历史未分类 */
+const detailUnprocessed = computed(() =>
+  Math.max(0, detailPending.value - detailTransientCount.value - detailLegacyCount.value),
+);
+
+/** 问题 Mod 清单（持久化分类：永久跳过 / 临时失败 / 历史未分类；不含从未尝试的新候选） */
+const problems = computed<DetailProblem[]>(() => status.value?.detailProblems ?? []);
+const problemPermanent = computed(() => problems.value.filter((p) => p.status === "permanent_skip").length);
+const problemTransient = computed(() => problems.value.filter((p) => p.status === "transient_failure").length);
+const problemLegacy = computed(() => problems.value.filter((p) => p.status === "legacy_unclassified").length);
+const problemRetryableIds = computed(() => problems.value.filter((p) => p.retryable).map((p) => p.modId));
+
+const DETAIL_STATUS_LABELS: Record<string, string> = {
+  permanent_skip: "index.detailStatusPermanentSkip",
+  transient_failure: "index.detailStatusTransient",
+  legacy_unclassified: "index.detailStatusLegacy",
+};
+
+const DETAIL_REASON_LABELS: Record<string, string> = {
+  http_404: "index.detailReasonHttp404",
+  response_empty: "index.detailReasonResponseEmpty",
+  response_invalid: "index.detailReasonResponseInvalid",
+  response_too_large: "index.detailReasonResponseTooLarge",
+  http_401: "index.detailReasonHttp401",
+  http_429: "index.detailReasonHttp429",
+  http_5xx: "index.detailReasonHttp5xx",
+  network_error: "index.detailReasonNetwork",
+  parse_error: "index.detailReasonParse",
+  legacy_unclassified: "index.detailReasonLegacy",
+};
+
+function statusLabel(problem: DetailProblem): string {
+  const key = DETAIL_STATUS_LABELS[problem.status];
+  return key ? t(key) : problem.status;
+}
+
+function reasonLabel(problem: DetailProblem): string {
+  const key = DETAIL_REASON_LABELS[problem.reason];
+  return key ? t(key) : t("index.detailReasonUnknown");
+}
+
+function formatTime(ms: number | null): string {
+  if (!ms) return t("index.never");
+  try {
+    return new Date(ms).toLocaleString(locale.value);
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+}
+
+function problemClass(problem: DetailProblem): string {
+  if (problem.status === "permanent_skip") return "permanent";
+  if (problem.status === "legacy_unclassified") return "legacy";
+  return "transient";
+}
 
 /**
  * 数据同步卡角标三态：
@@ -196,6 +261,24 @@ async function pauseDetail(): Promise<void> {
   }
 }
 
+/** 显式重试指定问题 Mod（临时失败 / 历史未分类）；永久跳过条目不提供普通重试入口。 */
+async function retryProblems(ids: number[]): Promise<void> {
+  if (problemBusy.value || ids.length === 0) return;
+  problemBusy.value = true;
+  try {
+    await indexDetailRetry(ids);
+  } catch {
+    /* 未登录 / 已有任务在跑：交给状态文案与刷新兜底 */
+  } finally {
+    problemBusy.value = false;
+    void refreshIndexStatus();
+  }
+}
+
+function retryAllProblems(): Promise<void> {
+  return retryProblems(problemRetryableIds.value);
+}
+
 onMounted(() => {
   void refreshIndexStatus();
 });
@@ -222,9 +305,9 @@ onMounted(() => {
           <span class="index-stat-num">{{ formatCount(activeMods) }}</span>
           <span class="index-stat-label">{{ t("index.activeMods") }}</span>
         </div>
-        <div class="index-stat warn">
-          <span class="index-stat-num">{{ formatCount(invalidMods) }}</span>
-          <span class="index-stat-label">{{ t("index.invalidMods") }}</span>
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(localExtraMods) }}</span>
+          <span class="index-stat-label">{{ t("index.localExtraMods") }}</span>
         </div>
       </div>
 
@@ -283,14 +366,38 @@ onMounted(() => {
       <div class="index-bar">
         <span
           class="index-bar-fill"
-          :style="{ width: `${percent(detailCached, indexed)}%` }"
+          :style="{ width: `${percent(detailProcessed, indexed)}%` }"
         ></span>
       </div>
       <p class="index-progress">
-        {{ t("index.progress", { current: formatCount(detailCached), total: formatCount(indexed) }) }}
+        {{ t("index.progress", { current: formatCount(detailProcessed), total: formatCount(indexed) }) }}
       </p>
+
+      <div class="index-stats detail-stats">
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(detailSuccess) }}</span>
+          <span class="index-stat-label">{{ t("index.detailStatSuccess") }}</span>
+        </div>
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(detailPermanent) }}</span>
+          <span class="index-stat-label">{{ t("index.detailStatPermanent") }}</span>
+        </div>
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(detailTransientCount) }}</span>
+          <span class="index-stat-label">{{ t("index.detailStatTransient") }}</span>
+        </div>
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(detailLegacyCount) }}</span>
+          <span class="index-stat-label">{{ t("index.detailStatLegacy") }}</span>
+        </div>
+        <div class="index-stat">
+          <span class="index-stat-num">{{ formatCount(detailUnprocessed) }}</span>
+          <span class="index-stat-label">{{ t("index.detailStatPending") }}</span>
+        </div>
+      </div>
+
       <p class="index-note">{{ t("index.dataSyncNote") }}</p>
-      <p v-if="detailSkipped > 0" class="index-alert warn">
+      <p v-if="detailSkipped > 0" class="index-alert">
         {{ t("index.skippedWarn", { count: formatCount(detailSkipped) }) }}
       </p>
 
@@ -315,6 +422,66 @@ onMounted(() => {
           {{ t("index.pause") }}
         </button>
       </div>
+    </section>
+
+    <!-- ④ 问题 Mod 清单（持久化结果，独立于底栏运行状态；任务完成 / 暂停 / 刷新后仍保留） -->
+    <section class="settings-card index-card">
+      <header class="index-head">
+        <span class="index-title">{{ t("index.problemsTitle") }}</span>
+        <span v-if="problems.length > 0" class="index-phase">
+          {{ t("index.problemsSummary", {
+            permanent: problemPermanent,
+            transient: problemTransient,
+            legacy: problemLegacy,
+          }) }}
+        </span>
+      </header>
+
+      <p v-if="problems.length === 0" class="index-note">{{ t("index.problemsEmpty") }}</p>
+
+      <details v-else class="problem-details" :open="problems.length <= 5">
+        <summary class="problem-summary">
+          <span>{{ t("index.problemsCount", { count: problems.length }) }}</span>
+          <button
+            v-if="problemRetryableIds.length > 0"
+            type="button"
+            class="index-btn ghost small"
+            :disabled="!enabled || problemBusy"
+            @click="retryAllProblems()"
+          >
+            <span v-if="problemBusy" class="spinner"></span>
+            {{ t("index.retryAll") }}
+          </button>
+        </summary>
+
+        <div class="problem-list">
+          <div
+            v-for="p in problems"
+            :key="p.modId"
+            class="problem-row"
+            :class="problemClass(p)"
+          >
+            <div class="problem-main">
+              <span class="problem-title">{{ p.title || `#${p.modId}` }}</span>
+              <span class="problem-meta">
+                #{{ p.modId }} · {{ statusLabel(p) }} · {{ reasonLabel(p) }}
+              </span>
+            </div>
+            <div class="problem-side">
+              <span class="problem-time">{{ formatTime(p.checkedAt) }}</span>
+              <button
+                v-if="p.retryable"
+                type="button"
+                class="index-btn ghost small"
+                :disabled="!enabled || problemBusy"
+                @click="retryProblems([p.modId])"
+              >
+                {{ t("index.retry") }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
   </div>
 </template>
@@ -543,5 +710,95 @@ onMounted(() => {
 .index-btn .spinner {
   width: 10px;
   height: 10px;
+}
+
+.index-btn.small {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.problem-details {
+  min-width: 0;
+}
+
+.problem-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.problem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.problem-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg-panel-deep);
+  min-width: 0;
+}
+
+.problem-row.transient {
+  border-left-color: var(--gold);
+}
+
+.problem-row.legacy {
+  border-left-color: var(--muted);
+}
+
+.problem-row.permanent {
+  border-left-color: var(--danger);
+}
+
+.problem-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.problem-title {
+  font-size: 12px;
+  color: var(--text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.problem-meta {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.problem-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.problem-time {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
 }
 </style>

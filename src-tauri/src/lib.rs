@@ -1665,7 +1665,7 @@ async fn online_index_detail(
 /// 复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
 #[tauri::command]
 async fn online_index_detail_backfill_start(app: tauri::AppHandle) -> Result<bool, String> {
-    online_index::start_detail_backfill(&app)
+    online_index::start_detail_backfill(&app, false)
 }
 
 /// 请求暂停详情预缓存：当前这一条写完即收手，返回最新状态。
@@ -1677,6 +1677,15 @@ async fn online_index_detail_backfill_pause(
     tauri::async_runtime::spawn_blocking(move || online_index::pause_detail_backfill(&probe))
         .await
         .unwrap_or_default()
+}
+
+/// 显式重试问题 Mod：放行临时失败 / 历史未分类条目并复用既有补齐线程。
+#[tauri::command]
+async fn online_index_detail_retry(
+    app: tauri::AppHandle,
+    mod_ids: Vec<i64>,
+) -> Result<bool, String> {
+    online_index::retry_detail_problems(&app, mod_ids)
 }
 
 /// 批量读取本地索引已补齐详情的图集数量（只读内存，零网络）；未命中条目不返回。
@@ -4262,6 +4271,7 @@ pub fn run() {
             online_index_detail,
             online_index_detail_backfill_start,
             online_index_detail_backfill_pause,
+            online_index_detail_retry,
             online_index_gallery_counts,
     search_local_mods,
     set_enable_indexing,

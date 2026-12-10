@@ -483,6 +483,14 @@ export function indexDetailBackfillPause(): Promise<IndexStatus> {
 }
 
 /**
+ * 显式重试问题 Mod：放行临时失败 / 历史未分类条目并复用既有补齐线程。
+ * 空列表 = 重试所有可重试问题条目；永久跳过条目不允许普通重试。
+ */
+export function indexDetailRetry(modIds: number[]): Promise<boolean> {
+  return invoke<boolean>("online_index_detail_retry", { modIds });
+}
+
+/**
  * 订阅索引进度事件（Rust 每成功写入一批数据 emit 一次，结束 / 失败也会 emit）。
  * 前端靠它实时刷新「🟡 索引同步中 (已收集 N / M 条)」，不再依赖轮询。
  */

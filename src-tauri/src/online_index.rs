@@ -50,7 +50,7 @@ use time::{Date, Month, PrimitiveDateTime, Time};
 
 use crate::online::api::{ApiClient, ApiFailure, GAME_AOE2DE};
 use crate::online::models::{
-    detail_gallery_count, detail_top_cover_url, pick_str, FindResult, OnlineModSummary,
+    detail_gallery_count, detail_image_urls, detail_top_cover_url, pick_str, FindResult, OnlineModSummary,
 };
 use crate::user_err;
 
@@ -229,6 +229,17 @@ pub struct IndexItem {
     /// 同时充当「已尝试」标记：超长 / 空负载不会反复重试同一条。
     #[serde(default)]
     pub detail_fetched_at: Option<u64>,
+    /// 详情处理结果分类：`success` | `permanent_skip` | `transient_failure` | `legacy_unclassified`。
+    /// 旧索引缺该字段时按 None 读取，由 [`detail_status_of`] 推导兼容态，不触发索引重建。
+    #[serde(default)]
+    pub detail_status: Option<String>,
+    /// 结果细分原因：`http_404` | `response_empty` | `response_invalid` | `response_too_large` |
+    /// `http_401` | `http_429` | `http_5xx` | `network_error` | `parse_error` | `legacy_unclassified`。
+    #[serde(default)]
+    pub detail_reason: Option<String>,
+    /// 最近一次显式详情检查时间（本地毫秒）；`None` = 还没有过明确分类。
+    #[serde(default)]
+    pub detail_checked_at: Option<u64>,
 }
 
 /// createDate 历史补齐的持久化断点。只记录可恢复的数据，不把“正在跑”写进磁盘：
@@ -420,6 +431,55 @@ impl Default for Store {
     }
 }
 
+/// 详情缓存后台补齐的运行状态（独立于主索引同步；仅内存，不落盘）。
+///
+/// 进度口径：`batchDone / batchGoal` 的分母是**当前批次**上限（DETAIL_BACKFILL_MAX_PER_RUN），
+/// 不是全部待补齐候选；后端不提供全局完成百分比，前端不得按批次推算总进度。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailBackfillStatus {
+    /// 是否有补齐线程在跑（与 phase 配合展示）
+    pub running: bool,
+    /// idle | running | waiting | paused | failed | completed
+    pub phase: String,
+    /// 当前批次已处理条目数（成功 + 404 跳过 + 失败尝试）
+    pub batch_done: usize,
+    /// 当前批次上限（固定 = DETAIL_BACKFILL_MAX_PER_RUN）
+    pub batch_goal: usize,
+    /// 当前批次成功入库条数
+    pub success: usize,
+    /// 当前批次遇非 404 错误的条数（遇错即停，通常为 0 或 1）
+    pub failed: usize,
+    /// 因 404 / 下架被跳过的条数（新一轮开始清零）
+    pub skipped: usize,
+    /// 当前正在处理的 Mod ID（未取到候选时为 None）
+    pub current_mod: Option<i64>,
+    /// 待补齐详情候选条数（只读统计）
+    pub pending: usize,
+    /// 已写入详情的条目数（只读统计）
+    pub cached: usize,
+    /// 最近一次状态更新时间（本地毫秒）
+    pub updated_at_ms: u64,
+    /// 停止时的原始错误信息（空 = 无失败）
+    pub last_error: String,
+}
+
+/// 一条问题 Mod 的只读快照（设置页问题清单展示用；数据来自持久化索引条目）。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailProblem {
+    pub mod_id: i64,
+    pub title: String,
+    /// success | permanent_skip | transient_failure | legacy_unclassified
+    pub status: String,
+    /// 细分原因（http_404 / response_too_large / http_401 …）
+    pub reason: String,
+    /// 最近一次显式检查时间（本地毫秒；None = 旧记录尚未复检）
+    pub checked_at: Option<u64>,
+    /// 是否允许重试：临时失败 / 历史未分类可重试；永久跳过不可普通重试
+    pub retryable: bool,
+}
+
 /// 索引状态（设置页 / 搜索拦截都会读）
 #[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -473,8 +533,18 @@ pub struct IndexStatus {
     pub detail_running: bool,
     /// 本轮详情补齐里因 404（已下架 / 失效）被跳过的数量（仅内存；新一轮开始清零）
     pub detail_skipped: Option<usize>,
-    /// 待补齐详情的条目数量（`detail` 与 `detail_fetched_at` 均为空；只读统计）
+    /// 待补齐详情的条目数量（未解决：从未尝试 + 临时失败 + 历史未分类；只读统计）
     pub detail_pending: usize,
+    /// 已确认无法缓存（404 / 超大小限制）的条目数（持久化分类；只读统计）
+    pub detail_permanent_skipped: usize,
+    /// 临时失败（401 / 429 / 5xx / 网络 / 解析 / 空或无效结构）条目数（持久化分类）
+    pub detail_transient: usize,
+    /// 历史尝试过但原因不明的条目数（旧数据兼容态；持久化分类）
+    pub detail_legacy: usize,
+    /// 问题 Mod 清单（已确认跳过 / 临时失败 / 历史未分类；不含从未尝试的新候选）
+    pub detail_problems: Vec<DetailProblem>,
+    /// 详情补齐独立运行状态（批次进度 / 相位 / 计数）
+    pub detail: DetailBackfillStatus,
     /// 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增可提示）
     pub new_mods_count: Option<usize>,
 }
@@ -611,6 +681,22 @@ struct Runtime {
     detail_running: bool,
     /// 本轮详情补齐因 404 跳过的条数（仅内存；新一轮开始清零）
     detail_skipped: usize,
+    /// 详情补齐相位：idle | running | waiting | paused | failed | completed
+    detail_phase: String,
+    /// 当前批次已处理条数（成功 + 跳过 + 失败尝试）
+    detail_batch_done: usize,
+    /// 当前批次成功入库条数
+    detail_success: usize,
+    /// 当前批次非 404 错误条数
+    detail_failed: usize,
+    /// 当前正在处理的 Mod ID
+    detail_current_mod: Option<i64>,
+    /// 最近一次详情补齐状态更新时间（本地毫秒）
+    detail_updated_at_ms: u64,
+    /// 详情补齐停止时的原始错误信息
+    detail_last_error: String,
+    /// 本轮被显式「重试」放行的临时失败 Mod ID（仅内存队列闸门；不持久化问题分类）
+    detail_retry_allow: Vec<i64>,
 }
 
 static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
@@ -629,6 +715,14 @@ static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
     backfill_message: String::new(),
     detail_running: false,
     detail_skipped: 0,
+    detail_phase: String::new(),
+    detail_batch_done: 0,
+    detail_success: 0,
+    detail_failed: 0,
+    detail_current_mod: None,
+    detail_updated_at_ms: 0,
+    detail_last_error: String::new(),
+    detail_retry_allow: Vec::new(),
 });
 
 /// 「暂停」请求：同步线程在每个循环开头读它，读到就收手并保留分区游标。
@@ -1212,6 +1306,9 @@ fn index_item_from(summary: &OnlineModSummary) -> IndexItem {
         // 详情由后台补齐 / 详情命令单独写入，列表骨架构建时一律为空
         detail: None,
         detail_fetched_at: None,
+        detail_status: None,
+        detail_reason: None,
+        detail_checked_at: None,
     }
 }
 
@@ -1246,6 +1343,9 @@ fn upsert_items(store: &mut Store, items: &[OnlineModSummary]) -> UpsertCount {
                 // 只刷新骨架字段，绝不能把已取到的 detail 冲成 None。
                 next.detail = previous.detail.clone();
                 next.detail_fetched_at = previous.detail_fetched_at;
+                next.detail_status = previous.detail_status.clone();
+                next.detail_reason = previous.detail_reason.clone();
+                next.detail_checked_at = previous.detail_checked_at;
                 // createDate 是稳定元数据：新页没给 / 给空 / 给非法值时，
                 // 保留已有有效值，绝不用本次空值或非法值覆盖历史有效日期。
                 if next.create_date_ms.is_none() && previous.create_date_ms.is_some() {
@@ -2492,7 +2592,7 @@ pub fn spawn_background(app: tauri::AppHandle) {
             Ok(_) => {
                 // 索引骨架建好之后顺带把详情静默补一遍（同一开关、同一限速通道；
                 // 互斥失败只是「这次没跑」，下一轮启动会继续，不打扰用户）
-                if let Err(err) = start_detail_backfill(&app) {
+                if let Err(err) = start_detail_backfill(&app, false) {
                     log::info!(target: "index", "启动详情补齐未执行：{err}");
                 }
             }
@@ -2530,6 +2630,10 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
     let mut create_date_backfill: Option<CreateDateBackfill> = None;
     let mut detail_cached = 0;
     let mut detail_pending = 0;
+    let mut detail_permanent_skipped = 0;
+    let mut detail_transient = 0;
+    let mut detail_legacy = 0;
+    let mut detail_problems: Vec<DetailProblem> = Vec::new();
     let mut new_mods_count = 0;
     if let Ok(Some(guard)) = try_ensure_loaded(app) {
         if let Some(mem) = guard.as_ref() {
@@ -2552,18 +2656,50 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
                 .values()
                 .filter(|item| item.create_date_ms.is_some() && item.create_date.is_some())
                 .count();
-            detail_cached = mem
-                .store
-                .items
-                .values()
-                .filter(|item| item.detail.is_some())
-                .count();
-            detail_pending = mem
-                .store
-                .items
-                .values()
-                .filter(|item| item.detail.is_none() && item.detail_fetched_at.is_none())
-                .count();
+            for item in mem.store.items.values() {
+                let status = detail_status_of(item);
+                let reason = item.detail_reason.clone().unwrap_or_default();
+                match status {
+                    DETAIL_STATUS_SUCCESS => detail_cached += 1,
+                    DETAIL_STATUS_PERMANENT_SKIP => {
+                        detail_permanent_skipped += 1;
+                        detail_problems.push(DetailProblem {
+                            mod_id: item.mod_id,
+                            title: item.title.clone(),
+                            status: status.to_string(),
+                            reason,
+                            checked_at: item.detail_checked_at,
+                            retryable: false,
+                        });
+                    }
+                    DETAIL_STATUS_TRANSIENT => {
+                        detail_transient += 1;
+                        detail_pending += 1;
+                        detail_problems.push(DetailProblem {
+                            mod_id: item.mod_id,
+                            title: item.title.clone(),
+                            status: status.to_string(),
+                            reason,
+                            checked_at: item.detail_checked_at,
+                            retryable: true,
+                        });
+                    }
+                    DETAIL_STATUS_LEGACY => {
+                        detail_legacy += 1;
+                        detail_pending += 1;
+                        detail_problems.push(DetailProblem {
+                            mod_id: item.mod_id,
+                            title: item.title.clone(),
+                            status: status.to_string(),
+                            reason,
+                            checked_at: item.detail_checked_at,
+                            retryable: true,
+                        });
+                    }
+                    // 从未尝试：未解决候选，计入待补，不进问题清单
+                    _ => detail_pending += 1,
+                }
+            }
             create_date_backfill = Some(mem.store.create_date_backfill.clone());
             new_mods_count = mem.store.new_mods_count;
         }
@@ -2602,6 +2738,13 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
             detail_cached,
             detail_skipped: Some(0),
             detail_pending,
+            detail: DetailBackfillStatus {
+                running: false,
+                phase: "idle".to_string(),
+                cached: detail_cached,
+                pending: detail_pending,
+                ..Default::default()
+            },
             new_mods_count: Some(new_mods_count),
             ..Default::default()
         };
@@ -2621,6 +2764,24 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
         user_err("index.paused", json!({}))
     } else {
         rt.message.clone()
+    };
+    let detail_status = DetailBackfillStatus {
+        running: rt.detail_running,
+        phase: if rt.detail_phase.is_empty() {
+            "idle".to_string()
+        } else {
+            rt.detail_phase.clone()
+        },
+        batch_done: rt.detail_batch_done,
+        batch_goal: DETAIL_BACKFILL_MAX_PER_RUN,
+        success: rt.detail_success,
+        failed: rt.detail_failed,
+        skipped: rt.detail_skipped,
+        current_mod: rt.detail_current_mod,
+        pending: detail_pending,
+        cached: detail_cached,
+        updated_at_ms: rt.detail_updated_at_ms,
+        last_error: rt.detail_last_error.clone(),
     };
     IndexStatus {
         indexed,
@@ -2657,6 +2818,11 @@ pub fn status_for_app(app: &tauri::AppHandle) -> IndexStatus {
         detail_running: rt.detail_running,
         detail_skipped: Some(rt.detail_skipped),
         detail_pending,
+        detail_permanent_skipped,
+        detail_transient,
+        detail_legacy,
+        detail_problems,
+        detail: detail_status,
         new_mods_count: Some(new_mods_count),
     }
 }
@@ -3090,6 +3256,82 @@ const DETAIL_FLUSH_EVERY: usize = 100;
 /// 单条详情入库上限：异常超长负载不写索引，只记「已尝试」避免反复重试
 const DETAIL_MAX_BYTES: usize = 96 * 1024;
 
+/// 详情结果分类：成功缓存（算已解决）
+const DETAIL_STATUS_SUCCESS: &str = "success";
+/// 详情结果分类：已确认无法缓存（404 / 超大小限制，算已解决，但持久保留原因）
+const DETAIL_STATUS_PERMANENT_SKIP: &str = "permanent_skip";
+/// 详情结果分类：临时错误（401 / 429 / 5xx / 网络 / 解析 / 空或无效结构，不算已解决）
+const DETAIL_STATUS_TRANSIENT: &str = "transient_failure";
+/// 详情结果分类：历史尝试过但原因不明（旧数据兼容态，不算已解决）
+const DETAIL_STATUS_LEGACY: &str = "legacy_unclassified";
+
+/// 读取条目当前详情分类；旧记录（有 `detail_fetched_at` 但无显式 `detail_status`）兼容推导为历史未分类。
+/// 返回空串表示从未尝试过（既无详情也无检查记录）。
+fn detail_status_of(item: &IndexItem) -> &str {
+    if item.detail.is_some() {
+        return DETAIL_STATUS_SUCCESS;
+    }
+    match item.detail_status.as_deref() {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            if item.detail_fetched_at.is_some() {
+                DETAIL_STATUS_LEGACY
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+/// 把 HTTP / 传输层失败映射为「结果分类 + 细分原因」。
+/// 404 才是确认的永久跳过；401 / 429 / 5xx / 网络 / 解析一律临时失败，不把 Mod 判成无效。
+fn classify_detail_failure(err: &ApiFailure) -> (&'static str, &'static str) {
+    match err.kind.as_str() {
+        "unauthenticated" => (DETAIL_STATUS_TRANSIENT, "http_401"),
+        "not_found" => (DETAIL_STATUS_PERMANENT_SKIP, "http_404"),
+        "parse" => (DETAIL_STATUS_TRANSIENT, "parse_error"),
+        "network" | "timeout" => (DETAIL_STATUS_TRANSIENT, "network_error"),
+        "http" => match err.status {
+            Some(404) => (DETAIL_STATUS_PERMANENT_SKIP, "http_404"),
+            Some(429) => (DETAIL_STATUS_TRANSIENT, "http_429"),
+            Some(401) => (DETAIL_STATUS_TRANSIENT, "http_401"),
+            Some(code) if (500..=599).contains(&code) => (DETAIL_STATUS_TRANSIENT, "http_5xx"),
+            _ => (DETAIL_STATUS_TRANSIENT, "http_5xx"),
+        },
+        _ => (DETAIL_STATUS_TRANSIENT, "network_error"),
+    }
+}
+
+/// 把 HTTP 200 回包映射为「结果分类 + 细分原因」。
+/// 空负载 / 结构不符合预期先记临时失败（没有证据证明 Mod 无效）；超大小限制记永久跳过，
+/// 原因单独标注为「缓存大小限制」，不与「已下架失效」混为一谈。
+fn classify_detail_ok(value: &Value, too_big: bool) -> (&'static str, &'static str) {
+    if too_big {
+        return (DETAIL_STATUS_PERMANENT_SKIP, "response_too_large");
+    }
+    if value.is_null() {
+        return (DETAIL_STATUS_TRANSIENT, "response_empty");
+    }
+    if !value.is_object() {
+        return (DETAIL_STATUS_TRANSIENT, "response_invalid");
+    }
+    (DETAIL_STATUS_SUCCESS, "success")
+}
+
+/// 未解决条目数：从未尝试 + 临时失败 + 历史未分类。成功 / 永久跳过不算未解决。
+fn count_detail_unresolved(store: &Store) -> usize {
+    store
+        .items
+        .values()
+        .filter(|it| {
+            !matches!(
+                detail_status_of(it),
+                DETAIL_STATUS_SUCCESS | DETAIL_STATUS_PERMANENT_SKIP
+            )
+        })
+        .count()
+}
+
 /// 从 `/Detail` 回包里取 `createDate`（字符串 + 毫秒），统一走 `parse_create_date_ms`。
 ///
 /// 详情接口顶层 `createDate` 与 `/Find` 同格式（`2025-08-12T14:16:47.227`），
@@ -3149,11 +3391,17 @@ fn hydrate_create_dates_from_details(store: &mut Store) -> usize {
 fn pick_detail_candidate(
     store: &Store,
     skip: &std::collections::HashSet<i64>,
+    retryable: &[i64],
 ) -> Option<i64> {
     store
         .items
         .values()
-        .filter(|item| item.detail.is_none() && item.detail_fetched_at.is_none())
+        .filter(|item| match detail_status_of(item) {
+            // 从未尝试 / 历史未分类：自动纳入队列；临时失败只在显式重试放行后才入队
+            "" | DETAIL_STATUS_LEGACY => true,
+            DETAIL_STATUS_TRANSIENT => retryable.contains(&item.mod_id),
+            _ => false,
+        })
         .filter(|item| !skip.contains(&item.mod_id))
         .max_by_key(|item| (item.first_seen_ms, item.installs))
         .map(|item| item.mod_id)
@@ -3230,6 +3478,9 @@ pub fn remember_detail(app: &tauri::AppHandle, mod_id: i64, value: &Value) -> bo
                 }
                 item.detail = Some(value.clone());
                 item.detail_fetched_at = Some(now_ms());
+                item.detail_status = Some(DETAIL_STATUS_SUCCESS.to_string());
+                item.detail_reason = None;
+                item.detail_checked_at = Some(now_ms());
                 mem.dirty = true;
                 true
             }
@@ -3275,33 +3526,49 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResul
             break;
         }
         // 候选只在极短的锁窗口里取：MEM 锁绝不跨网络请求
+        let retryable: Vec<i64> = lock_runtime().detail_retry_allow.clone();
         let next_id = {
             let Ok(guard) = ensure_loaded(app) else { break };
             let Some(mem) = guard.as_ref() else { break };
-            pick_detail_candidate(&mem.store, &tried)
+            pick_detail_candidate(&mem.store, &tried, &retryable)
         };
         let Some(mod_id) = next_id else {
             drained = true;
             break;
         };
         tried.insert(mod_id);
+        {
+            let mut rt = lock_runtime();
+            rt.detail_current_mod = Some(mod_id);
+            rt.detail_batch_done = rt.detail_batch_done.saturating_add(1);
+            rt.detail_updated_at_ms = now_ms();
+        }
 
         match client.detail(mod_id) {
-            Ok(value) => {
+            Ok(mut value) => {
                 let bytes = serde_json::to_vec(&value).map(|buf| buf.len()).unwrap_or(0);
-                let too_big = bytes > DETAIL_MAX_BYTES || value.is_null();
+                let too_big = bytes > DETAIL_MAX_BYTES;
+                let (status, reason) = classify_detail_ok(&value, too_big);
+                if status == DETAIL_STATUS_SUCCESS && value.is_object() {
+                    // 与 online_detail 同一套图集提取：补齐入库的详情也带 images 字段
+                    let images = detail_image_urls(&value, mod_id);
+                    value["images"] = json!(images);
+                }
                 let stored = {
                     let Ok(mut guard) = ensure_loaded(app) else { break };
                     let Some(mem) = guard.as_mut() else { break };
                     match mem.store.items.get_mut(&mod_id.to_string()) {
                         Some(item) => {
-                            if !too_big {
+                            if status == DETAIL_STATUS_SUCCESS {
                                 // 详情里带 createDate：顺手补发布时间，省掉一轮独立的 createDate 补齐
                                 fill_create_date_from_detail(item, &value);
                                 item.detail = Some(value);
                             }
-                            // 无论是否入库都记尝试时间：超长 / 空负载不再反复重试
+                            // 无论是否入库都记尝试时间与明确分类：超长 / 空 / 无效结构不再反复重试同一条
                             item.detail_fetched_at = Some(now_ms());
+                            item.detail_status = Some(status.to_string());
+                            item.detail_reason = Some(reason.to_string());
+                            item.detail_checked_at = Some(now_ms());
                             mem.dirty = true;
                             true
                         }
@@ -3309,8 +3576,21 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResul
                     }
                 };
                 if stored {
-                    written += 1;
-                    since_flush += 1;
+                    let mut rt = lock_runtime();
+                    rt.detail_retry_allow.retain(|&x| x != mod_id);
+                    match status {
+                        DETAIL_STATUS_SUCCESS => {
+                            written += 1;
+                            since_flush += 1;
+                            rt.detail_success = rt.detail_success.saturating_add(1);
+                        }
+                        DETAIL_STATUS_PERMANENT_SKIP => {
+                            rt.detail_skipped = rt.detail_skipped.saturating_add(1);
+                        }
+                        // 200 空负载 / 结构无效：记临时失败计数，但不阻断本片继续处理下一条
+                        _ => rt.detail_failed = rt.detail_failed.saturating_add(1),
+                    }
+                    rt.detail_updated_at_ms = now_ms();
                 }
                 if since_flush >= DETAIL_FLUSH_EVERY {
                     since_flush = 0;
@@ -3318,26 +3598,23 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResul
                 }
             }
             Err(err) => {
-                // 404 = 该 Mod 已下架 / 失效：记一次「跳过」，标记为已尝试后继续下一条。
-                // 既不让一个失效条目把整轮补齐拖停，也不在后续轮次反复请求它。
-                if err.kind == "not_found" || err.status == Some(404) {
-                    let marked = {
-                        let Ok(mut guard) = ensure_loaded(app) else { break };
-                        let Some(mem) = guard.as_mut() else { break };
-                        let mut marked = false;
-                        if let Some(item) = mem.store.items.get_mut(&mod_id.to_string()) {
-                            item.detail_fetched_at = Some(now_ms());
-                            marked = true;
-                        }
-                        if marked {
-                            mem.dirty = true;
-                        }
-                        marked
-                    };
-                    if marked {
-                        let mut rt = lock_runtime();
-                        rt.detail_skipped = rt.detail_skipped.saturating_add(1);
+                let (status, reason) = classify_detail_failure(&err);
+                // 先把明确分类落库：404 永久跳过；401 / 429 / 5xx / 网络 / 解析记临时失败
+                {
+                    let Ok(mut guard) = ensure_loaded(app) else { break };
+                    let Some(mem) = guard.as_mut() else { break };
+                    if let Some(item) = mem.store.items.get_mut(&mod_id.to_string()) {
+                        item.detail_fetched_at = Some(now_ms());
+                        item.detail_status = Some(status.to_string());
+                        item.detail_reason = Some(reason.to_string());
+                        item.detail_checked_at = Some(now_ms());
+                        mem.dirty = true;
                     }
+                }
+                if status == DETAIL_STATUS_PERMANENT_SKIP {
+                    let mut rt = lock_runtime();
+                    rt.detail_skipped = rt.detail_skipped.saturating_add(1);
+                    rt.detail_updated_at_ms = now_ms();
                     log::info!(target: "index", "详情补齐跳过已下架条目（modId={mod_id}）");
                     // 与正常条目保持同样的间隔，别把 404 变成突发请求
                     std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
@@ -3346,16 +3623,27 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResul
                 // 401 / 429 / 网络类一律立即停手：本片不再发任何请求，保留已写入的部分
                 log::warn!(
                     target: "index",
-                    "详情补齐停止（modId={mod_id}，kind={}，status={:?}）：{}",
+                    "详情补齐停止（modId={mod_id}，kind={}，status={:?}，reason={reason}）：{}",
                     err.kind,
                     err.status,
                     err.message
                 );
+                {
+                    let mut rt = lock_runtime();
+                    rt.detail_retry_allow.retain(|&x| x != mod_id);
+                    rt.detail_failed = rt.detail_failed.saturating_add(1);
+                    rt.detail_phase = "failed".to_string();
+                    rt.detail_last_error = err.message.clone();
+                    rt.detail_current_mod = None;
+                    rt.detail_updated_at_ms = now_ms();
+                }
+                emit_progress(app);
                 flush(app);
                 return Err(err);
             }
         }
         std::thread::sleep(Duration::from_millis(DETAIL_BACKFILL_GAP_MS));
+        emit_progress(app);
     }
     flush(app);
     Ok(BackfillResult { written, drained })
@@ -3363,7 +3651,60 @@ pub fn run_detail_backfill_inner(app: &tauri::AppHandle) -> Result<BackfillResul
 
 /// 启动详情静默补齐：与主索引同步 / createDate 补齐互斥，后台线程**自循环**跑到候选抽干、
 /// 被暂停或遇到致命错误再收尾。复用既有的「本地中文搜索与自动索引」开关，不新增 UI 开关。
-pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
+/// 显式重试：把指定（或全部）临时失败 / 历史未分类条目放行进本轮队列，复用既有补齐线程。
+/// 永久跳过条目不允许普通重试；空列表 = 重试所有可重试问题条目。
+pub fn retry_detail_problems(app: &tauri::AppHandle, mod_ids: Vec<i64>) -> Result<bool, String> {
+    if !is_enabled(app) {
+        return Err(user_err("index.disabledByUser", json!({})));
+    }
+    let targets: Vec<i64> = {
+        let guard = ensure_loaded(app)?;
+        let Some(mem) = guard.as_ref() else { return Ok(false) };
+        if mod_ids.is_empty() {
+            mem.store
+                .items
+                .values()
+                .filter(|it| {
+                    matches!(
+                        detail_status_of(it),
+                        DETAIL_STATUS_TRANSIENT | DETAIL_STATUS_LEGACY
+                    )
+                })
+                .map(|it| it.mod_id)
+                .collect()
+        } else {
+            mod_ids
+                .into_iter()
+                .filter(|&id| {
+                    id > 0
+                        && mem
+                            .store
+                            .items
+                            .get(&id.to_string())
+                            .map(|it| {
+                                matches!(
+                                    detail_status_of(it),
+                                    DETAIL_STATUS_TRANSIENT | DETAIL_STATUS_LEGACY
+                                )
+                            })
+                            .unwrap_or(false)
+                })
+                .collect()
+        }
+    };
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    {
+        let mut rt = lock_runtime();
+        for id in &targets {
+            rt.detail_retry_allow.push(*id);
+        }
+    }
+    start_detail_backfill(app, true)
+}
+
+pub fn start_detail_backfill(app: &tauri::AppHandle, keep_retry_allow: bool) -> Result<bool, String> {
     if !is_enabled(app) {
         return Err(user_err("index.disabledByUser", json!({})));
     }
@@ -3380,8 +3721,18 @@ pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
             return Err(user_err("index.alreadyRunning", json!({})));
         };
         rt.detail_running = true;
-        // 新一轮开始：跳过计数清零，避免上一轮的警告残留
         rt.detail_skipped = 0;
+        rt.detail_phase = "running".to_string();
+        rt.detail_batch_done = 0;
+        rt.detail_success = 0;
+        rt.detail_failed = 0;
+        rt.detail_current_mod = None;
+        rt.detail_last_error = String::new();
+        rt.detail_updated_at_ms = now_ms();
+        // 普通新一轮开始前清掉上一轮的临时失败放行集合；显式重试（keep_retry_allow）保留刚写入的放行 ID
+        if !keep_retry_allow {
+            rt.detail_retry_allow.clear();
+        }
     }
     // 新一轮开始前清掉上一轮的暂停标记
     clear_detail_backfill_pause();
@@ -3394,17 +3745,57 @@ pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
                 || crate::online::session::is_sync_cancelled()
                 || is_detail_backfill_pause_requested()
             {
+                let phase = if is_detail_backfill_pause_requested() { "paused" } else { "idle" };
+                let mut rt = lock_runtime();
+                rt.detail_phase = phase.to_string();
+                rt.detail_current_mod = None;
+                rt.detail_updated_at_ms = now_ms();
                 break;
             }
             match run_detail_backfill_inner(&handle) {
                 Ok(result) => {
                     total_written += result.written;
-                    // 无候选（drained）或本片 0 入库：视为已到尽头，收尾退出
-                    if result.drained || result.written == 0 {
+                    // 完成判定基于持久化分类，而不是“本轮没选到候选”：
+                    // 仍有临时失败 / 历史未分类 / 从未尝试条目时，不得报真正完成。
+                    let unresolved = match ensure_loaded(&handle) {
+                        Ok(guard) => match guard.as_ref() {
+                            Some(mem) => count_detail_unresolved(&mem.store),
+                            None => 0,
+                        },
+                        Err(_) => 0,
+                    };
+                    if unresolved == 0 {
                         log::info!(target: "index", "详情补齐已全部完成：累计写入 {total_written} 条");
+                        let mut rt = lock_runtime();
+                        rt.detail_phase = "completed".to_string();
+                        rt.detail_current_mod = None;
+                        rt.detail_updated_at_ms = now_ms();
+                        break;
+                    }
+                    // 无候选（drained）或本片 0 入库：当前无可重试候选，停下保留问题清单；
+                    // 未解决条目继续持久化在索引里，等用户显式重试或后续复检。
+                    if result.drained || result.written == 0 {
+                        log::info!(
+                            target: "index",
+                            "详情补齐本轮结束：仍有 {unresolved} 条未解决（累计写入 {total_written} 条）"
+                        );
+                        let mut rt = lock_runtime();
+                        rt.detail_phase = "idle".to_string();
+                        rt.detail_current_mod = None;
+                        rt.detail_updated_at_ms = now_ms();
                         break;
                     }
                     // 仍有候选：休息一片再继续，直到抽干 / 被暂停 / 出错
+                    {
+                        let mut rt = lock_runtime();
+                        rt.detail_phase = "waiting".to_string();
+                        rt.detail_batch_done = 0;
+                        rt.detail_success = 0;
+                        rt.detail_failed = 0;
+                        rt.detail_current_mod = None;
+                        rt.detail_updated_at_ms = now_ms();
+                    }
+                    emit_progress(&handle);
                     std::thread::sleep(Duration::from_millis(DETAIL_ROUND_GAP_MS));
                 }
                 Err(err) => {
@@ -3422,7 +3813,9 @@ pub fn start_detail_backfill(app: &tauri::AppHandle) -> Result<bool, String> {
         {
             let mut rt = lock_runtime();
             rt.detail_running = false;
+            rt.detail_current_mod = None;
         }
+        emit_progress(&handle);
     });
     Ok(true)
 }
@@ -4465,23 +4858,35 @@ mod tests {
         }
 
         let skip = std::collections::HashSet::new();
+        let allow: Vec<i64> = Vec::new();
         assert_eq!(
-            pick_detail_candidate(&store, &skip),
+            pick_detail_candidate(&store, &skip, &allow),
             Some(2002),
             "新入库的 Mod 必须先抓详情，而不是先抓订阅数最高的老条目"
         );
 
-        // 已经抓过（detail_fetched_at 非空）的条目不再入选，自动退回下一条
+        // 已确认永久跳过的条目不再入选，自动退回下一条
         {
             let item = store.items.get_mut("2002").expect("新条目应存在");
+            item.detail_status = Some(DETAIL_STATUS_PERMANENT_SKIP.to_string());
             item.detail_fetched_at = Some(1);
         }
-        assert_eq!(pick_detail_candidate(&store, &skip), Some(1001));
+        assert_eq!(pick_detail_candidate(&store, &skip, &allow), Some(1001));
+
+        // 临时失败条目只有被显式重试放行后才入队；未放行时不入选
+        {
+            let item = store.items.get_mut("1001").expect("老条目应存在");
+            item.detail_status = Some(DETAIL_STATUS_TRANSIENT.to_string());
+            item.detail_fetched_at = Some(1);
+        }
+        assert_eq!(pick_detail_candidate(&store, &skip, &allow), None);
+        let mut allow = vec![1001];
+        assert_eq!(pick_detail_candidate(&store, &skip, &allow), Some(1001));
 
         // 本轮已尝试过的条目（skip）不会被反复挑中
         let mut skip = std::collections::HashSet::new();
         skip.insert(1001);
-        assert_eq!(pick_detail_candidate(&store, &skip), None);
+        assert_eq!(pick_detail_candidate(&store, &skip, &allow), None);
     }
 
     #[test]
@@ -4553,5 +4958,92 @@ mod tests {
         assert!(bare.create_date_ms.is_none());
         // 再跑一次：已补齐的不重复计数
         assert_eq!(hydrate_create_dates_from_details(&mut store), 0);
+    }
+
+    #[test]
+    fn detail_failure_classification_separates_permanent_from_transient() {
+        let cases = [
+            (ApiFailure::new("not_found", "x", Some(404)), DETAIL_STATUS_PERMANENT_SKIP, "http_404"),
+            (ApiFailure::new("unauthenticated", "x", Some(401)), DETAIL_STATUS_TRANSIENT, "http_401"),
+            (ApiFailure::new("http", "x", Some(429)), DETAIL_STATUS_TRANSIENT, "http_429"),
+            (ApiFailure::new("http", "x", Some(503)), DETAIL_STATUS_TRANSIENT, "http_5xx"),
+            (ApiFailure::new("network", "x", None), DETAIL_STATUS_TRANSIENT, "network_error"),
+            (ApiFailure::new("parse", "x", None), DETAIL_STATUS_TRANSIENT, "parse_error"),
+        ];
+        for (err, expect_status, expect_reason) in cases {
+            let (status, reason) = classify_detail_failure(&err);
+            assert_eq!(status, expect_status, "kind={} status", err.kind);
+            assert_eq!(reason, expect_reason, "kind={} reason", err.kind);
+        }
+    }
+
+    #[test]
+    fn detail_ok_classification_empty_invalid_transient_too_large_skip() {
+        assert_eq!(
+            classify_detail_ok(&json!({ "a": 1 }), false),
+            (DETAIL_STATUS_SUCCESS, "success")
+        );
+        assert_eq!(
+            classify_detail_ok(&Value::Null, false),
+            (DETAIL_STATUS_TRANSIENT, "response_empty")
+        );
+        assert_eq!(
+            classify_detail_ok(&json!([1, 2, 3]), false),
+            (DETAIL_STATUS_TRANSIENT, "response_invalid")
+        );
+        assert_eq!(
+            classify_detail_ok(&json!({ "a": 1 }), true),
+            (DETAIL_STATUS_PERMANENT_SKIP, "response_too_large")
+        );
+    }
+
+    #[test]
+    fn detail_status_legacy_compat_and_unresolved_count() {
+        let mut store = Store::default();
+        // 1 fresh，2 success，3 permanent_skip，4 transient，5 legacy（旧记录兼容态）
+        upsert_items(&mut store, &[summary(1, "Fresh")]);
+        upsert_items(&mut store, &[summary(2, "Success")]);
+        upsert_items(&mut store, &[summary(3, "Permanent")]);
+        upsert_items(&mut store, &[summary(4, "Transient")]);
+        upsert_items(&mut store, &[summary(5, "Legacy")]);
+
+        {
+            let s = store.items.get_mut("2").expect("条目应存在");
+            s.detail = Some(json!({ "modId": 2 }));
+        }
+        {
+            let s = store.items.get_mut("3").expect("条目应存在");
+            s.detail_status = Some(DETAIL_STATUS_PERMANENT_SKIP.to_string());
+            s.detail_fetched_at = Some(1);
+        }
+        {
+            let s = store.items.get_mut("4").expect("条目应存在");
+            s.detail_status = Some(DETAIL_STATUS_TRANSIENT.to_string());
+            s.detail_fetched_at = Some(1);
+        }
+        {
+            // 旧记录：有 fetched_at 但无显式 status → 兼容推导 legacy
+            let s = store.items.get_mut("5").expect("条目应存在");
+            s.detail_fetched_at = Some(1);
+        }
+
+        assert_eq!(detail_status_of(store.items.get("1").expect("条目应存在")), "");
+        assert_eq!(
+            detail_status_of(store.items.get("5").expect("条目应存在")),
+            DETAIL_STATUS_LEGACY
+        );
+        // 未解决：fresh + transient + legacy = 3；success / permanent 不计入
+        assert_eq!(count_detail_unresolved(&store), 3);
+
+        let skip = std::collections::HashSet::new();
+        let allow_empty: Vec<i64> = Vec::new();
+        // 未放行时 transient 不入队；候选只能是 fresh 或 legacy
+        let picked = pick_detail_candidate(&store, &skip, &allow_empty);
+        assert!(picked == Some(1) || picked == Some(5));
+
+        let mut allow = vec![4];
+        let picked_with_transient = pick_detail_candidate(&store, &skip, &allow);
+        assert!(picked_with_transient.is_some());
+        allow.clear();
     }
 }

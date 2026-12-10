@@ -6,6 +6,7 @@ import type { ModEntry } from "../../types";
 
 const mocks = vi.hoisted(() => ({
   modDetail: vi.fn(),
+  indexDetail: vi.fn(),
   readDetailCache: vi.fn(),
 }));
 
@@ -55,6 +56,7 @@ vi.mock("../../online/service", () => ({
   openModWebpage: vi.fn(() => Promise.resolve()),
   openModWebviewWindow: vi.fn(() => Promise.resolve()),
   modDetail: mocks.modDetail,
+  indexDetail: mocks.indexDetail,
 }));
 
 vi.mock("../../online/cache", () => ({
@@ -149,12 +151,27 @@ function galleryImages(wrapper: ReturnType<typeof mountDetail>): string[] {
 
 beforeEach(() => {
   mocks.modDetail.mockReset();
+  mocks.indexDetail.mockReset();
   mocks.readDetailCache.mockReset();
+  mocks.indexDetail.mockResolvedValue(null);
   mocks.readDetailCache.mockResolvedValue(null);
 });
 
 describe("ModDetail 图集：Local / Favorites 按需取官方 Detail", () => {
-  it("详情缓存命中即取多图，不再发 online_detail 请求", async () => {
+  it("有可靠 WorkshopID：索引缓存命中即取多图，不再发 online_detail 请求", async () => {
+    mocks.indexDetail.mockResolvedValue({
+      imageUrls: [{ imageName: A }, { imageName: B }],
+    });
+
+    const wrapper = mountDetail(makeMod());
+    await flushPromises();
+
+    expect(galleryImages(wrapper)).toEqual([A, B]);
+    expect(mocks.readDetailCache).not.toHaveBeenCalled();
+    expect(mocks.modDetail).not.toHaveBeenCalled();
+  });
+
+  it("索引缓存未命中：再读详情缓存；详情缓存命中即取多图", async () => {
     mocks.readDetailCache.mockResolvedValue({ value: { images: [A, B] } });
 
     const wrapper = mountDetail(makeMod());
@@ -164,7 +181,7 @@ describe("ModDetail 图集：Local / Favorites 按需取官方 Detail", () => {
     expect(mocks.modDetail).not.toHaveBeenCalled();
   });
 
-  it("详情缓存未命中：走现有 online_detail 取图集；单图强制用 Cover，无 Cover 兜底时不伪造多图", async () => {
+  it("两级缓存都未命中：走现有 online_detail 取图集；单图强制用 Cover，无 Cover 兜底时不伪造多图", async () => {
     mocks.modDetail.mockResolvedValue({ images: [A] });
 
     const wrapper = mountDetail(makeMod());
@@ -188,6 +205,7 @@ describe("ModDetail 图集：Local / Favorites 按需取官方 Detail", () => {
     const wrapper = mountDetail(makeMod({ workshopId: null }));
     await flushPromises();
 
+    expect(mocks.indexDetail).not.toHaveBeenCalled();
     expect(mocks.readDetailCache).not.toHaveBeenCalled();
     expect(mocks.modDetail).not.toHaveBeenCalled();
     expect(galleryImages(wrapper)).toEqual([]);

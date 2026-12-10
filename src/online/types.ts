@@ -34,6 +34,11 @@ export interface OnlineMod {
   fileSize: number | null;
   raw: Record<string, unknown>;
   /**
+   * API 原始图集有效图片数量（≥ 2 显示多图标志）；由批量只读索引命令回填。
+   * 未取得可靠元数据时为 null / 0，不猜测为多图。
+   */
+  galleryCount?: number | null;
+  /**
    * 该项目在**磁盘上**的真实来源（仅前端标记，不来自接口）：
    * `local` = 本机安装索引里有它，封面 / 封面恢复只允许走本地文件；
    * `online` = 纯在线条目（含从未安装）。
@@ -609,12 +614,36 @@ export interface IndexStatus {
   detailCached?: number;
   /** 详情预缓存是否在跑 */
   detailRunning?: boolean;
-  /** 待补齐详情的条目数（detail 与 detailFetchedAt 均为空） */
+  /** 待补齐详情的条目数（未解决：从未尝试 + 临时失败 + 历史未分类） */
   detailPending?: number;
   /** 本轮详情补齐因下架（404）被跳过的条数（仅内存；新一轮开始清零） */
   detailSkipped?: number;
+  /** 已确认无法缓存（404 / 超大小限制）的条目数（持久化分类） */
+  detailPermanentSkipped?: number;
+  /** 临时失败（401 / 429 / 5xx / 网络 / 解析 / 空或无效结构）条目数（持久化分类） */
+  detailTransient?: number;
+  /** 历史尝试过但原因不明的条目数（旧数据兼容态；持久化分类） */
+  detailLegacy?: number;
+  /** 问题 Mod 清单（永久跳过 / 临时失败 / 历史未分类；不含从未尝试的新候选） */
+  detailProblems?: DetailProblem[];
+  /** 详情补齐独立运行状态（批次进度 / 相位 / 计数） */
+  detail?: DetailBackfillStatus;
   /** 上次主列表同步 / 自动入库真正新增的 Mod 数量（持久化；0 = 无新增） */
   newModsCount?: number;
+}
+
+/** 一条问题 Mod 的只读快照（设置页问题清单展示用；数据来自持久化索引条目）。 */
+export interface DetailProblem {
+  modId: number;
+  title: string;
+  /** success | permanent_skip | transient_failure | legacy_unclassified */
+  status: string;
+  /** 细分原因（http_404 / response_too_large / http_401 …） */
+  reason: string;
+  /** 最近一次显式检查时间（本地毫秒；null = 旧记录尚未复检） */
+  checkedAt: number | null;
+  /** 是否允许重试：临时失败 / 历史未分类可重试；永久跳过不可普通重试 */
+  retryable: boolean;
 }
 
 export interface BackfillPageFailure {
@@ -641,6 +670,35 @@ export interface CreateDateBackfillStatus {
   coverage: number;
   indexed: number;
   message: string;
+}
+
+/** 详情缓存后台补齐的运行状态（独立于主索引同步）。
+ *  进度口径：`batchDone / batchGoal` 的分母是当前批次上限，不是全部待补齐候选；
+ *  后端不提供全局完成百分比，前端不得按批次推算总进度。 */
+export interface DetailBackfillStatus {
+  running: boolean;
+  /** idle | running | waiting | paused | failed | completed */
+  phase: string;
+  /** 当前批次已处理条目数（成功 + 404 跳过 + 失败尝试） */
+  batchDone: number;
+  /** 当前批次上限（固定 = 后端每批 120 条） */
+  batchGoal: number;
+  /** 当前批次成功入库条数 */
+  success: number;
+  /** 当前批次非 404 错误条数 */
+  failed: number;
+  /** 因 404 / 下架被跳过的条数 */
+  skipped: number;
+  /** 当前正在处理的 Mod ID（未取到候选时为 null） */
+  currentMod: number | null;
+  /** 待补齐详情候选条数（只读统计） */
+  pending: number;
+  /** 已写入详情的条目数（只读统计） */
+  cached: number;
+  /** 最近一次状态更新时间（本地毫秒） */
+  updatedAtMs: number;
+  /** 停止时的原始错误信息（空 = 无失败） */
+  lastError: string;
 }
 
 /** 本地索引搜索命中的一条：与 OnlineMod 同形，另带中文标题与命中字段 */

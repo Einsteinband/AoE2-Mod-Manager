@@ -43,6 +43,7 @@ import { applyLocale, detectSystemLocale, normalizeLocale } from "./i18n";
 import { getTranslateSettings } from "./online/service";
 import { kickIndexSync } from "./online/indexSync";
 import { startIndexStatusWatch } from "./online/indexStatusStore";
+import { startDetailBackfillWatch } from "./online/detailBackfillStore";
 import { initDownloadQueue, onTaskSettled } from "./online/downloadQueue";
 import { subscribeDiagnosisNotify } from "./online/diagnosisNotify";
 import { startNetworkMonitoring, stopNetworkMonitoring } from "./online/networkMonitor";
@@ -689,6 +690,8 @@ onMounted(async () => {
   startNetworkMonitoring();
   // 底部状态栏的索引进度：全局观察器（自动任务由 Rust 启动，前端只负责订阅与展示）
   void startIndexStatusWatch();
+  // 详情缓存补齐进度：独立全局观察器，与索引状态并列展示
+  void startDetailBackfillWatch();
   void ensureUserData().then(() => hydrateFavoriteMeta()).catch(() => undefined);
   // 收藏工作区只建一次：启动时预热计数，侧栏在任何页面都能显示收藏 / 本地模组 / 在线模组数量
   void favoritesWorkspace.refresh();

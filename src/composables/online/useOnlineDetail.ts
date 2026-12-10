@@ -16,6 +16,7 @@ import { messageOf, rawMessageOf } from "../../online/errors";
 import { translateBackendMessage } from "../../format";
 import { isNetworkError, isNetworkFailure, noteRequestFailure } from "../../online/networkError";
 import { indexDetail, modDetail } from "../../online/service";
+import { chooseFreshDetail, type DetailCandidate } from "../../online/detailFreshness";
 import {
   activeTranslation,
   canTranslateDescription,
@@ -141,40 +142,48 @@ export function useOnlineDetail(deps: {
   }
 
   /**
-   * 拉取详情：本地索引 → 详情缓存 → 离线判断 → 单飞 + 冷却。
+   * 拉取详情：本地索引 + 详情缓存按新鲜度择优 → 离线判断 → 单飞 + 冷却。
    *
-   * 索引优先是「秒开」的来源：后台静默补齐把 Detail 回包写进了 `online_index`，
-   * 命中即渲染、**一个请求都不发**；索引未开启 / 该条还没补 / 命令不可用只当作未命中，
-   * 静默落回原有缓存与网络链路，不影响任何既有行为。
+   * 索引与缓存都是零网络入口：不再「索引命中即直接返回」，而是把两份本地详情交给
+   * 同一套新鲜度规则选择较新且完整的一份；索引未开启 / 该条还没补 / 命令不可用
+   * 只当作未命中，静默落回原有缓存与网络链路，不影响任何既有行为。
    */
   async function loadDetail(mod: OnlineMod): Promise<void> {
     const id = mod.modId;
     detailLoading.value = false;
     detailUncached.value = false;
 
-    // ⓪ 本地索引详情优先（零网络）
+    const candidates: DetailCandidate[] = [];
+
+    // ⓪ 本地索引内嵌详情（后台静默补齐写入，零网络）
     try {
       const indexed = await indexDetail(id);
       if (selection.selectedId.value !== id) return;
       if (indexed && Object.keys(indexed).length > 0) {
-        detail.value = indexed;
-        detailErrorRaw.value = null;
-        return;
+        candidates.push({ source: "index", value: indexed });
       }
     } catch {
       /* 索引不可用（开关关闭 / 旧后端 / IPC 失败）：继续走缓存与网络 */
     }
 
-    // ① 本地缓存优先
+    // ① 本地详情缓存（SWR 秒开）
     try {
       const hit = await readDetailCache(id);
       if (selection.selectedId.value !== id) return;
       if (usableDetailCache(hit)) {
-        detail.value = hit.value;
-        return;
+        candidates.push({ source: "cache", value: hit.value, savedAtMs: hit.savedAtMs });
       }
     } catch {
       /* 缓存不可用：继续走网络 */
+    }
+
+    const chosen = chooseFreshDetail(candidates);
+    if (chosen) {
+      if (selection.selectedId.value !== id) return;
+      detail.value = chosen.value;
+      detailErrorRaw.value = null;
+      deps.onDetailResolved?.(id, chosen.value);
+      return;
     }
 
     // ② 离线 / 刚发生过网络失败：只用缓存，绝不发请求（否则必吃 DNS 报错）

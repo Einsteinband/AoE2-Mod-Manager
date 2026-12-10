@@ -832,6 +832,9 @@ export function useOnlineList(deps: {
     errorRaw.value = null;
     moreErrorRaw.value = null;
     noCacheOffline.value = false;
+    // 新一轮列表生成开始：作废上一代遗留的“加载更多”指示。
+    // 上一代在途的翻页请求返回时会按 mySeq 过期判定丢弃，不得保留其 loadingMore。
+    loadingMore.value = false;
     fetchedCount = 0;
     totalSnapshot = null;
     listCacheAnchorMs = 0;
@@ -866,6 +869,8 @@ export function useOnlineList(deps: {
   /** 最早发布本地翻页：只读索引，失败不前进 offset。 */
   async function loadMoreLocalCreateDate(): Promise<void> {
     if (loading.value || loadingMore.value || !hasMore.value) return;
+    // 以当前列表生成号作为本次翻页的所有权凭证：过期请求既不能写入列表数据，
+    // 也不能清除新一代已经点亮的 loadingMore。
     const mySeq = seq;
     loadingMore.value = true;
     moreErrorRaw.value = null;

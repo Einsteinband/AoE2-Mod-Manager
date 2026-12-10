@@ -43,6 +43,7 @@ import {
   statusMessageKey,
 } from "../sessionState";
 import { deriveIndexBar, indexBar } from "../online/indexStatusStore";
+import { deriveDetailBar, detailBar } from "../online/detailBackfillStore";
 import IndexTab from "./settings/IndexTab.vue";
 
 /**
@@ -326,6 +327,30 @@ const indexTitle = computed(() => indexText.value);
 /** 底栏索引入口的唯一文案：本地索引 N 条（点击打开仪表盘弹层） */
 const indexCount = computed(() => indexBar.status?.indexed ?? 0);
 
+// ---------------- 详情缓存后台补齐（与索引状态并列、相互独立） ----------------
+
+/**
+ * 详情补齐进度来自 Rust 后台线程，全局单例 `detailBar`，不依赖在线页 / 详情面板存活。
+ * 分母是当前批次上限，不是全部待补齐候选；不展示全局百分比。
+ */
+const detailView = computed(() => deriveDetailBar(detailBar));
+
+const detailText = computed(() => {
+  switch (detailView.value.kind) {
+    case "running":
+      return t("statusbar.detailRunning", {
+        done: detailView.value.batchDone,
+        goal: detailView.value.batchGoal,
+      });
+    case "waiting":
+      return t("statusbar.detailWaiting");
+    case "failed":
+      return t("statusbar.detailFailed");
+    default:
+      return "";
+  }
+});
+
 /** 索引仪表盘弹层（内容与「设置 → 索引」完全同一份组件） */
 const indexPanelOpen = ref(false);
 
@@ -579,6 +604,14 @@ onMounted(() => {
           <span class="sb-index-text">{{ t("index.localIndexStatus", { count: indexCount }) }}</span>
         </button>
       </span>
+      <!-- 详情缓存后台补齐：与本地索引块并列、互不覆盖；非交互状态标签 -->
+      <span v-if="detailView.kind !== 'hidden'" class="sb-detail" :class="detailView.kind">
+        <span
+          v-if="detailView.kind === 'running' || detailView.kind === 'waiting'"
+          class="spinner sb-index-spin"
+        ></span>
+        <span class="sb-detail-text">{{ detailText }}</span>
+      </span>
       <!-- 代理来源胶囊：只表达当前链路事实（手动 / 系统 / 环境变量 / 直连），不附带故障判定 -->
       <span v-if="proxyText" class="sb-pill">{{ proxyText }}</span>
 
@@ -767,6 +800,34 @@ onMounted(() => {
   width: 9px;
   height: 9px;
   border-width: 1.5px;
+}
+
+/* 详情缓存补齐块：中性信息标签，与索引块并列；不做可点击入口 */
+.sb-detail {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(280px, 30vw);
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--parch-dim);
+  font-size: calc(10.5px * var(--global-scale));
+}
+.sb-detail.running,
+.sb-detail.waiting {
+  color: var(--gold-dim);
+}
+.sb-detail.failed {
+  color: var(--danger-text);
+}
+.sb-detail-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 代理来源胶囊：中性事实标签，窄窗口只省略不换行、不撑破底栏 */

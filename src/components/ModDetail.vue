@@ -18,7 +18,7 @@ import {
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ModImagePreview from "./common/ModImagePreview.vue";
 import ModInfoFields from "./common/ModInfoFields.vue";
-import { modDetail, openModWebsite } from "../online/service";
+import { modDetail, openModWebsite, indexDetail } from "../online/service";
 import { readDetailCache } from "../online/cache";
 import { snapshotFromDetail } from "../favorites/model";
 import OnlineImageGallery from "./online/OnlineImageGallery.vue";
@@ -612,7 +612,7 @@ function singleCoverFallback(): string[] {
 }
 
 /**
- * 打开详情时按需取官方 Detail 图集：详情缓存（零网络）→ 现有 `online_detail`。
+ * 打开详情时按需取官方 Detail 图集：索引缓存 → 详情缓存（零网络）→ 现有 `online_detail`。
  * 仅在有可靠 WorkshopID（>0）时发起；列表加载阶段不批量拉取。请求失败不阻塞页面，回退单图。
  */
 async function loadGalleryImages(): Promise<void> {
@@ -623,10 +623,17 @@ async function loadGalleryImages(): Promise<void> {
   }
   let raw: Record<string, unknown> | null = null;
   try {
-    const hit = await readDetailCache(modId);
-    raw = hit?.value ?? null;
+    raw = (await indexDetail(modId)) ?? null;
   } catch {
     raw = null;
+  }
+  if (!raw) {
+    try {
+      const hit = await readDetailCache(modId);
+      raw = hit?.value ?? null;
+    } catch {
+      raw = null;
+    }
   }
   if (raw) {
     galleryImages.value = normalizeGalleryImages(raw, modId, coverUrl.value);

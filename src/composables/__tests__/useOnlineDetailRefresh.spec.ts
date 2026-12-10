@@ -101,8 +101,9 @@ function setup(mod: OnlineMod | null = makeMod()) {
     },
   };
   const showToast = vi.fn();
-  const detail = useOnlineDetail({ selection, showToast });
-  return { selection, detail, showToast, selected };
+  const onDetailRefreshed = vi.fn();
+  const detail = useOnlineDetail({ selection, showToast, onDetailRefreshed });
+  return { selection, detail, showToast, selected, onDetailRefreshed };
 }
 
 beforeEach(() => {
@@ -178,5 +179,40 @@ describe("useOnlineDetail: 刷新 Mod 信息", () => {
 
     resolve({ description: "x" });
     await first;
+  });
+
+  it("刷新成功后回调收到 modId 与详情回包，供列表封面同步", async () => {
+    let resolve!: (value: Record<string, unknown>) => void;
+    vi.mocked(modDetail).mockImplementation(
+      () => new Promise<Record<string, unknown>>((res) => { resolve = res; }),
+    );
+    const { detail, onDetailRefreshed } = setup();
+    await detail.loadDetail(makeMod());
+
+    const pending = detail.refreshDetail();
+    resolve({ description: "fresh", thumbnail: "https://cdn.example/cover.png" });
+    await pending;
+
+    expect(onDetailRefreshed).toHaveBeenCalledWith(12345, {
+      description: "fresh",
+      thumbnail: "https://cdn.example/cover.png",
+    });
+  });
+
+  it("刷新期间切走模组：旧详情回调不触发", async () => {
+    let resolve!: (value: Record<string, unknown>) => void;
+    vi.mocked(modDetail).mockImplementation(
+      () => new Promise<Record<string, unknown>>((res) => { resolve = res; }),
+    );
+    const { detail, selection, selected, onDetailRefreshed } = setup();
+    await detail.loadDetail(makeMod());
+
+    const pending = detail.refreshDetail();
+    selection.select(makeMod(999));
+    selected.value = makeMod(999);
+    resolve({ description: "stale" });
+    await pending;
+
+    expect(onDetailRefreshed).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { ref } from "vue";
 import type { IndexStatus } from "../../online/types";
@@ -95,7 +95,12 @@ import { indexPause, indexStatus as fetchIndexStatus, indexSync, networkDiagnosi
 import { isNetworkError } from "../../online/networkError";
 import { resetDiagnosis, runNetworkDiagnosis } from "../../online/networkDiagnosis";
 import { proxySource, resetProxySource } from "../../online/proxySourceStore";
-import type { NetworkDiagnosisOutcome, NetworkSettingsView } from "../../online/types";
+import { detailBar } from "../../online/detailBackfillStore";
+import type {
+  DetailBackfillStatus,
+  NetworkDiagnosisOutcome,
+  NetworkSettingsView,
+} from "../../online/types";
 
 function status(overrides: Partial<IndexStatus> = {}): IndexStatus {
   return {
@@ -544,5 +549,122 @@ describe("账号菜单：诊断摘要块不再展示", () => {
     expect(wrapper.find(".sb-menu-diag").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("statusbar.diagDetailTitle");
     expect(wrapper.text()).not.toContain("statusbar.diagOpenLogs");
+  });
+});
+
+/**
+ * 详情缓存后台补齐进度块（`.sb-detail`）。
+ *
+ * 覆盖 R160 引入、R161 调整显隐的底栏展示规则：状态来自全局单例 `detailBar`，
+ * 组件只按 `deriveDetailBar` 推导出的 kind 决定显隐与文案。这里只验证模板条件与文案，
+ * 不替代实机（C 级）。
+ */
+describe("详情补齐进度块：按后端相位展示", () => {
+  function detailStatus(overrides: Partial<DetailBackfillStatus> = {}): DetailBackfillStatus {
+    return {
+      running: false,
+      phase: "idle",
+      batchDone: 0,
+      batchGoal: 0,
+      success: 0,
+      failed: 0,
+      skipped: 0,
+      currentMod: null,
+      pending: 0,
+      cached: 0,
+      updatedAtMs: 1,
+      lastError: "",
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    detailBar.status = null;
+  });
+
+  afterEach(() => {
+    detailBar.status = null;
+  });
+
+  it("running：展示当前批次 done / goal、转圈光标，且不带失败样式", async () => {
+    detailBar.status = detailStatus({
+      running: true,
+      phase: "running",
+      batchDone: 3,
+      batchGoal: 120,
+      currentMod: 4242,
+    });
+    const wrapper = mountBar();
+    await flushPromises();
+
+    const block = wrapper.find(".sb-detail");
+    expect(block.exists()).toBe(true);
+    expect(block.classes()).toContain("running");
+    expect(block.classes()).not.toContain("failed");
+    expect(block.find(".sb-detail-text").text()).toBe("statusbar.detailRunning(3,120)");
+    expect(block.find(".spinner").exists()).toBe(true);
+  });
+
+  it("waiting：展示等待文案，不误报完成也不显示批次计数", async () => {
+    detailBar.status = detailStatus({ phase: "waiting", batchDone: 120, batchGoal: 120 });
+    const wrapper = mountBar();
+    await flushPromises();
+
+    const block = wrapper.find(".sb-detail");
+    expect(block.exists()).toBe(true);
+    expect(block.classes()).toContain("waiting");
+    expect(block.find(".sb-detail-text").text()).toBe("statusbar.detailWaiting");
+    expect(block.text()).not.toContain("statusbar.detailRunning");
+  });
+
+  it("failed：展示失败文案与红色样式，不挂转圈光标", async () => {
+    detailBar.status = detailStatus({ phase: "failed", lastError: "network down" });
+    const wrapper = mountBar();
+    await flushPromises();
+
+    const block = wrapper.find(".sb-detail");
+    expect(block.exists()).toBe(true);
+    expect(block.classes()).toContain("failed");
+    expect(block.find(".sb-detail-text").text()).toBe("statusbar.detailFailed");
+    expect(block.find(".spinner").exists()).toBe(false);
+  });
+
+  it("paused：整块隐藏，但后端真实状态仍保留在单例中", async () => {
+    detailBar.status = detailStatus({ phase: "paused", batchDone: 12, batchGoal: 120 });
+    const wrapper = mountBar();
+    await flushPromises();
+
+    expect(wrapper.find(".sb-detail").exists()).toBe(false);
+    expect(detailBar.status?.phase).toBe("paused");
+    expect(detailBar.status?.batchDone).toBe(12);
+  });
+
+  it("状态变化后展示实时更新：paused 隐藏 → running 显示 → completed 再隐藏", async () => {
+    detailBar.status = detailStatus({ phase: "paused" });
+    const wrapper = mountBar();
+    await flushPromises();
+    expect(wrapper.find(".sb-detail").exists()).toBe(false);
+
+    detailBar.status = detailStatus({ running: true, phase: "running", batchDone: 7, batchGoal: 120 });
+    await flushPromises();
+    const block = wrapper.find(".sb-detail");
+    expect(block.exists()).toBe(true);
+    expect(block.classes()).toContain("running");
+    expect(block.find(".sb-detail-text").text()).toBe("statusbar.detailRunning(7,120)");
+
+    detailBar.status = detailStatus({ phase: "completed", batchDone: 120, batchGoal: 120 });
+    await flushPromises();
+    expect(wrapper.find(".sb-detail").exists()).toBe(false);
+  });
+
+  it("idle / 无快照：不常驻「已补齐」字样，整块不渲染", async () => {
+    detailBar.status = detailStatus({ phase: "idle" });
+    const wrapper = mountBar();
+    await flushPromises();
+    expect(wrapper.find(".sb-detail").exists()).toBe(false);
+
+    detailBar.status = null;
+    await flushPromises();
+    expect(wrapper.find(".sb-detail").exists()).toBe(false);
   });
 });

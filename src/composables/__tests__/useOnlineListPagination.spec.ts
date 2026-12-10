@@ -1052,6 +1052,89 @@ describe("发布时间本地数据源（最新 / 最早）", () => {
     expect(findModsMock).not.toHaveBeenCalled();
     expect(ids(list.items.value)).toEqual([2]);
   });
+
+  it("翻页在途时 reload：旧响应不覆盖列表、不残留 loadingMore，新一代仍可翻页", async () => {
+    const head1Items = Array.from({ length: 24 }, (_, i) => mod(i + 1));
+    const head2Items = Array.from({ length: 24 }, (_, i) => mod(1001 + i));
+    const head1 = localResult(head1Items, 48, 48);
+    const head2 = localResult(head2Items, 48, 48);
+    let resolveA: ((value: never) => void) | null = null;
+    let resolveB: ((value: never) => void) | null = null;
+    const promiseA = new Promise<never>((resolve) => { resolveA = resolve; });
+    const promiseB = new Promise<never>((resolve) => { resolveB = resolve; });
+
+    // 首屏（第一代）
+    listIndexByCreateDateMock.mockResolvedValue(head1);
+    const { list } = makeList("createDate", "ASC");
+    await list.reload();
+    expect(list.items.value).toHaveLength(24);
+
+    // 第一代翻页请求 A 发出，暂不 resolve
+    listIndexByCreateDateMock.mockImplementation(async (params) =>
+      params.offset === 0 ? head1 : promiseA,
+    );
+    const moreA = list.loadMore();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(list.loadingMore.value).toBe(true);
+
+    // 新一轮列表生成（reload）：旧 A 变为过期
+    listIndexByCreateDateMock.mockImplementation(async (params) =>
+      params.offset === 0 ? head2 : promiseA,
+    );
+    await list.reload();
+    expect(ids(list.items.value)).toEqual(ids(head2Items));
+    // 重置后旧一代遗留的加载指示必须清掉；此时 A 尚未返回
+    expect(list.loadingMore.value).toBe(false);
+
+    // 新一代翻页 B 开始，加载指示点亮
+    listIndexByCreateDateMock.mockImplementation(async (params) =>
+      params.offset === 0 ? head2 : promiseB,
+    );
+    const moreB = list.loadMore();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(list.loadingMore.value).toBe(true);
+
+    // 过期的 A 才返回：不得追加旧卡片，也不得关掉 B 的 loadingMore
+    resolveA!(localResult(Array.from({ length: 24 }, (_, i) => mod(501 + i)), 48, 48));
+    await moreA;
+    expect(ids(list.items.value)).toEqual(ids(head2Items));
+    expect(list.loadingMore.value).toBe(true);
+
+    // 新一代 B 正常落页并复位
+    resolveB!(localResult(Array.from({ length: 24 }, (_, i) => mod(2001 + i)), 48, 48));
+    await moreB;
+    expect(list.items.value).toHaveLength(48);
+    expect(list.loadingMore.value).toBe(false);
+    expect(list.hasMore.value).toBe(false);
+  });
+
+  it("本地分页到达末页：hasMore/loadingMore 复位，不再发多余请求", async () => {
+    listIndexByCreateDateMock.mockImplementation(async (params) => {
+      const offset = params.offset ?? 0;
+      return localResult(
+        offset === 0
+          ? Array.from({ length: 24 }, (_, i) => mod(i + 1))
+          : Array.from({ length: 26 }, (_, i) => mod(25 + i)),
+        50,
+        50,
+      );
+    });
+    const { list } = makeList("createDate", "ASC");
+    await list.reload();
+    await list.loadMore();
+
+    expect(listIndexByCreateDateMock).toHaveBeenCalledTimes(2);
+    expect(list.items.value).toHaveLength(50);
+    expect(ids(list.items.value)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+    expect(list.hasMore.value).toBe(false);
+    expect(list.loadingMore.value).toBe(false);
+
+    // 末页之后再触底不应再请求
+    await list.loadMore();
+    expect(listIndexByCreateDateMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("429 Retry-After", () => {

@@ -196,7 +196,7 @@ const appErrorText = computed<string | null>(() => {
     <div
       class="version-update-panel"
       role="dialog"
-      aria-label="update.panelTitle"
+      :aria-label="t('update.panelTitle')"
     >
     <header class="vup-head">
       <span class="vup-icon" aria-hidden="true">

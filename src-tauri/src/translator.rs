@@ -69,6 +69,10 @@ const GAP_RELAX_AFTER: u64 = 20;
 const MAX_INFLIGHT_REQUESTS: usize = 3;
 /// 发送间隔的随机抖动上限：完全固定节奏反而更容易被判定为脚本
 const GAP_JITTER_MS: u64 = 60;
+/// 网络抖动 / 服务端 5xx 在同一 provider 内的有限重试次数（不含首次请求）；限流与不可重试错误不重试
+const TRANSLATE_RETRY_MAX: u32 = 1;
+/// 有限重试前的短退避（ms），仅用于网络 / 5xx 抖动；限流不等待、直接切备用引擎
+const TRANSLATE_RETRY_BACKOFF_MS: u64 = 300;
 
 // ---------------- 数据结构 ----------------
 
@@ -330,6 +334,33 @@ fn rate_limited(err: &ApiFailure) -> bool {
         || text.contains("too many")
         || text.contains("quota")
         || text.contains("rate limit")
+}
+
+/// 错误在「同一 provider 内」是否值得有限重试的分类。
+///
+/// - [`RetryClass::RateLimited`]：429 / 限流，不在当前引擎内重试，立即交上层切备用引擎；
+/// - [`RetryClass::Retryable`]：网络传输抖动、服务端 5xx，允许有限次重试后再切备用；
+/// - [`RetryClass::Fatal`]：参数 / 内容 / 响应格式 / 鉴权拦截等不可重试错误，直接切备用或失败。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetryClass {
+    RateLimited,
+    Retryable,
+    Fatal,
+}
+
+fn classify_retry(err: &ApiFailure) -> RetryClass {
+    if rate_limited(err) {
+        return RetryClass::RateLimited;
+    }
+    match err.kind.as_str() {
+        "network" => RetryClass::Retryable,
+        "http" => match err.status {
+            Some(s) if (500..=599).contains(&s) => RetryClass::Retryable,
+            _ => RetryClass::Fatal,
+        },
+        "blocked" | "invalid" | "parse" | "unauthenticated" => RetryClass::Fatal,
+        _ => RetryClass::Fatal,
+    }
 }
 
 /// 一次请求成功：连续成功 [`GAP_RELAX_AFTER`] 次就把间隔收窄一档，逐步回到基础值
@@ -996,11 +1027,17 @@ fn google(agent: &ureq::Agent, text: &str, target: &str) -> Result<String, ApiFa
                 .map_err(|e| ApiFailure::parse(user_err("translate.readGoogleFailed", json!({ "error": e.to_string() }))))?,
             Err(ureq::Error::Status(code, resp)) => {
                 let body = resp.into_string().unwrap_or_default();
+                let failure = status_failure(Provider::Google, code, &body);
+                // 限流（429 / quota）：不在同一家第二个端点上重复打，直接交上层切备用引擎
+                if rate_limited(&failure) {
+                    return Err(failure);
+                }
                 log::warn!(target: "translate", "Google {url} 返回 HTTP {code}，尝试下一个端点");
-                last = Some(status_failure(Provider::Google, code, &body));
+                last = Some(failure);
                 continue;
             }
             Err(ureq::Error::Transport(t)) => {
+                // 传输抖动属于可有限重试：换到同一家的下一个端点再试一次
                 last = Some(transport_failure(Provider::Google, t));
                 continue;
             }
@@ -1009,7 +1046,8 @@ fn google(agent: &ureq::Agent, text: &str, target: &str) -> Result<String, ApiFa
         match parse_google_body(&body) {
             Some(text) => return Ok(text),
             None => {
-                last = Some(ApiFailure::parse(user_err("translate.googleEmpty", json!({
+                // 响应格式 / 空译文属不可重试错误：不再换端点空打，直接交上层切备用引擎
+                return Err(ApiFailure::parse(user_err("translate.googleEmpty", json!({
                     "body": snippet(&body, 120),
                 }))));
             }
@@ -1084,22 +1122,45 @@ fn translate_chunk(
     if text.is_empty() {
         return Ok(String::new());
     }
-    // 限速下沉到「每一次真实 HTTP 请求」：google() 的两个端点各自名额，
-    // 避免失败重试的那一次请求绕开间隔。
-    let result = match provider {
-        Provider::Google => google(agent, text, target),
-        Provider::MyMemory => mymemory(agent, text, target),
-    };
-    // 自适应节奏：成功就看要不要收窄间隔，被限流就退避（下一块请求会自动变慢）
-    match &result {
-        Ok(_) => note_request_success(),
-        Err(err) if rate_limited(err) => note_rate_limited(),
-        Err(_) => {}
+
+    let mut attempt = 0u32;
+    loop {
+        // 限速下沉到「每一次真实 HTTP 请求」：google() 的两个端点各自名额，
+        // 避免失败重试的那一次请求绕开间隔。
+        let result = match provider {
+            Provider::Google => google(agent, text, target),
+            Provider::MyMemory => mymemory(agent, text, target),
+        };
+        match &result {
+            Ok(_) => {
+                note_request_success();
+                return result;
+            }
+            Err(err) => match classify_retry(err) {
+                RetryClass::RateLimited => {
+                    // 限流：记录全局退避节奏，但不在当前引擎内重试，立即交上层切备用引擎
+                    note_rate_limited();
+                    return result;
+                }
+                RetryClass::Retryable if attempt < TRANSLATE_RETRY_MAX => {
+                    attempt += 1;
+                    log::warn!(
+                        target: "translate",
+                        "{} 第 {attempt} 次有限重试（网络/5xx）：{}",
+                        provider.name(),
+                        err.message
+                    );
+                    std::thread::sleep(Duration::from_millis(TRANSLATE_RETRY_BACKOFF_MS));
+                    continue;
+                }
+                // 不可重试错误，或有限重试已耗尽：交上层切备用引擎
+                _ => return result,
+            },
+        }
     }
-    result
 }
 
-/// 按 provider 顺序逐个尝试；任一块失败就整体换下一个 provider（不重试同一家）
+/// 按 provider 顺序逐个尝试；网络 / 5xx 在当前 provider 内有限重试，任一块失败即整体换下一个备用 provider
 fn translate_text(
     agent: &ureq::Agent,
     text: &str,
@@ -2497,6 +2558,43 @@ mod tests {
         assert!(rate_limited(&ApiFailure::new("quota", "too many requests", None)));
         assert!(rate_limited(&ApiFailure::new("http", "429", Some(429))));
         assert!(!rate_limited(&ApiFailure::new("network", "连接超时", None)));
+    }
+
+    #[test]
+    fn classify_retry_maps_error_types_correctly() {
+        // 429 / quota：限流，不在当前引擎内重试，快速切备用
+        assert_eq!(
+            classify_retry(&ApiFailure::new("quota", "quota", None)),
+            RetryClass::RateLimited
+        );
+        assert_eq!(
+            classify_retry(&ApiFailure::new("http", "429", Some(429))),
+            RetryClass::RateLimited
+        );
+        // 网络传输抖动：有限重试后再切备用
+        assert_eq!(
+            classify_retry(&ApiFailure::network("dns failed")),
+            RetryClass::Retryable
+        );
+        // 服务端 5xx：有限重试后再切备用
+        assert_eq!(
+            classify_retry(&ApiFailure::new("http", "boom", Some(503))),
+            RetryClass::Retryable
+        );
+        // 4xx / 鉴权拦截 / 参数 / 响应格式：不可重试，直接切备用或失败
+        assert_eq!(
+            classify_retry(&ApiFailure::new("blocked", "403", Some(403))),
+            RetryClass::Fatal
+        );
+        assert_eq!(
+            classify_retry(&ApiFailure::new("invalid", "413", Some(413))),
+            RetryClass::Fatal
+        );
+        assert_eq!(classify_retry(&ApiFailure::parse("bad json")), RetryClass::Fatal);
+        assert_eq!(
+            classify_retry(&ApiFailure::new("http", "404", Some(404))),
+            RetryClass::Fatal
+        );
     }
 
     #[test]

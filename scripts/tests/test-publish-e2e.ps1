@@ -95,13 +95,13 @@ Check "docs/ 仍按本地文件排除" ($a.Text -match '已排除的本地文件
 Check "阻断时不声称通过" (-not ($a.Text -match '结论：本地前置条件通过'))
 
 # ===== 场景 B：无法归类的文件 =====
-Write-File $tmp "=ro" ""
+Write-File $tmp "unknown.bin" "x"
 $b = Invoke-Dry -Dir $tmp
 Write-Host ""
 Write-Host "[B] 存在无法归类的文件"
-Check "如实报告阻断：=ro" (($b.Text -match '正式发布会在此中止') -and ($b.Text -match '=ro'))
+Check "如实报告阻断：unknown.bin" (($b.Text -match '正式发布会在此中止') -and ($b.Text -match 'unknown\.bin'))
 Check "阻断时不声称通过" (-not ($b.Text -match '结论：本地前置条件通过'))
-Remove-Item -LiteralPath (Join-Path $tmp "=ro") -Force
+Remove-Item -LiteralPath (Join-Path $tmp "unknown.bin") -Force
 
 # ===== 场景 C：暂存区已有手动修改 =====
 $null = & git -C $tmp add -- src/app.ts 2>&1
@@ -118,6 +118,26 @@ Write-File $tmp "AGENTS.md" "local rules"
 Remove-Item -LiteralPath (Join-Path $tmp "src/feature/new.ts") -Force
 Remove-Item -LiteralPath (Join-Path $tmp "docs/notes.md") -Force
 Check "现场已恢复干净" (((G $tmp @("-c", "core.quotepath=false", "status", "--porcelain", "-uall")).Text).Trim() -eq "")
+
+# ===== 场景 B2 / B3：已知遗留文件 =ro 的精确豁免与属性阻断 =====
+Write-File $tmp "=ro" ""
+$b2 = Invoke-Dry -Dir $tmp
+Write-Host ""
+Write-Host "[B2] 已知零字节遗留文件 =ro"
+Check "明确记录已识别并豁免" ($b2.Text -match '已识别并豁免已知遗留文件：=ro')
+Check "DryRun 汇总列出已豁免遗留" ($b2.Text -match '已豁免遗留\s+：=ro')
+Check "豁免后不因此阻断发布" (-not ($b2.Text -match '正式发布会在此中止'))
+Check "本地前置条件通过" ($b2.Text -match '结论：本地前置条件通过')
+Check "=ro 保持零字节未被脚本改写" ((Get-Item -LiteralPath (Join-Path $tmp "=ro")).Length -eq 0)
+Check "=ro 未被暂存" (((G $tmp @("diff", "--cached", "--name-only")).Text).Trim() -eq "")
+
+Write-File $tmp "=ro" "x"
+$b3 = Invoke-Dry -Dir $tmp
+Write-Host ""
+Write-Host "[B3] =ro 非零字节"
+Check "非零字节的 =ro 被阻断" (($b3.Text -match '正式发布会在此中止') -and ($b3.Text -match '不满足豁免条件'))
+Check "阻断时不声称通过" (-not ($b3.Text -match '结论：本地前置条件通过'))
+Remove-Item -LiteralPath (Join-Path $tmp "=ro") -Force
 
 # ===== 场景 D：干净工作区 + 领先两个日常提交 =====
 Write-File $tmp "src/feature.ts" "export const a = 1;"

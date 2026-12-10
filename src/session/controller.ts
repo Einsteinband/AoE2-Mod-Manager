@@ -206,6 +206,20 @@ function setFlow(next: LoginFlowState, attempt?: ActiveAttempt | null): void {
   notify();
 }
 
+/**
+ * 后台检查（startup / ensureSession）终态流程收尾。
+ *
+ * 后台路径不登记 active attempt：只有当前没有 manual/silent 活动流程接管、
+ * 且流程仍停在本次 checking 时，才把流程态收回 idle；被其他流程接管后
+ * 不得覆盖其流程态（manual/silent 的流程态由各自 finishAttempt 管理）。
+ * 身份态与流程态保持正交：这里只动 flowState，不改 authState。
+ */
+function finalizeBackgroundFlow(): void {
+  if (currentAttempt.value) return;
+  if (flowState.value !== "checking") return;
+  setFlow("idle");
+}
+
 /** 该 attempt 是否仍为当前有效流程；不符则记录 warn 并返回 false */
 function isLive(attempt: ActiveAttempt): boolean {
   if (attempt.cancelled) return false;
@@ -341,11 +355,11 @@ function applyAuthUnknown(attempt?: ActiveAttempt): void {
  * 这个字段当成唯一判据；也不能仅凭 HTTP 200 / Cookie 存在就登录。
  * isLoggedOn=false 且无任何用户归属条目 → expired；字段缺失且无用户条目 → unknown。
  */
-export function verifyAuthenticated(): Promise<boolean> {
+export function verifyAuthenticated(freshOnly = false): Promise<boolean> {
   if (verifyInflight) return verifyInflight;
   const generation = sessionGeneration.value;
   const attemptId = currentAttempt.value?.id ?? null;
-  const task = installedMods(1, 1)
+  const task = installedMods(1, 1, freshOnly)
     .then((result) => {
       if (generation !== sessionGeneration.value) return false;
       // 同一代际内旧 attempt 已被新流程抢占：晚到探针不得写回身份态
@@ -364,6 +378,7 @@ export function verifyAuthenticated(): Promise<boolean> {
       );
       sessionLog("info", "auth probe result", {
         probe: "/Installed",
+        freshOnly,
         loggedOn: result.isLoggedOn,
         loggedOnKnown,
         serverCode: result.serverCode ?? null,
@@ -448,16 +463,19 @@ function runCheck(
           // 候选凭证存在但官方未确认：不能继续显示“正在校验”或绿灯。
           statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
         }
+        finalizeBackgroundFlow();
         return ok;
       }
       authState.value = "anonymous";
       sessionErrorRaw.value = errorText(status.error);
       statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
+      finalizeBackgroundFlow();
       return false;
     } catch (e) {
       if (generation !== sessionGeneration.value) return false;
       applyFailure(e);
       statusMessageSpec.value = { kind: "key", key: "statusbar.offlineHint" };
+      finalizeBackgroundFlow();
       return false;
     } finally {
       if (generation === sessionGeneration.value) checkInflight = null;
@@ -612,7 +630,7 @@ export async function closeLoginAfterSuccess(): Promise<void> {
 
 // ---------------- 手动登录（唯一手动流程入口） ----------------
 
-export function startLogin(reason: LoginReason = "manual"): void {
+export function startLogin(reason: LoginReason = "manual", forcePurge = false): void {
   if (currentAttempt.value?.kind === "manual") return;
   const attempt = beginAttempt("manual", reason);
   setFlow("openingWindow", attempt);
@@ -620,11 +638,14 @@ export function startLogin(reason: LoginReason = "manual"): void {
 
   // 身份态已是 authenticated 时，这只是「重新显示登录窗口」，不得清掉当前有效 AoE Cookie；
   // 其余身份态（anonymous / expired / 网络或服务错误 / unknown）才在开窗前清理旧凭证。
-  const purgeCookies = authState.value !== "authenticated";
+  // `forcePurge` 仅由开发/测试专用入口显式传入：在已登录态强制走 purge=true 干净 SSO 基线，
+  // 正常 UI 调用方不传该参数，默认判断一字未改。
+  const purgeCookies = forcePurge || authState.value !== "authenticated";
   sessionLog("info", "manual login intent", {
     attempt: attempt.id,
     reason,
     authState: authState.value,
+    forcePurge,
     purgeCookies,
   });
 
@@ -659,13 +680,20 @@ export function startLogin(reason: LoginReason = "manual"): void {
       // 上一轮认证探针仍在飞：本节拍直接跳过，避免并发重复提交 success transition
       if (attempt.verifying) return;
       ticks += 1;
+      // 超时判定放在节拍开头：即使 WebView 始终没出现有效候选（status 一直未登录），
+      // 也必须在 MANUAL_POLL_TRIES 后明确结束本次手动登录，不能无限等待，更不能回退旧缓存。
+      if (ticks >= MANUAL_POLL_TRIES) {
+        finishAttempt(attempt, "failed", "statusbar.loginTimeout");
+        return;
+      }
       try {
-        const status = await withTimeout(sessionStatus(), 15_000);
+        // 手动登录重认证：探针只认实时 WebView Cookie，禁止回退 DPAPI 旧缓存。
+        const status = await withTimeout(sessionStatus(true), 15_000);
         if (!status.loggedIn) return;
         attempt.verifying = true;
         setFlow("checking", attempt);
         statusMessageSpec.value = { kind: "key", key: "statusbar.loginVerifying" };
-        const ok = await verifyAuthenticated();
+        const ok = await verifyAuthenticated(true);
         attempt.verifying = false;
         if (!isLive(attempt)) return;
         if (ok) {
@@ -684,11 +712,20 @@ export function startLogin(reason: LoginReason = "manual"): void {
           error: describe(e),
         });
       }
-      if (ticks >= MANUAL_POLL_TRIES) {
-        finishAttempt(attempt, "failed", "statusbar.loginTimeout");
-      }
     }, MANUAL_POLL_INTERVAL_MS);
   })();
+}
+
+/**
+ * 开发 / 测试专用：在「已登录」态强制走 purge=true 的干净 SSO 基线，供 C 级验证使用。
+ *
+ * 与正常手动登录走同一条 `startLogin` 流程（attempt / 轮询 / 探针 / 背书全复用），
+ * 只是把 `forcePurge=true` 透传给开窗意图；不删除 DPAPI 缓存、不改认证成功条件。
+ * 本函数不挂任何生产 UI，仅由 dev-only 全局钩子（App.vue 内 `import.meta.env.DEV` 守卫）暴露。
+ */
+export function startLoginForcedPurgeTest(): void {
+  sessionLog("info", "dev-only forced-purge login intent", { authState: authState.value });
+  startLogin("manual", true);
 }
 
 /** 用户主动取消等待：停轮询、隐藏窗口、流程回 idle */

@@ -71,12 +71,16 @@ fn mod_root(app: &tauri::AppHandle) -> Result<PathBuf, ApiFailure> {
     Ok(PathBuf::from(path))
 }
 
-fn client(app: &tauri::AppHandle) -> Result<ApiClient, ApiFailure> {
+fn client(app: &tauri::AppHandle, allow_cache: bool) -> Result<ApiClient, ApiFailure> {
     // v0.4.9：probe_session 失败的 e 已经是 aoe2mm:err 错误码协议字符串，
     // 直接塞进 ApiFailure.message，前端 translateBackendMessage 自动按 i18n 三语展示。
-    let cookie = online::session::current_cookie_header(app).map_err(|e| {
+    // 保留 probe 来源（webview 实时 / cache DPAPI），仅用于 /Installed 诊断日志标记。
+    // allow_cache=false（手动登录重认证）时禁止回退 DPAPI 旧缓存，避免旧会话冒充新登录。
+    let probe = online::session::probe_session(app, allow_cache).map_err(|e| {
         ApiFailure::new("unauthenticated", e, Some(401))
     })?;
+    let cookie = probe.header;
+    let cookie_source = probe.source.as_str();
 
     // 代理统一由 net 模块决定：手动 > 系统注册表 > 环境变量 > 直连
     let settings = settings::load_for_app(app);
@@ -84,7 +88,7 @@ fn client(app: &tauri::AppHandle) -> Result<ApiClient, ApiFailure> {
         .map_err(|e| ApiFailure::new("network", user_err("net.configInvalid", json!({ "error": e.to_string() })), None))?;
     let proxy = net::ureq_proxy(&resolved).map_err(|e| ApiFailure::new("network", e, None))?;
 
-    Ok(ApiClient::new(cookie, proxy))
+    Ok(ApiClient::new(cookie, proxy).with_cookie_source(cookie_source))
 }
 
 // ---------------- 本地扫描（阶段一，保持行为不变） ----------------
@@ -281,7 +285,7 @@ async fn fetch_github_releases(app: tauri::AppHandle) -> Result<Vec<GithubReleas
 async fn check_mod_updates(app: tauri::AppHandle) -> Result<modupdate::ModUpdateReport, ApiFailure> {
     let root = mod_root(&app)?;
     let store = metadata::load_for_app(&app);
-    let client = client(&app)?;
+    let client = client(&app, true)?;
     let app_for_events = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<modupdate::ModUpdateReport, ApiFailure> {
@@ -585,12 +589,14 @@ fn session_status_logged_out(error: Option<String>) -> SessionStatus {
 /// - `WebviewWindow::cookies()`：同样只能在异步命令/独立线程里调用
 ///   （同文件 :2727 "You should use async commands and separate threads when reading cookies."）
 #[tauri::command]
-async fn online_session_status(app: tauri::AppHandle) -> SessionStatus {
+async fn online_session_status(app: tauri::AppHandle, fresh_only: Option<bool>) -> SessionStatus {
     // 窗口创建与 Cookie 读取都必须在非主线程完成（见上方注释），
     // 这里把整个探测（含 DPAPI 缓存回退）都放进阻塞线程。
+    // fresh_only=true（手动登录重认证）：禁止 DPAPI 旧缓存回退，只认实时 WebView 候选。
+    let allow_cache = fresh_only != Some(true);
     let handle = app.clone();
     let probed = tauri::async_runtime::spawn_blocking(move || {
-        online::session::probe_session(&handle)
+        online::session::probe_session(&handle, allow_cache)
     })
     .await;
 
@@ -601,7 +607,13 @@ async fn online_session_status(app: tauri::AppHandle) -> SessionStatus {
             // 刚跳回 AoE 站点时可能先出现 .AgeOfEmpiresServices，wordpress_logged_in 稍后才落地。
             // 这里必须按 API 真正可见的完整凭证判定，否则登录轮询会在半截凭证上提前进入
             // /Installed 探针，造成“网页已登录、管理器短暂假已登录、下载仍 401”的竞态。
-            let credential_complete = online::session::has_real_credential(&probe.header);
+            // 手动登录 fresh_only 分支放宽到“实时候选存在”（Services 票据即可），是否真登录
+            // 仍由 /Installed 服务端结果背书；启动 / 后台校验仍按完整凭证判定。
+            let credential_complete = if allow_cache {
+                online::session::has_real_credential(&probe.header)
+            } else {
+                online::session::has_auth_candidate(&probe.header)
+            };
             log::info!(
                 target: "account",
                 "会话探测成功：来源={} Cookie 数={} 完整凭证={}（内容不打印）",
@@ -647,7 +659,7 @@ async fn online_startup_session(app: tauri::AppHandle) -> SessionStatus {
     let checked = tauri::async_runtime::spawn_blocking(move || -> SessionStatus {
         let remember = settings::load_for_app(&handle).remember_login;
         log::info!(target: "startup", "启动会话检查：remember_login={remember}");
-        match online::session::probe_session(&handle) {
+        match online::session::probe_session(&handle, true) {
             Ok(probe) => {
                 let count = probe.header.split(';').count();
                 // 与 online_session_status 同一口径：候选 header ≠ 完整登录凭证。
@@ -751,6 +763,8 @@ async fn online_open_login(
             "已登录态重新显示登录窗口：按意图跳过 AoE Cookie 清理，保留当前有效凭证"
         );
     }
+    // 诊断计时起点：purge 完成、窗口创建/导航之前记录，供 SSO 链各跳与关窗前快照计算间隔。
+    online::session::mark_login_start();
     let window = online::session::ensure_account_window(&app, url, true, title.as_deref(), "manual-login")?;
     // show() 失败必须冒泡：否则前端拿到 Ok(()) 会一直停在 waitingLogin
     window.show().map_err(|e| {
@@ -791,6 +805,8 @@ async fn online_open_login_silent(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn online_close_login_window(app: tauri::AppHandle) {
     log::info!(target: "account-window", "前端请求隐藏登录窗口（online_close_login_window）");
+    // 诊断快照：hide 之前抓一次全量 Cookie 元数据（不含值），对照 msacomplete / sign-in 快照。
+    online::session::snapshot_before_close(&app);
     online::session::note_programmatic_hide("前端调用 online_close_login_window");
     if let Some(win) = app.get_webview_window(online::session::ACCOUNT_WINDOW) {
         let _ = win.hide();
@@ -1224,7 +1240,7 @@ async fn reveal_mod_folder(app: tauri::AppHandle, path: String) -> Result<(), St
 
 #[tauri::command]
 async fn online_tags(app: tauri::AppHandle) -> Result<Vec<online::models::ModTag>, ApiFailure> {
-    let client = client(&app)?;
+    let client = client(&app, true)?;
     tauri::async_runtime::spawn_blocking(move || {
         client.tags().map(|all| {
             all.into_iter()
@@ -1246,7 +1262,7 @@ async fn online_find(
     order: String,
     tags: Vec<i64>,
 ) -> Result<online::models::FindResult, ApiFailure> {
-    let client = client(&app)?;
+    let client = client(&app, true)?;
     let start = start.max(1);
     let count = count.clamp(1, 50);
     // key 与「读缓存」用的必须是同一份 cache::find_key，否则永远读不到自己写的数据
@@ -1283,8 +1299,10 @@ async fn online_installed(
     app: tauri::AppHandle,
     start: i64,
     count: i64,
+    fresh_only: Option<bool>,
 ) -> Result<online::models::FindResult, ApiFailure> {
-    let client = client(&app)?;
+    // fresh_only=true（手动登录 / 重认证）：探针只认实时 WebView Cookie，禁止回退 DPAPI 旧缓存。
+    let client = client(&app, fresh_only != Some(true))?;
     let start = start.max(1);
     let count = count.clamp(1, 50);
     let key = cache::installed_key(start, count);
@@ -1305,7 +1323,7 @@ async fn online_detail(
     app: tauri::AppHandle,
     mod_id: i64,
 ) -> Result<serde_json::Value, ApiFailure> {
-    let client = client(&app)?;
+    let client = client(&app, true)?;
     let key = cache::detail_key(mod_id);
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1944,7 +1962,7 @@ async fn online_cover_sync(
                 let Some(u) = u else {
                     return Err(user_err("cover.cacheInvalid", json!({ "modId": mod_id })));
                 };
-                let client = client(&app).map_err(|e| {
+                let client = client(&app, true).map_err(|e| {
                     user_err("cover.network", json!({ "kind": e.kind, "message": e.message, "status": e.status }))
                 })?;
                 let bytes = client
@@ -2038,7 +2056,7 @@ async fn local_cover_refresh(
     }
 
     let inner = tauri::async_runtime::spawn_blocking(move || {
-        let client = client(&app).map_err(|e| {
+        let client = client(&app, true).map_err(|e| {
             user_err(
                 "cover.detailFailed",
                 json!({ "modId": mod_id, "kind": e.kind, "message": e.message, "status": e.status }),
@@ -2249,7 +2267,7 @@ async fn online_install(
     thumbnail_url: Option<String>,
 ) -> Result<InstallCommandResponse, ApiFailure> {
     let root = mod_root(&app)?;
-    let client = client(&app)?;
+    let client = client(&app, true)?;
     CANCEL_FLAG.store(false, Ordering::SeqCst);
 
     let pause_flag = Arc::new(AtomicBool::new(false));

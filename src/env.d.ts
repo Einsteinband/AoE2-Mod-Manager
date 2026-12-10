@@ -1,5 +1,13 @@
 /// <reference types="vite/client" />
 
+// 仅 dev 构建由 App.vue 在 onMounted 挂载；release 构建 `import.meta.env.DEV` 为 false，
+// 该全局钩子不存在。类型只描述开发期调试入口，不构成生产契约。
+interface Window {
+  __aoe2mmDev?: {
+    startLoginForcedPurgeTest: () => void;
+  };
+}
+
 declare module "*.vue" {
   import type { DefineComponent } from "vue";
   const component: DefineComponent<{}, {}, any>;

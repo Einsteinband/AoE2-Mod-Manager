@@ -60,6 +60,7 @@ import {
   sessionInfo,
   silentActive,
   startLogin,
+  startLoginForcedPurgeTest,
   startSilentReauth,
   ensureSession,
   ensureStartupSession,
@@ -326,6 +327,80 @@ describe("服务端登录态信号", () => {
   });
 });
 
+describe("后台检查流程态收尾（checking 终态回收 idle）", () => {
+  it("Case A：候选凭证不足判 anonymous 后，flowState 必须回到 idle，不得残留 checking", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedOutStatus());
+
+    const ok = await ensureSession(false);
+
+    expect(ok).toBe(false);
+    expect(authState.value).toBe("anonymous");
+    expect(flowState.value).toBe("idle");
+  });
+
+  it("Case B：后台探针网络失败后，身份态按既有契约分类，flowState 不得永久卡在 checking", async () => {
+    vi.mocked(sessionStatus).mockRejectedValue({
+      kind: "network",
+      message: "aoe2mm:err:api.networkTimeout",
+      status: null,
+    });
+
+    const ok = await ensureSession(false);
+
+    expect(ok).toBe(false);
+    expect(authState.value).toBe("networkUnreachable");
+    expect(flowState.value).toBe("idle");
+  });
+
+  it("Case C：服务端背书 authenticated 后，流程态同样结束为 idle，不得内部残留 checking", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedInStatus());
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 1,
+      isLoggedOn: true,
+      isLoggedOnKnown: true,
+      items: [],
+      serverMessage: null,
+    });
+
+    const ok = await ensureSession(false);
+
+    expect(ok).toBe(true);
+    expect(authState.value).toBe("authenticated");
+    expect(flowState.value).toBe("idle");
+  });
+
+  it("后台检查被 manual 抢占后回包：不得把 manual 的 waitingBrowser 收尾成 idle", async () => {
+    let resolveStatus!: (value: ReturnType<typeof loggedOutStatus>) => void;
+    vi.mocked(sessionStatus).mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveStatus = res;
+        }),
+    );
+
+    // 后台校验在飞，探针挂起
+    const background = ensureSession(false);
+    await flushPromises();
+    expect(flowState.value).toBe("checking");
+
+    // manual 流程抢占，后台回包前进入 waitingBrowser
+    startLogin("manual");
+    await flushPromises();
+    expect(flowState.value).toBe("waitingBrowser");
+
+    // 后台探针此刻才回包：收尾逻辑不得覆盖 manual 流程态
+    resolveStatus(loggedOutStatus());
+    await background;
+    await flushPromises();
+
+    expect(flowState.value).toBe("waitingBrowser");
+    expect(manualActive.value).toBe(true);
+
+    controllerCancelLogin("cleanup");
+    await flushPromises();
+  });
+});
+
 describe("登录窗口生命周期", () => {
   it("窗口被用户关闭：当前等待中的尝试正确结束，流程回 idle", async () => {
     startLogin("manual");
@@ -494,6 +569,31 @@ describe("开窗清理意图：已登录不清理有效 Cookie", () => {
     expect(vi.mocked(openLogin)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(openLogin).mock.calls[0][0]).toBe(true);
   });
+
+  it("authenticated 态显式 forcePurge=true：openLogin(purge=true)，身份态不复位", async () => {
+    await verifyAuthenticated();
+    expect(authState.value).toBe("authenticated");
+    vi.mocked(openLogin).mockClear();
+
+    startLogin("manual", true);
+    await flushPromises();
+
+    expect(vi.mocked(openLogin)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(openLogin).mock.calls[0][0]).toBe(true);
+    expect(authState.value).toBe("authenticated");
+  });
+
+  it("dev-only 包装器 startLoginForcedPurgeTest 强制 purge=true", async () => {
+    await verifyAuthenticated();
+    expect(authState.value).toBe("authenticated");
+    vi.mocked(openLogin).mockClear();
+
+    startLoginForcedPurgeTest();
+    await flushPromises();
+
+    expect(vi.mocked(openLogin)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(openLogin).mock.calls[0][0]).toBe(true);
+  });
 });
 
 describe("manual 成功幂等：重叠节拍不重复提交 success", () => {
@@ -611,5 +711,93 @@ describe("manual 等待期间后台校验避让", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("第146轮：手动登录禁止回退旧 DPAPI 缓存冒充成功", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("WebView 暂无新候选时：freshOnly 探针不调 /Installed，流程保持等待，不宣布成功", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedOutStatus());
+
+    startLogin("manual");
+    await flushPromises();
+    expect(flowState.value).toBe("waitingBrowser");
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    await flushPromises();
+
+    // 手动登录探针必须带 freshOnly=true；无实时候选时不得发起 /Installed
+    expect(vi.mocked(sessionStatus)).toHaveBeenCalledWith(true);
+    expect(vi.mocked(installedMods)).not.toHaveBeenCalled();
+    expect(authState.value).not.toBe("authenticated");
+    expect(flowState.value).toBe("waitingBrowser");
+  });
+
+  it("WebView 候选落地后：以 freshOnly 实时探针完成登录", async () => {
+    let ticks = 0;
+    vi.mocked(sessionStatus).mockImplementation(async () => {
+      ticks += 1;
+      return ticks === 1 ? loggedOutStatus() : loggedInStatus();
+    });
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 1,
+      isLoggedOn: true,
+      isLoggedOnKnown: true,
+      items: [],
+      serverMessage: null,
+    });
+
+    startLogin("manual");
+    await flushPromises();
+
+    // 第一拍：无候选，不调 /Installed
+    await vi.advanceTimersByTimeAsync(2_500);
+    await flushPromises();
+    expect(vi.mocked(installedMods)).not.toHaveBeenCalled();
+
+    // 第二拍：实时候选出现，freshOnly 探针背书成功
+    await vi.advanceTimersByTimeAsync(2_500);
+    await flushPromises();
+    expect(vi.mocked(installedMods)).toHaveBeenCalledWith(1, 1, true);
+    expect(authState.value).toBe("authenticated");
+    expect(flowState.value).toBe("success");
+  });
+
+  it("始终无有效 WebView 候选：超时失败，不拿旧 cache 宣布成功", async () => {
+    vi.mocked(sessionStatus).mockResolvedValue(loggedOutStatus());
+
+    startLogin("manual");
+    await flushPromises();
+
+    // 跑满 MANUAL_POLL_TRIES（24 拍 × 2500ms）
+    for (let i = 0; i < 24; i += 1) {
+      await vi.advanceTimersByTimeAsync(2_500);
+      await flushPromises();
+    }
+
+    expect(vi.mocked(installedMods)).not.toHaveBeenCalled();
+    expect(authState.value).not.toBe("authenticated");
+    expect(flowState.value).toBe("idle");
+    expect(manualActive.value).toBe(false);
+  });
+
+  it("后台 / 启动校验仍走默认缓存回退：verifyAuthenticated 不带 freshOnly", async () => {
+    vi.mocked(installedMods).mockResolvedValue({
+      totalCount: 1,
+      isLoggedOn: true,
+      isLoggedOnKnown: true,
+      items: [],
+      serverMessage: null,
+    });
+
+    const ok = await verifyAuthenticated();
+    expect(ok).toBe(true);
+    expect(vi.mocked(installedMods)).toHaveBeenCalledWith(1, 1, false);
   });
 });

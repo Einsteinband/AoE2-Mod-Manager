@@ -25,6 +25,7 @@ export {
   logout,
   logout as logoutAndClearSession,
   startLogin,
+  startLoginForcedPurgeTest,
   cancelLogin,
   closeLoginAfterSuccess,
   startSilentReauth,

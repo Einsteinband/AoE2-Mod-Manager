@@ -67,6 +67,7 @@ import {
   localSearchEnabled,
   openSettingsNonce,
   sessionEpoch,
+  startLoginForcedPurgeTest,
 } from "./sessionState";
 import { ensureUserData } from "./userData";
 import { useGameLaunch } from "./composables/useGameLaunch";
@@ -679,6 +680,11 @@ watch(locale, (next) => { syncUiLocale(String(next)); });
 // ---------------- 启动初始化 ----------------
 onMounted(async () => {
   void ensureStartupSession();
+  // 开发专用：把强制 purge=true 的干净 SSO 重登入口挂到全局，供下一次 C 级验证从控制台触发。
+  // release 构建 `import.meta.env.DEV` 为 false，此块不执行，也不产生任何可见 UI。
+  if (import.meta.env.DEV) {
+    window.__aoe2mmDev = { startLoginForcedPurgeTest };
+  }
   void initDownloadQueue();
   startNetworkMonitoring();
   // 底部状态栏的索引进度：全局观察器（自动任务由 Rust 启动，前端只负责订阅与展示）

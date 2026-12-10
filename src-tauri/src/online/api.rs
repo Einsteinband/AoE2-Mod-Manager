@@ -59,6 +59,9 @@ fn find_parse_failure(message: String) -> ApiFailure {
 pub struct ApiClient {
     agent: ureq::Agent,
     cookie: String,
+    /// 诊断用：本次请求 Cookie 的来源（webview=实时 / cache=DPAPI 缓存 / unknown=未标注）。
+    /// 只参与日志标记，不参与任何鉴权判定。
+    cookie_source: &'static str,
 }
 
 impl ApiClient {
@@ -76,7 +79,13 @@ impl ApiClient {
                 log::info!(target: "http", "本次请求直连（未使用代理）");
             }
         }
-        Self { agent: builder.build(), cookie: cookie.into() }
+        Self { agent: builder.build(), cookie: cookie.into(), cookie_source: "unknown" }
+    }
+
+    /// 标注本次请求 Cookie 来源（只写诊断日志，不改变请求行为）。
+    pub fn with_cookie_source(mut self, source: &'static str) -> Self {
+        self.cookie_source = source;
+        self
     }
 
     /// 统一请求头：官方接口要求同站来源
@@ -277,13 +286,14 @@ impl ApiClient {
             .unwrap_or_else(|| "<not-object>".to_string());
         log::info!(
             target: "account",
-            "/Installed probe start={start} count={count} items={} total={:?} logged_on={} logged_on_known={} server_code={:?} accepted_with_nonzero_code={} user_scoped_items={user_scoped} top_keys=[{top_keys}]",
+            "/Installed probe start={start} count={count} items={} total={:?} logged_on={} logged_on_known={} server_code={:?} accepted_with_nonzero_code={} cookie_source={} user_scoped_items={user_scoped} top_keys=[{top_keys}]",
             result.items.len(),
             result.total_count,
             result.is_logged_on,
             result.is_logged_on_known,
             result.server_code,
-            result.data_accepted_despite_code
+            result.data_accepted_despite_code,
+            self.cookie_source
         );
         Ok(result)
     }

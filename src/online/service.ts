@@ -23,8 +23,8 @@ import type {
   UninstallReport,
 } from "./types";
 
-export function sessionStatus(): Promise<SessionStatus> {
-  return invoke<SessionStatus>("online_session_status");
+export function sessionStatus(freshOnly = false): Promise<SessionStatus> {
+  return invoke<SessionStatus>("online_session_status", { freshOnly });
 }
 
 /**
@@ -140,8 +140,8 @@ export function findMods(params: FindParams): Promise<FindResult> {
   );
 }
 
-export function installedMods(start: number, count: number): Promise<FindResult> {
-  return tracked(invoke<FindResult>("online_installed", { start, count }));
+export function installedMods(start: number, count: number, freshOnly = false): Promise<FindResult> {
+  return tracked(invoke<FindResult>("online_installed", { start, count, freshOnly }));
 }
 
 export function modDetail(modId: number): Promise<Record<string, unknown>> {

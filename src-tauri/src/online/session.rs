@@ -61,6 +61,63 @@ const COOKIE_HEADER_TTL: Duration = Duration::from_secs(5);
 static LAST_COOKIE_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
 const COOKIE_SAVE_THROTTLE: Duration = Duration::from_secs(1);
 
+/// SSO 回调链诊断计时：只服务于日志时序（上一跳间隔 / 距开窗毫秒数），
+/// 不参与任何认证判定。None = 本轮尚未打开手动登录窗口。
+#[derive(Clone, Copy)]
+struct SsoDebugClock {
+    login_start: Instant,
+    last_nav: Option<Instant>,
+}
+
+static SSO_DEBUG: Mutex<Option<SsoDebugClock>> = Mutex::new(None);
+
+/// 手动登录开窗时记录本轮起点（purge 之后、导航之前调用）。
+pub fn mark_login_start() {
+    let now = Instant::now();
+    if let Ok(mut slot) = SSO_DEBUG.lock() {
+        *slot = Some(SsoDebugClock {
+            login_start: now,
+            last_nav: None,
+        });
+    }
+}
+
+/// 读取当前时序：(距上一跳导航毫秒, 距开窗毫秒)，不更新时钟。
+fn nav_timing() -> (Option<u128>, Option<u128>) {
+    let now = Instant::now();
+    let Ok(guard) = SSO_DEBUG.lock() else {
+        return (None, None);
+    };
+    let Some(clock) = guard.as_ref() else {
+        return (None, None);
+    };
+    (
+        clock.last_nav.map(|p| now.duration_since(p).as_millis()),
+        Some(now.duration_since(clock.login_start).as_millis()),
+    )
+}
+
+/// 记录本跳导航时刻，供下一跳计算间隔。
+fn touch_nav() {
+    if let Ok(mut slot) = SSO_DEBUG.lock() {
+        if let Some(clock) = slot.as_mut() {
+            clock.last_nav = Some(Instant::now());
+        }
+    }
+}
+
+/// 快照触发点归类：只按路径关键词匹配，不拦截导航、不改判定。
+fn snapshot_reason_for_url(url: &str) -> Option<&'static str> {
+    let path = url.to_ascii_lowercase();
+    if path.contains("/home/msacomplete") {
+        Some("msacomplete")
+    } else if path.contains("/sign-in/") {
+        Some("sign-in")
+    } else {
+        None
+    }
+}
+
 /// 主动失效 cookie header 缓存（退出登录、cookie 被清空或改成持久型后调用）。
 pub fn invalidate_cookie_header_cache() {
     if let Ok(mut slot) = COOKIE_HEADER_CACHE.lock() {
@@ -119,19 +176,91 @@ fn describe_full(cookies: &[cookie::Cookie<'static>]) -> String {
                 .same_site()
                 .map(|s| format!("sameSite={:?}", s))
                 .unwrap_or_else(|| "sameSite=default".to_string());
+            let expiry = match c.expires() {
+                Some(Expiration::DateTime(dt)) => format!("expires={}", dt.unix_timestamp()),
+                _ => "expires=session".to_string(),
+            };
             format!(
-                "{}[domain={},path={},{},{},{},{}]",
+                "{}[domain={},path={},{},{},{},{},{}]",
                 c.name(),
                 c.domain().unwrap_or("<host-only>"),
                 c.path().unwrap_or("/"),
                 if is_session_cookie(c) { "session" } else { "persistent" },
                 secure,
                 http_only,
-                same_site
+                same_site,
+                expiry
             )
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// 诊断关注的身份 Cookie 名（子串匹配，只记录“是否出现”，不记值）。
+/// 顺序对应快照行 identity 字段，新增键请同步补测试。
+fn identity_presence(all: &[cookie::Cookie<'static>]) -> String {
+    let has = |key: &str| {
+        all.iter()
+            .any(|c| c.name().to_ascii_lowercase().contains(key))
+    };
+    format!(
+        "wp={} services={} authSession={} phpsessid={} azureMsa={} correlation={} wpSec={} ageUser={}",
+        has("wordpress_logged_in"),
+        has("ageofempiresservices"),
+        has("ageauthsession"),
+        has("phpsessid"),
+        has("azuremsa.cookie"),
+        has("correlation"),
+        has("wordpress_sec"),
+        has("age-user"),
+    )
+}
+
+/// 全量 Cookie 元数据快照：**只记 name/domain/path/属性/过期时间，绝不记 value**。
+/// 用于区分“服务端没下发”“落到其他子域”“落地延迟”“读取/过滤链漏读”四种病因。
+/// `prev_ms`/`login_ms` 由调用方按当前导航时刻传入（见 nav_timing）。
+pub fn log_cookie_snapshot(
+    webview: &WebviewWindow,
+    reason: &str,
+    url: &str,
+    prev_ms: Option<u128>,
+    login_ms: Option<u128>,
+) {
+    let safe = redact_url(url);
+    let all = match webview.cookies() {
+        Ok(list) => list,
+        Err(e) => {
+            log::warn!(
+                target: "account",
+                "[SessionCookieSnapshot] reason={reason} url={safe} 读取 Cookie 失败：{e}"
+            );
+            return;
+        }
+    };
+    let count = all.len();
+    let prev = prev_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+    let login = login_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+    log::info!(
+        target: "account",
+        "[SessionCookieSnapshot] reason={reason} url={safe} cookies={count} elapsed_since_prev_nav_ms={prev} elapsed_since_login_start_ms={login} identity={} items={}",
+        identity_presence(&all),
+        describe_full(&all),
+    );
+}
+
+/// 关窗前快照入口：供 `online_close_login_window`（hide 路径）与关闭事件共用。
+pub fn snapshot_before_close(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(ACCOUNT_WINDOW) else {
+        return;
+    };
+    let url = win
+        .url()
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_default();
+    let (prev_ms, login_ms) = nav_timing();
+    tauri::async_runtime::spawn_blocking(move || {
+        log_cookie_snapshot(&win, "before-close", &url, prev_ms, login_ms);
+    });
 }
 
 /// 全量 Cookie 诊断只打一次：`collect_cookie_header` 每次请求前都会调，
@@ -175,6 +304,17 @@ fn attach_window_logging(window: &WebviewWindow, app: &AppHandle) {
             // 原因已被本次关闭事件消费，立即清空：旧 logout 原因不能污染下一次关窗归类
             clear_programmatic_reason();
             let user_closed = reason.is_empty();
+            // 诊断快照：窗口即将关闭前抓一次全量 Cookie 元数据（不含值）。
+            // 用于判断身份 Cookie 是否在关窗前才异步落地（对照 msacomplete / sign-in 快照）。
+            let raw_url = handle
+                .url()
+                .map(|u| u.as_str().to_string())
+                .unwrap_or_default();
+            let (prev_ms, login_ms) = nav_timing();
+            let snap_handle = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                log_cookie_snapshot(&snap_handle, "before-close", &raw_url, prev_ms, login_ms);
+            });
             log::warn!(
                 target: "account-window",
                 "窗口被请求关闭（CloseRequested）：label={} url={} 最近一次程序侧原因={}",
@@ -277,6 +417,7 @@ pub fn ensure_account_window(
         resolved.proxy_url
     );
 
+    let app_clone = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, ACCOUNT_WINDOW, WebviewUrl::External(parsed))
         // 标题由前端按当前界面语言传入（i18n key：online.loginWindowTitle）；
         // 静默登录窗口不可见，调用方传 None，沿用下面的通用默认标题。
@@ -286,14 +427,35 @@ pub fn ensure_account_window(
         .visible(visible)
         // 关键：固定且持久的数据目录，登录 Cookie 才会留下来（“记住我”的前提）
         .data_directory(data_dir)
-        .on_navigation(|target| {
+        .on_navigation(move |target| {
             // 只记录不拦截：硬白名单会打断 Xbox Live / Steam 授权的中间跳转
-            let raw = target.as_str();
-            let safe = redact_url(raw);
+            let raw = target.as_str().to_string();
+            let safe = redact_url(&raw);
+            let (prev_ms, login_ms) = nav_timing();
+            touch_nav();
+            let prev = prev_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+            let login = login_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
             if raw.contains("/signin-steam") || raw.contains("/Home/CompleteLogin") {
-                log::info!(target: "account-window", "授权回跳（凭据已提交）：{safe}");
+                log::info!(
+                    target: "account-window",
+                    "授权回跳（凭据已提交）：{safe} elapsed_since_prev_nav_ms={prev} elapsed_since_login_start_ms={login}"
+                );
             } else {
-                log::info!(target: "account-window", "页面导航：{safe}");
+                log::info!(
+                    target: "account-window",
+                    "页面导航：{safe} elapsed_since_prev_nav_ms={prev} elapsed_since_login_start_ms={login}"
+                );
+            }
+            // 诊断快照：msacomplete / sign-in 两个节点各抓一次全量 Cookie 元数据（不含值）。
+            // 放到阻塞线程读 Cookie，避免在导航回调里阻塞主线程。
+            if let Some(reason) = snapshot_reason_for_url(&raw) {
+                let app_h = app_clone.clone();
+                let raw_owned = raw.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(win) = app_h.get_webview_window(ACCOUNT_WINDOW) {
+                        log_cookie_snapshot(&win, reason, &raw_owned, prev_ms, login_ms);
+                    }
+                });
             }
             true
         });
@@ -671,49 +833,56 @@ pub fn clear_sync_cancel() {
 
 /// 取会话：优先 WebView2 实时 Cookie（并顺手刷新加密缓存），
 /// 实时 Cookie 为空时若开启“记住登录”则回退到加密缓存。
-pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
+pub fn probe_session(app: &AppHandle, allow_cache: bool) -> Result<SessionProbe, String> {
     let settings: Settings = settings::load_for_app(app);
     log_remember_login_once(settings.remember_login);
     let window = ensure_account_window(app, HOME_URL, false, None, "session-probe")?;
     let header = collect_cookie_header_fresh(&window)?;
     let live_candidate = !header.is_empty() && has_auth_candidate(&header);
 
+    // 节流的 DPAPI 头持久化：仅在实时 WebView 候选出现 API 域票据（.AgeOfEmpiresServices）时写入，
+    // 不无条件保存游客 / 纯辅助 Cookie。缓存是否有效仍由启动期 `has_real_credential` 把关。
+    let persist_live_header = |header: &str| {
+        if !settings.remember_login {
+            return;
+        }
+        if let Ok(path) = settings::session_cache_for(app) {
+            // 节流：1 秒内只写一次盘，避免登录成功瞬间并发请求重复 DPAPI 加密
+            let should_save = match LAST_COOKIE_SAVE.lock() {
+                Ok(slot) => match slot.as_ref() {
+                    Some(at) => at.elapsed() >= COOKIE_SAVE_THROTTLE,
+                    None => true,
+                },
+                Err(_) => true,
+            };
+            if should_save {
+                match secure::save(&path, header) {
+                    Ok(()) => {
+                        if let Ok(mut slot) = LAST_COOKIE_SAVE.lock() {
+                            *slot = Some(Instant::now());
+                        }
+                        log::info!(
+                            target: "session-cache",
+                            "已用 DPAPI 加密保存会话 Cookie（{} 字节，内容不打印）",
+                            header.len()
+                        );
+                    }
+                    Err(e) => log::warn!(target: "session-cache", "保存会话缓存失败：{e}"),
+                }
+            } else {
+                log::debug!(
+                    target: "session-cache",
+                    "DPAPI 保存节流：距上次不足 1 秒，跳过写盘（{} 字节 header）",
+                    header.len()
+                );
+            }
+        }
+    };
+
     if !header.is_empty() && has_real_credential(&header) {
         // 诊断：先回答“这份 header 里到底有没有真凭证”
         log_key_credentials(&header);
-        if settings.remember_login {
-            if let Ok(path) = settings::session_cache_for(app) {
-                // 节流：1 秒内只写一次盘，避免登录成功瞬间并发请求重复 DPAPI 加密
-                let should_save = match LAST_COOKIE_SAVE.lock() {
-                    Ok(slot) => match slot.as_ref() {
-                        Some(at) => at.elapsed() >= COOKIE_SAVE_THROTTLE,
-                        None => true,
-                    },
-                    Err(_) => true,
-                };
-                if should_save {
-                    match secure::save(&path, &header) {
-                        Ok(()) => {
-                            if let Ok(mut slot) = LAST_COOKIE_SAVE.lock() {
-                                *slot = Some(Instant::now());
-                            }
-                            log::info!(
-                                target: "session-cache",
-                                "已用 DPAPI 加密保存会话 Cookie（{} 字节，内容不打印）",
-                                header.len()
-                            );
-                        }
-                        Err(e) => log::warn!(target: "session-cache", "保存会话缓存失败：{e}"),
-                    }
-                } else {
-                    log::debug!(
-                        target: "session-cache",
-                        "DPAPI 保存节流：距上次不足 1 秒，跳过写盘（{} 字节 header）",
-                        header.len()
-                    );
-                }
-            }
-        }
+        persist_live_header(&header);
         // 门控：开关关闭时只用本次进程内的会话，绝不把 AoE 凭证写进磁盘
         if settings.remember_login {
             match persist_auth_cookies(&window) {
@@ -736,7 +905,9 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
         // 登录成功后的第一次探测：把全量 Cookie 快照打一次（全进程仅一次）
         log_all_cookies_once(&window);
         log::info!(target: "account", "credential-candidate：取到 WebView2 Cookie 头，长度={} 字节（内容不打印；仍非 authenticated，待 API 探针背书）", header.len());
-        return Ok(SessionProbe { header, source: SessionSource::Webview });
+        let probe = SessionProbe { header, source: SessionSource::Webview };
+        log_probe_source(&probe);
+        return Ok(probe);
     }
 
     // 实时 header 有 WordPress / 官方票据，但缺 API 域票据：仍然必须使用实时值，
@@ -749,7 +920,14 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
             header.len()
         );
         log_key_credentials(&header);
-        return Ok(SessionProbe { header, source: SessionSource::Webview });
+        // Services-only 实时会话：API 域票据已落地时也允许写入 DPAPI 缓存，避免新鲜会话
+        // 退出重开后被旧缓存覆盖；纯辅助 Cookie（AgeAuthSession / PHPSESSID）不写盘。
+        if has_services_ticket(&header) {
+            persist_live_header(&header);
+        }
+        let probe = SessionProbe { header, source: SessionSource::Webview };
+        log_probe_source(&probe);
+        return Ok(probe);
     }
 
     // 诊断（v3.2，只记录不改判定）：有 Cookie 却没有被认作真凭证时，把名字清单打全。
@@ -767,24 +945,36 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
         log_cookie_names_diagnostic(&header);
     }
 
-    if settings.remember_login {
-        if let Ok(path) = settings::session_cache_for(app) {
-            if let Some(cached) = secure::load(&path) {
-                log::info!(
-                    target: "session-cache",
-                    "WebView2 无可用 cookie-present，从加密缓存恢复候选凭证（credential-restored，{} 字节）",
-                    cached.len()
-                );
-                log_key_credentials(&cached);
-                if has_real_credential(&cached) {
-                    return Ok(SessionProbe { header: cached, source: SessionSource::Cache });
+    // DPAPI 旧缓存回退只在启动 / 后台校验场景允许（remember-login 恢复）。
+    // 手动登录 / 重认证流程（allow_cache=false）期间禁止回退：WebView 暂时没 Cookie 时，
+    // 必须继续等待新 SSO 落地，绝不能拿旧缓存的 /Installed 结果冒充本次手动登录成功。
+    if allow_cache {
+        if settings.remember_login {
+            if let Ok(path) = settings::session_cache_for(app) {
+                if let Some(cached) = secure::load(&path) {
+                    log::info!(
+                        target: "session-cache",
+                        "WebView2 无可用 cookie-present，从加密缓存恢复候选凭证（credential-restored，{} 字节）",
+                        cached.len()
+                    );
+                    log_key_credentials(&cached);
+                    if has_real_credential(&cached) {
+                        let probe = SessionProbe { header: cached, source: SessionSource::Cache };
+                        log_probe_source(&probe);
+                        return Ok(probe);
+                    }
+                    log::info!(
+                        target: "session-cache",
+                        "加密缓存里也没有真凭证（多为旧版本写入的游客 Cookie），不当作已登录"
+                    );
                 }
-                log::info!(
-                    target: "session-cache",
-                    "加密缓存里也没有真凭证（多为旧版本写入的游客 Cookie），不当作已登录"
-                );
             }
         }
+    } else {
+        log::info!(
+            target: "account",
+            "manual login：WebView 暂无新认证候选；已抑制 DPAPI 旧缓存回退，继续等待 SSO 落地"
+        );
     }
 
     log::info!(
@@ -796,7 +986,7 @@ pub fn probe_session(app: &AppHandle) -> Result<SessionProbe, String> {
 
 /// 是否已具备可用会话（Cookie 头非空）
 pub fn current_cookie_header(app: &AppHandle) -> Result<String, String> {
-    probe_session(app).map(|probe| probe.header)
+    probe_session(app, true).map(|probe| probe.header)
 }
 
 /// 退出登录 / 主动重新登录前的清理：**阻断窗口重载 → 清 AoE Cookie → 销毁窗口**。
@@ -940,6 +1130,38 @@ fn log_cookie_names_diagnostic(header: &str) {
     );
 }
 
+/// 诊断：从 header 名字清单提取 Services / WP / wpSec 存在性布尔（只判 name，不读值）。
+fn credential_presence(header: &str) -> (bool, bool, bool) {
+    let names = header_names(header);
+    let has = |key: &str| names.iter().any(|n| n.contains(key));
+    (
+        has(AGE_SERVICES_KEY),
+        has(WP_LOGIN_KEY),
+        has("wordpress_sec"),
+    )
+}
+
+/// 诊断：把本次 probe 的来源与关键 Cookie 存在性打成单行结构化标记。
+/// 只记 source / 布尔 / 条数；不记 Cookie 值、token、Authorization 或完整头。
+/// source 取值：`webview`（实时 Cookie，即 live-cookie）/ `cache`（DPAPI 缓存，即 dpapi-cache）。
+fn log_probe_source(probe: &SessionProbe) {
+    let (services, wp, wp_sec) = credential_presence(&probe.header);
+    let count = probe
+        .header
+        .split(';')
+        .filter(|p| !p.trim().is_empty())
+        .count();
+    log::info!(
+        target: "account",
+        "[SessionProbe] source={} services={} wp={} wpSec={} cookie_count={}",
+        probe.source.as_str(),
+        services,
+        wp,
+        wp_sec,
+        count
+    );
+}
+
 /// 一等凭证：WordPress 登录 Cookie（真实名字带 hash 后缀，用子串匹配）
 const WP_LOGIN_KEY: &str = "wordpress_logged_in";
 /// API 域上的官方认证票据（ASP.NET Cookie，名字本身以点开头）。
@@ -963,6 +1185,13 @@ pub fn has_auth_candidate(header: &str) -> bool {
     let names = header_names(header);
     let has = |key: &str| names.iter().any(|n| n.contains(key));
     has(WP_LOGIN_KEY) || has(AGE_SERVICES_KEY) || has(AGE_AUTH_KEY)
+}
+
+/// 实时 header 是否带 API 域票据 `.AgeOfEmpiresServices`。
+/// 这是当前 API 认证链中最重要的 WebView 候选；WP 可能稍后才落地，不能以 WP 缺席否决候选。
+pub fn has_services_ticket(header: &str) -> bool {
+    let names = header_names(header);
+    names.iter().any(|n| n.contains(AGE_SERVICES_KEY))
 }
 
 /// 把 cookie crate 去掉前导点的 domain 还原成 WebView2 `CreateCookie` 需要的域级形式。
@@ -1653,5 +1882,123 @@ mod tests {
     fn single_login_entry_is_stable() {
         assert_eq!(LOGIN_URL, "https://auth.ageofempires.com/");
         assert_eq!(SessionSource::Cache.as_str(), "cache");
+    }
+
+    fn diag_cookie(name: &str, value: &str, domain: Option<&str>, path: &str) -> cookie::Cookie<'static> {
+        let mut builder = cookie::Cookie::build((name.to_string(), value.to_string()))
+            .path(path.to_string())
+            .secure(true);
+        if let Some(d) = domain {
+            builder = builder.domain(d.to_string());
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn snapshot_reason_classifies_callback_hops() {
+        assert_eq!(
+            snapshot_reason_for_url("https://auth.ageofempires.com/Home/msacomplete?code=abc"),
+            Some("msacomplete")
+        );
+        assert_eq!(
+            snapshot_reason_for_url("https://www.ageofempires.com/sign-in/?return=/mods/"),
+            Some("sign-in")
+        );
+        // 其他 SSO 跳转点不触发快照
+        assert_eq!(snapshot_reason_for_url("https://auth.ageofempires.com/Home/CompleteLogin"), None);
+        assert_eq!(snapshot_reason_for_url("https://auth.ageofempires.com/LoginContinue"), None);
+        assert_eq!(snapshot_reason_for_url("https://auth.ageofempires.com/msacontinue"), None);
+        // 路径大小写不敏感
+        assert_eq!(
+            snapshot_reason_for_url("https://www.ageofempires.com/Sign-In/"),
+            Some("sign-in")
+        );
+    }
+
+    #[test]
+    fn describe_full_never_emits_cookie_value() {
+        let secret = "SECRET_TICKET_xyz987_TOKEN";
+        let jar = vec![
+            diag_cookie(".AgeOfEmpiresServices", secret, Some("ageofempires.com"), "/"),
+            diag_cookie("wordpress_logged_in_x", secret, Some("ageofempires.com"), "/"),
+        ];
+        let out = describe_full(&jar);
+        // 值与 token 片段绝不进入日志
+        assert!(!out.contains(secret));
+        assert!(!out.contains("TOKEN"));
+        // name / domain / path 等元数据可以正常输出
+        assert!(out.contains(".AgeOfEmpiresServices"));
+        assert!(out.contains("wordpress_logged_in_x"));
+        assert!(out.contains("ageofempires.com"));
+    }
+
+    #[test]
+    fn describe_full_empty_jar_records_marker() {
+        assert_eq!(describe_full(&[]), "(无)");
+    }
+
+    #[test]
+    fn describe_full_preserves_multi_domain_cookies() {
+        let jar = vec![
+            diag_cookie(".AgeOfEmpiresServices", "v1", Some("ageofempires.com"), "/"),
+            diag_cookie("PHPSESSID", "v2", Some("www.ageofempires.com"), "/"),
+            diag_cookie("AgeAuthSession", "v3", Some("auth.ageofempires.com"), "/"),
+        ];
+        let out = describe_full(&jar);
+        assert!(out.contains("ageofempires.com"));
+        assert!(out.contains("www.ageofempires.com"));
+        assert!(out.contains("auth.ageofempires.com"));
+        assert!(out.contains("PHPSESSID"));
+        assert!(out.contains("AgeAuthSession"));
+    }
+
+    #[test]
+    fn identity_presence_flags_separate_watched_names() {
+        let jar = vec![
+            diag_cookie("wordpress_logged_in_1", "v", Some("ageofempires.com"), "/"),
+            diag_cookie(".AgeOfEmpiresServices", "v", Some("ageofempires.com"), "/"),
+            diag_cookie(".AspNetCore.Correlation.abc", "v", Some("auth.ageofempires.com"), "/"),
+        ];
+        let flags = identity_presence(&jar);
+        assert!(flags.contains("wp=true"));
+        assert!(flags.contains("services=true"));
+        assert!(flags.contains("correlation=true"));
+        assert!(flags.contains("authSession=false"));
+        assert!(flags.contains("phpsessid=false"));
+        assert!(flags.contains("wpSec=false"));
+    }
+
+    #[test]
+    fn credential_presence_classifies_services_only_and_full() {
+        // Services-only 实时头：services 命中，WP / wpSec 不命中
+        assert_eq!(
+            credential_presence(".AgeOfEmpiresServices=ticket"),
+            (true, false, false)
+        );
+        // 完整头：三者均命中
+        assert_eq!(
+            credential_presence(
+                "wordpress_logged_in_x=1; .AgeOfEmpiresServices=t; wordpress_sec_x=2"
+            ),
+            (true, true, true)
+        );
+        // 空头：全部 false
+        assert_eq!(credential_presence(""), (false, false, false));
+    }
+
+    #[test]
+    fn services_ticket_gates_cache_persistence_without_requiring_wp() {
+        // Services-only：带 API 域票据，可作为实时候选并允许写 DPAPI 缓存；
+        // 但仍不满足旧的完整凭证口径（WP 缺席）。
+        let services_only = ".AgeOfEmpiresServices=ticket";
+        assert!(has_services_ticket(services_only));
+        assert!(has_auth_candidate(services_only));
+        assert!(!has_real_credential(services_only));
+        // 纯 WP 候选：无 Services 票据，不允许按 Services 会话写盘
+        let wp_only = "wordpress_logged_in_x=1; PHPSESSID=guest";
+        assert!(!has_services_ticket(wp_only));
+        assert!(has_auth_candidate(wp_only));
+        // 辅助票据 AgeAuthSession / PHPSESSID 都不算 Services 票据
+        assert!(!has_services_ticket("AgeAuthSession=old; PHPSESSID=guest"));
     }
 }

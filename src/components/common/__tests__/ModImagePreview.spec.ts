@@ -6,9 +6,9 @@ vi.mock("vue-i18n", () => ({
   useI18n: () => ({ t: (key: string) => key }),
 }));
 
-function mountPreview() {
+function mountPreview(overrides: Record<string, unknown> = {}) {
   return mount(ModImagePreview, {
-    props: { url: "asset://localhost/cover.png" },
+    props: { url: "asset://localhost/cover.png", ...overrides },
   });
 }
 
@@ -136,5 +136,159 @@ describe("ModImagePreview", () => {
     expect(position.scale).toBeCloseTo(1, 10);
     expect(position.x).toBe(0);
     expect(position.y).toBe(0);
+  });
+
+  it("hides navigation arrows and counter in single-image mode", () => {
+    const wrapper = mountPreview();
+
+    expect(wrapper.find(".preview-arrow").exists()).toBe(false);
+    expect(wrapper.find(".preview-count").exists()).toBe(false);
+  });
+
+  it("shows arrows and counter when multiple images are provided", () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    const arrows = wrapper.findAll(".preview-arrow");
+    expect(arrows).toHaveLength(2);
+    expect(wrapper.find(".preview-count").exists()).toBe(true);
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/a.png");
+  });
+
+  it("advances to the next image on the right arrow without closing the preview", async () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/b.png");
+    expect(wrapper.emitted("close")).toBeFalsy();
+  });
+
+  it("wraps from the first image back to the last on the left arrow", async () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    await wrapper.find(".preview-arrow-left").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/c.png");
+  });
+
+  it("wraps from the last image back to the first on the right arrow", async () => {
+    const wrapper = mountPreview({
+      url: "asset://localhost/c.png",
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+      startIndex: 2,
+    });
+
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/c.png");
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/a.png");
+  });
+
+  it("navigates with ArrowRight / ArrowLeft keys and keeps Escape closing", async () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/b.png");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find("img").attributes("src")).toBe("asset://localhost/a.png");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(wrapper.emitted("close")).toHaveLength(1);
+  });
+
+  it("does not duplicate the global keydown listener after unmount", () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png"],
+    });
+    wrapper.unmount();
+
+    // 卸载后再发方向键 / Escape 不应再触发组件事件（监听已清理）
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(wrapper.emitted("close")).toBeFalsy();
+  });
+
+  it("keeps navigation hit areas free of inline transform so they do not shift on press", () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    for (const arrow of wrapper.findAll(".preview-arrow")) {
+      expect((arrow.element as HTMLElement).style.transform).toBe("");
+    }
+  });
+
+  it("does not close when the pointer started on a navigation arrow and releases over the backdrop", async () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+    });
+
+    await wrapper.find(".preview-arrow-right").trigger("pointerdown");
+    await wrapper.find(".image-preview").trigger("click");
+
+    expect(wrapper.emitted("close")).toBeFalsy();
+    expect(wrapper.find("img").exists()).toBe(true);
+  });
+
+  it("fades the navigation after idle and reappears immediately on mousemove", async () => {
+    vi.useFakeTimers();
+    try {
+      const wrapper = mountPreview({
+        images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+      });
+      const left = wrapper.find(".preview-arrow-left");
+
+      expect(left.classes()).not.toContain("is-hidden");
+
+      vi.advanceTimersByTime(1600);
+      await wrapper.vm.$nextTick();
+      expect(left.classes()).toContain("is-hidden");
+
+      await wrapper.find(".image-preview").trigger("mousemove");
+      expect(left.classes()).not.toContain("is-hidden");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the navigation visible while hovering an arrow through the idle delay", async () => {
+    vi.useFakeTimers();
+    try {
+      const wrapper = mountPreview({
+        images: ["asset://localhost/a.png", "asset://localhost/b.png", "asset://localhost/c.png"],
+      });
+
+      await wrapper.find(".preview-arrow-left").trigger("mouseenter");
+      vi.advanceTimersByTime(1600);
+      await wrapper.vm.$nextTick();
+
+      expect(wrapper.find(".preview-arrow-left").classes()).not.toContain("is-hidden");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleans up the fade timer on unmount", () => {
+    const wrapper = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png"],
+    });
+    wrapper.unmount();
+
+    // 卸载后推进剩余定时器，不应再触发组件状态更新或关闭事件
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(3200);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(wrapper.emitted("close")).toBeFalsy();
   });
 });

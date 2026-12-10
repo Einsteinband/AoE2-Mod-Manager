@@ -19,7 +19,7 @@ import { isRemoteThumbnail } from "../online/modSource";
 import { enqueueDownload } from "../online/downloadQueue";
 import { sessionPhase } from "../sessionState";
 import { favoriteIdSet, userDataLoaded } from "../userData";
-import { favoriteMetaMap, rememberOnlineMeta } from "../favoriteMeta";
+import { favoriteMetaMap, rememberOnlineMeta, rememberOfficialMeta } from "../favoriteMeta";
 import { translateBackendMessage, normalizeError } from "../format";
 import type { ModEntry } from "../types";
 import type { OnlineMod } from "../online/types";
@@ -71,6 +71,29 @@ function createFavoritesWorkspace() {
       : null;
     const meta = snapshotFromMeta(favoriteMetaMap.value[String(modId)] ?? null);
     return mergeSnapshots(modId, [list, detail, meta]);
+  }
+
+  /**
+   * 在线详情成功解析后，把新详情同步进收藏工作区：仅对已收藏条目生效，
+   * 同时写回离线快照（空字段不覆盖已有值），保证当前会话与重启后都能拿到最新封面 / 元数据。
+   */
+  function applyDetail(modId: number, raw: Record<string, unknown>): void {
+    if (!favoriteIdSet.value.has(modId)) return;
+    detailPool.value[modId] = raw;
+    const snap = snapshotFromDetail(modId, raw);
+    rememberOfficialMeta({
+      modId,
+      title: snap.title,
+      creator: snap.creator,
+      description: snap.description,
+      tagIds: snap.tagIds,
+      tagNames: snap.tagNames,
+      thumbnail: snap.thumbnailUrl,
+      publishedMs: snap.publishedMs,
+      updatedMs: snap.updatedMs,
+      version: snap.version,
+      installs: snap.installs,
+    });
   }
 
   const localById = computed<Record<number, ModEntry>>(() => {
@@ -247,6 +270,7 @@ function createFavoritesWorkspace() {
     uninstalledCount,
     refresh,
     install,
+    applyDetail,
   };
 }
 

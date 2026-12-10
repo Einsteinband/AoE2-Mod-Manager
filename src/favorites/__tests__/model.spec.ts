@@ -58,6 +58,7 @@ const onlineSnapshot: FavoriteOnlineSnapshot = {
   fileSize: 123456,
   fileCount: 321,
   rating: 4.5,
+  galleryCount: 0,
 };
 
 describe("parseOnlineDate", () => {
@@ -99,6 +100,19 @@ describe("snapshotFromDetail", () => {
     expect(snapshot.rating).toBe(4.2);
     expect(snapshot.publishedMs).toBe(Date.parse("2026-08-22T13:43:00"));
     expect(snapshot.updatedMs).toBe(1791000000000);
+    expect(snapshot.galleryCount).toBe(0);
+  });
+
+  it("详情图集数量按 API 原始 imageUrls 计数：2 张记 2，单图记 1", () => {
+    const multi = snapshotFromDetail(123, {
+      imageUrls: [{ imageName: "https://cdn.example/a.jpeg" }, { imageName: "https://cdn.example/b.jpeg" }],
+    });
+    expect(multi.galleryCount).toBe(2);
+
+    const single = snapshotFromDetail(123, {
+      imageUrls: [{ imageName: "https://cdn.example/a.jpeg" }],
+    });
+    expect(single.galleryCount).toBe(1);
   });
 });
 
@@ -124,6 +138,20 @@ describe("mergeSnapshots", () => {
     expect(merged.description).toBe("离线描述");
     expect(merged.version).toBe("1.0");
   });
+
+  it("图集数量按最大值合并：任一层级取到更大计数即保留，不被后一层 0 覆盖", () => {
+    const merged = mergeSnapshots(123, [
+      { ...onlineSnapshot, galleryCount: 0 },
+      { ...onlineSnapshot, galleryCount: 3 },
+    ]);
+    expect(merged.galleryCount).toBe(3);
+
+    const none = mergeSnapshots(123, [
+      { ...onlineSnapshot, galleryCount: 0 },
+      { ...onlineSnapshot, galleryCount: 0 },
+    ]);
+    expect(none.galleryCount).toBe(0);
+  });
 });
 
 describe("buildFavoriteEntry", () => {
@@ -144,8 +172,16 @@ describe("buildFavoriteEntry", () => {
     expect(entry.onlineInfo?.fileSize).toBe(123456);
     expect(entry.onlineInfo?.fileCount).toBe(321);
     expect(entry.onlineInfo?.rating).toBe(4.5);
+    expect(entry.onlineInfo?.galleryCount).toBe(0);
     expect(entry.contentTags).toEqual(["UI"]);
     expect(entry.categorySource).toBe("official");
+
+    const multiEntry = buildFavoriteEntry({
+      modId: 123,
+      online: { ...onlineSnapshot, galleryCount: 2 },
+      local: localMod(),
+    });
+    expect(multiEntry.onlineInfo?.galleryCount).toBe(2);
   });
 
   it("未安装：官方信息 + 下载安装占位条目", () => {

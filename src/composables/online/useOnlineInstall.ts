@@ -15,7 +15,7 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { deleteModFiles, getSettings, revealModFolder } from "../../api";
 import { messageOf } from "../../online/errors";
-import { openModWebpage } from "../../online/service";
+import { openModWebsite } from "../../online/service";
 import type { DownloadProgress, InstallOutcome, OnlineMod } from "../../online/types";
 import {
   activeTaskOfMod,
@@ -261,14 +261,15 @@ export function useOnlineInstall(deps: {
     confirmDeleteOpen.value = false;
   }
 
-  /** 用系统默认浏览器打开官方模组页面（URL 由后端拼装），在那里取消订阅 */
+  /** 打开官方模组页面：按设置走内置 WebView 查看器或系统默认浏览器 */
   async function openWebpage(): Promise<void> {
     const mod = selected.value;
     if (!mod || openingWeb.value) return;
     openingWeb.value = true;
     try {
-      const url = await openModWebpage(mod.modId);
-      deps.showToast(t("online.openedBrowser", { url }));
+      const result = await openModWebsite(mod.modId);
+      const toastKey = result.mode === "browser" ? "online.openedBrowser" : "online.openedInApp";
+      deps.showToast(t(toastKey, { url: result.url }));
     } catch (e) {
       deps.showToast(t("online.openFailed", { msg: messageOf(e) }), "error");
     } finally {

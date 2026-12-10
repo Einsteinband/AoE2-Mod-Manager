@@ -176,31 +176,182 @@ impl OnlineModSummary {
 /// 官网模板判断无封面的方式就是对比这个字符串（见 main.js 里 length 为 1 的那个 `thumb_`）
 fn is_placeholder_thumbnail(url: &str) -> bool {
     let lower = url.trim().trim_end_matches('/').to_ascii_lowercase();
-    lower.ends_with("thumb_") || lower.is_empty()
+    if lower.is_empty() {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.contains("thumb_")
 }
 
-/// 从官方 Detail 原始 JSON 提取封面地址。
-/// Detail 模板使用 `imageUrls[].imageThumbnail`；同时保留列表兼容键作为兜底。
-pub fn detail_cover_url(raw: &Value) -> Option<String> {
+/// 裸 `imageName` 拼 CDN 前缀：官方大图/封面文件名不带协议时，按
+/// `https://cdn.ageofempires.com/aoe-mods/2/{modId}/{imageName}` 还原。
+const COVER_CDN_BASE: &str = "https://cdn.ageofempires.com/aoe-mods/2";
+
+/// 把一个原始图片字段值规范化为可下载的候选 URL。
+/// - `http(s)://` 原样保留；
+/// - 否则视为裸文件名（`imageName`），按 CDN 前缀 + modId 拼接；
+/// - 占位图 / 空值返回 `None`。
+fn normalize_cover_candidate(raw: &str, mod_id: i64) -> Option<String> {
+    let text = raw.trim().trim_start_matches('/').to_string();
+    if text.is_empty() || is_placeholder_thumbnail(&text) {
+        return None;
+    }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        return Some(text);
+    }
+    let name = text.split('?').next().unwrap_or(&text).trim_matches('/').to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(format!("{COVER_CDN_BASE}/{mod_id}/{name}"))
+}
+
+fn push_cover_candidate(out: &mut Vec<String>, url: Option<String>) {
+    if let Some(url) = url {
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+}
+
+/// 从官方 Detail 原始 JSON 收集全部有效图片 URL（去重保序，占位图 / 空值已剔除）。
+/// 提取顺序：`imageUrls[]` 内各候选键 → 顶层直出键 → 裸 `imageName` 拼 CDN。
+fn collect_image_urls(raw: &Value, mod_id: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+
     if let Some(items) = raw.get("imageUrls").and_then(|v| v.as_array()) {
         for item in items {
-            let keys = ["imageThumbnail", "thumbnail", "imageName", "imageUrl", "url"];
-            if let Some(url) = pick_str(item, &keys) {
-                if !is_placeholder_thumbnail(&url) {
-                    return Some(url);
-                }
+            for key in ["imageThumbnail", "imageUrl", "url", "imageName"] {
+                let candidate = pick_str(item, &[key])
+                    .and_then(|v| normalize_cover_candidate(&v, mod_id));
+                push_cover_candidate(&mut out, candidate);
             }
         }
     }
 
-    let direct_keys = ["thumbnail", "thumbnailUrl", "image", "modIcon", "imageUrl"];
-    if let Some(url) = pick_str(raw, &direct_keys) {
-        if !is_placeholder_thumbnail(&url) {
-            return Some(url);
+    let direct_keys = [
+        "imageThumbnail",
+        "thumbnail",
+        "thumbnailUrl",
+        "image",
+        "modIcon",
+        "imageUrl",
+        "url",
+    ];
+    for key in direct_keys {
+        let candidate =
+            pick_str(raw, &[key]).and_then(|v| normalize_cover_candidate(&v, mod_id));
+        push_cover_candidate(&mut out, candidate);
+    }
+
+    if let Some(name) = pick_str(raw, &["imageName"]) {
+        push_cover_candidate(&mut out, normalize_cover_candidate(&name, mod_id));
+    }
+
+    out
+}
+
+/// 封面候选 URL 列表（首选在前，供首选 404 后依次回退）。
+pub fn detail_cover_urls(raw: &Value, mod_id: i64) -> Vec<String> {
+    collect_image_urls(raw, mod_id)
+}
+
+/// 图集：Detail 里全部有效图片 URL，第一张作主封面，其余供左右切换查看。
+pub fn detail_image_urls(raw: &Value, mod_id: i64) -> Vec<String> {
+    collect_image_urls(raw, mod_id)
+}
+
+/// 顶层列表封面（只取顶层直出键，不含 `imageUrls[]` 截图条目）。
+/// 详情刷新后回填索引 `thumbnail` 用，避免把截图候选写进列表封面。
+pub fn detail_top_cover_url(raw: &Value, mod_id: i64) -> Option<String> {
+    for key in ["imageThumbnail", "thumbnail", "thumbnailUrl", "image", "modIcon", "imageUrl", "url"] {
+        if let Some(v) = pick_str(raw, &[key]) {
+            if let Some(u) = normalize_cover_candidate(&v, mod_id) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// 分类一条封面候选：`(有效 URL, 占位缩略图变体 URL)`。与前端 `classifyCover` 同口径。
+fn classify_cover_value(raw: &str, mod_id: i64) -> (Option<String>, Option<String>) {
+    let text = raw.trim().trim_start_matches('/').to_string();
+    if text.is_empty() {
+        return (None, None);
+    }
+    let absolute = text.starts_with("http://") || text.starts_with("https://");
+    let name = text.split('?').next().unwrap_or(&text).trim_matches('/').to_string();
+    let normalized = if absolute {
+        Some(text.clone())
+    } else if name.is_empty() {
+        None
+    } else {
+        Some(format!("{COVER_CDN_BASE}/{mod_id}/{name}"))
+    };
+    let Some(normalized) = normalized else {
+        return (None, None);
+    };
+    if is_placeholder_thumbnail(&text) {
+        return (None, Some(normalized));
+    }
+    (Some(normalized), None)
+}
+
+/// API 原始图集有效图片数量（前端 `galleryImageCount` 同口径）：
+/// 只数 `imageUrls[]` 有效条目，顶层 Cover / `thumbnail` 不计入；全部条目为占位缩略图
+/// 变体时保留首张按 1 张兜底；无可靠条目返回 0，绝不猜成多图。
+pub fn detail_gallery_count(raw: &Value, mod_id: i64) -> usize {
+    let mut valid: Vec<String> = Vec::new();
+    let mut placeholders: Vec<String> = Vec::new();
+    let push_url = |url: Option<String>, valid: &mut Vec<String>, placeholders: &mut Vec<String>, ph: Option<String>| {
+        if let Some(url) = url {
+            if !valid.contains(&url) {
+                valid.push(url);
+            }
+        } else if let Some(ph) = ph {
+            if !placeholders.contains(&ph) {
+                placeholders.push(ph);
+            }
+        }
+    };
+
+    if let Some(items) = raw.get("imageUrls").and_then(|v| v.as_array()) {
+        for item in items {
+            let mut picked_ph: Option<String> = None;
+            for key in ["imageUrl", "url", "imageName", "imageThumbnail"] {
+                let Some(v) = pick_str(item, &[key]) else {
+                    continue;
+                };
+                let (url, ph) = classify_cover_value(&v, mod_id);
+                if url.is_some() {
+                    push_url(url, &mut valid, &mut placeholders, None);
+                    break;
+                }
+                if ph.is_some() && picked_ph.is_none() {
+                    picked_ph = ph;
+                }
+            }
+            push_url(None, &mut valid, &mut placeholders, picked_ph);
+        }
+    } else if let Some(items) = raw.get("images").and_then(|v| v.as_array()) {
+        // 兼容旧记录：报文没有 imageUrls 字段时，才解析注入的 images 字符串条目
+        for entry in items {
+            let Some(v) = pick_str(entry, &[]) else {
+                continue;
+            };
+            let (url, ph) = classify_cover_value(&v, mod_id);
+            push_url(url, &mut valid, &mut placeholders, ph);
         }
     }
 
-    None
+    if !valid.is_empty() {
+        return valid.len();
+    }
+    if !placeholders.is_empty() {
+        return 1;
+    }
+    0
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -695,14 +846,16 @@ mod tests {
                 "imageName": "https://cdn.example/detail-full.png"
             }]
         });
+        let urls = detail_cover_urls(&detail, 572364);
         assert_eq!(
-            detail_cover_url(&detail).as_deref(),
+            urls.first().map(String::as_str),
             Some("https://cdn.example/detail-thumb.webp")
         );
+        assert!(urls.contains(&"https://cdn.example/detail-full.png".to_string()));
 
         let fallback = json!({ "thumbnailUrl": "https://cdn.example/fallback.jpg" });
         assert_eq!(
-            detail_cover_url(&fallback).as_deref(),
+            detail_cover_urls(&fallback, 572364).first().map(String::as_str),
             Some("https://cdn.example/fallback.jpg")
         );
     }
@@ -714,10 +867,111 @@ mod tests {
             "imageUrls": [{ "imageThumbnail": null, "imageName": "https://cdn.example/full.png" }]
         });
         assert_eq!(
-            detail_cover_url(&detail).as_deref(),
+            detail_cover_urls(&detail, 572364).first().map(String::as_str),
             Some("https://cdn.example/full.png")
         );
 
-        assert_eq!(detail_cover_url(&json!({})), None);
+        assert!(detail_cover_urls(&json!({}), 572364).is_empty());
+    }
+
+    #[test]
+    fn detail_top_cover_ignores_image_urls_screenshots() {
+        let detail = json!({
+            "thumbnail": "https://cdn.example/top-cover.png",
+            "imageUrls": [
+                { "imageName": "https://cdn.example/screenshot-1.jpg" },
+                { "imageName": "https://cdn.example/screenshot-2.jpg" }
+            ]
+        });
+        assert_eq!(
+            detail_top_cover_url(&detail, 604669),
+            Some("https://cdn.example/top-cover.png".to_string())
+        );
+
+        let placeholder = json!({
+            "thumbnail": "https://cdn.ageofempires.com/aoe/mods/thumb_",
+            "imageUrls": [{ "imageName": "https://cdn.example/full.png" }]
+        });
+        assert!(detail_top_cover_url(&placeholder, 1).is_none());
+
+        assert!(detail_top_cover_url(&json!({}), 1).is_none());
+    }
+
+    #[test]
+    fn detail_cover_builds_cdn_url_from_bare_image_name() {
+        let detail = json!({
+            "imageThumbnail": "https://cdn.example/thumb-404.webp",
+            "imageName": "cover-hero.png"
+        });
+        let urls = detail_cover_urls(&detail, 572364);
+        assert_eq!(urls[0], "https://cdn.example/thumb-404.webp");
+        assert_eq!(
+            urls[1],
+            "https://cdn.ageofempires.com/aoe-mods/2/572364/cover-hero.png"
+        );
+    }
+
+    #[test]
+    fn detail_cover_collects_image_url_url_and_image_urls_array() {
+        let detail = json!({
+            "imageUrl": "https://cdn.example/full.jpg",
+            "url": "https://cdn.example/raw.png",
+            "imageUrls": [{ "url": "https://cdn.example/array-0.webp" }]
+        });
+        let urls = detail_cover_urls(&detail, 123);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/array-0.webp",
+                "https://cdn.example/full.jpg",
+                "https://cdn.example/raw.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn detail_gallery_collects_every_valid_image_and_drops_placeholder() {
+        let detail = json!({
+            "imageUrls": [
+                { "imageUrl": "https://cdn.example/a.webp" },
+                { "imageUrl": "https://cdn.example/b.png" },
+                { "imageUrl": "https://cdn.example/thumb_placeholder.jpg" },
+                { "url": "https://cdn.example/a.webp" }
+            ]
+        });
+        let urls = detail_image_urls(&detail, 572364);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/a.webp",
+                "https://cdn.example/b.png"
+            ]
+        );
+        assert!(detail_image_urls(&json!({}), 572364).is_empty());
+    }
+
+    #[test]
+    fn detail_gallery_count_counts_only_image_urls_entries() {
+        // 0 / 1 张不计为多图；顶层 Cover 混入也不计入
+        assert_eq!(detail_gallery_count(&json!({}), 1), 0);
+        let single = json!({ "imageUrls": [{ "imageUrl": "https://cdn.example/a.webp" }] });
+        assert_eq!(detail_gallery_count(&single, 1), 1);
+
+        let multi = json!({
+            "thumbnail": "https://cdn.example/cover.jpg",
+            "imageThumbnail": "https://cdn.example/cover.jpg",
+            "imageUrls": [
+                { "imageUrl": "https://cdn.example/a.webp" },
+                { "imageUrl": "https://cdn.example/b.png" },
+                { "imageUrl": "https://cdn.example/a.webp" }
+            ]
+        });
+        assert_eq!(detail_gallery_count(&multi, 1), 2);
+
+        // 全部为占位缩略图变体：保留首张按 1 张兜底，不计为 0 张
+        let placeholders = json!({
+            "imageUrls": [{ "imageThumbnail": "https://cdn.example/thumb_x.jpg" }]
+        });
+        assert_eq!(detail_gallery_count(&placeholders, 1), 1);
     }
 }

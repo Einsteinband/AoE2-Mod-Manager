@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 import type { OnlineMod } from "../online/types";
 import { customNameOf, displayTitle, isFavorite } from "../userData";
 import { translatedTitleOf } from "../online/translation";
+import { galleryImageCount } from "../online/modSource";
 import BaseModCard from "./base/BaseModCard.vue";
 
 const props = defineProps<{
@@ -70,6 +71,8 @@ const title = computed(() => displayTitle(props.mod.modId, translated.value ?? p
 /** 有备注名时把官方原名挂在标题 tooltip 上（卡片正文只显示一个名称） */
 const titleHint = computed(() => (custom.value ? props.mod.title : null));
 const favorited = computed(() => isFavorite(props.mod.modId));
+/** API 图集数量：批量索引回填值优先，回退 raw 计数；无元数据为 0 */
+const galleryCount = computed(() => props.mod.galleryCount ?? galleryImageCount(props.mod.raw, props.mod.modId));
 
 function formatCount(n: number | null): string {
   if (n === null) return t("labels.unknown");
@@ -103,6 +106,7 @@ function onMenuKeydown(menuEvent: KeyboardEvent): void {
     :author="mod.creator"
     :installed="installed === true"
     :active="active"
+    :gallery-count="galleryCount"
     @click="emit('select', mod)"
     @img-error="onImageError"
     @contextmenu="onContextMenu"

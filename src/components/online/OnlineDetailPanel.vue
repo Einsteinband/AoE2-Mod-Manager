@@ -4,8 +4,10 @@ import { useI18n } from "vue-i18n";
 import type { DownloadProgress, OnlineMod } from "../../online/types";
 import type { InstalledIndexEntry } from "../../types";
 import { sourceLabel } from "../../format";
+import { isRemoteThumbnail } from "../../online/modSource";
 import ModImagePreview from "../common/ModImagePreview.vue";
 import ModInfoFields from "../common/ModInfoFields.vue";
+import OnlineImageGallery from "./OnlineImageGallery.vue";
 
 /**
  * 在线页右侧详情面板（纯展示）。
@@ -20,6 +22,16 @@ import ModInfoFields from "../common/ModInfoFields.vue";
 const props = defineProps<{
   mod: OnlineMod | null;
   thumb: string | null;
+  /** 封面备用候选 URL（首选 404 后依次回退）；不传时退回单个 `thumb` */
+  candidates?: string[] | null;
+  /** 图集：官方 Detail 提取出的全部有效图片 URL（首图作主封面，其余轮播） */
+  images?: string[] | null;
+  /** url → 解析后地址（本地 asset / 远程 / null 待查），由父级缓存解析层注入 */
+  sourceMap?: Record<string, string | null> | null;
+  /** 已完成本地缓存查询的 url */
+  checkedUrls?: string[] | null;
+  /** 父组件后台封面下载失败回执计数：递增即结束进行中阶段，避免一直转圈 */
+  coverFailTick?: number;
   /**
    * 封面来源（收藏是聚合视图，同一面板要同时服务两种来源）：
    * `local` = 本机已安装副本，封面只能来自本机文件，重试只走本地封面恢复；
@@ -113,10 +125,47 @@ const ratingMissing = computed(
 type CoverStage = "idle" | "fetching" | "downloading" | "done" | "failed";
 const coverStage = ref<CoverStage>("idle");
 const previewOpen = ref(false);
-/** 在线封面加载失败（失败态由本地 <img> @error 驱动，不发请求） */
+/** 在线封面加载失败（失败态由图集组件 @error 耗尽后回执驱动，不发请求） */
 const thumbFailed = ref(false);
-/** 重试进行中：获取 / 下载阶段都禁止重复点击 */
-const thumbReloading = computed(() => coverStage.value === "fetching" || coverStage.value === "downloading");
+
+/** 去重保序的封面候选；未传 candidates 时退回单个 thumb */
+const coverCandidates = computed<string[]>(() => {
+  const list = (props.candidates ?? []).filter((u): u is string => !!u && u.trim().length > 0);
+  const merged = list.length > 0 ? list : props.thumb ? [props.thumb] : [];
+  return [...new Set(merged)];
+});
+
+/** 图集列表：优先后端注入的全量图片；缺失时只回退首张封面（单图），不把重试候选拆成多张幻灯片 */
+const galleryList = computed<string[]>(() => {
+  const injected = (props.images ?? [])
+    .filter((u): u is string => !!u && u.trim().length > 0)
+    .map((u) => u.trim());
+  if (injected.length > 0) return [...new Set(injected)];
+  const fallback = coverCandidates.value[0] ?? null;
+  return fallback ? [fallback] : [];
+});
+
+/** 与图集组件同一口径的缓存解析：本地 asset 直出；远程查 sourceMap，未回填时保留原 URL */
+function resolvePreviewSrc(url: string): string {
+  if (!isRemoteThumbnail(url)) return url;
+  const map = props.sourceMap;
+  if (!map) return url;
+  const hit = map[url];
+  return hit ?? url;
+}
+
+/** 大图可切换列表：沿用 Gallery 最终顺序，条目按同一解析口径回填 */
+const previewImages = computed<string[]>(() =>
+  galleryList.value.map((u) => resolvePreviewSrc(u)).filter((u): u is string => !!u && !!u.trim()),
+);
+
+/** 大图打开时对齐当前图集所在下标 */
+const previewStartIndex = computed(() =>
+  Math.max(0, previewImages.value.indexOf(currentSrc.value ?? "")),
+);
+
+/** 当前图集组件实际可显示的封面地址（null = 无可用图，走占位图） */
+const currentSrc = ref<string | null>(props.thumb);
 
 /** 封面成功 / 失败轻提示（与本地详情同一套 .app-toast 全局样式） */
 const coverToast = ref<{ text: string; kind: "ok" | "error" } | null>(null);
@@ -137,42 +186,22 @@ const coverStatusText = computed(() => {
   return null;
 });
 
-function onThumbLoad(): void {
-  // 成功只落在封面区域内部（封面正常显示 + done 阶段），不再弹左下角成功 Toast；
-  // 失败仍由 showCoverToast 给出明确提示。
-  coverStage.value = "done";
+/** 图集当前可显示地址回执：同步给面板供预览层使用 */
+function onGalleryCurrent(src: string | null): void {
+  currentSrc.value = src;
+  if (src) coverStage.value = "done";
 }
 
-function onThumbError(): void {
+/** 图集全部候选都 404：结束下载中阶段，落占位图并给出失败提示 */
+function onGalleryAllFailed(): void {
   thumbFailed.value = true;
   coverStage.value = "failed";
   showCoverToast(t("detail.coverLoadFailed"), "error");
 }
 
 function openCoverPreview(): void {
-  if (!props.thumb || thumbFailed.value) return;
+  if (!currentSrc.value || thumbFailed.value) return;
   previewOpen.value = true;
-}
-
-/** 上抛父组件走现有缩略图链路重试；面板只呈现加载态与按钮 */
-function reloadThumb(): void {
-  if (thumbReloading.value) return;
-  thumbFailed.value = false;
-  // 本地来源：父组件走本地封面恢复（写回模组目录），这里不判官网 URL、也不显示「服务端未提供」
-  if (props.coverMode === "local") {
-    emit("refresh-cover");
-    return;
-  }
-  // 服务端未提供缩略图 URL：无链路可重试，给出获取失败提示，按钮保持可点
-  if (!props.mod?.thumbnail) {
-    coverStage.value = "failed";
-    showCoverToast(t("detail.coverFetchFailed"), "error");
-    return;
-  }
-  coverStage.value = "fetching";
-  emit("refresh-cover");
-  // 父组件回退官网 URL 并排队后台下载；当前后台链路无逐字节进度事件，此阶段仅为「下载中」标签
-  coverStage.value = "downloading";
 }
 
 /** 长描述折叠：与本地详情页保持同一套阈值 */
@@ -229,14 +258,26 @@ onBeforeUnmount(() => {
   if (coverToastTimer !== null) window.clearTimeout(coverToastTimer);
 });
 
-// 换模组时重置折叠状态
+// 换模组 / 图集列表变化时重置折叠状态与封面失败态
 watch(
-  () => props.mod?.modId,
+  () => [props.mod?.modId, galleryList.value.join("|")],
   () => {
     descExpanded.value = false;
     thumbFailed.value = false;
     coverStage.value = "idle";
     previewOpen.value = false;
+  },
+);
+
+// 后台封面下载失败回执：结束进行中阶段并落占位图（失败 toast 由父组件统一给出）
+watch(
+  () => props.coverFailTick,
+  (tick, prev) => {
+    if (tick === prev) return;
+    if (coverStage.value === "fetching" || coverStage.value === "downloading") {
+      thumbFailed.value = true;
+      coverStage.value = "failed";
+    }
   },
 );
 </script>
@@ -255,62 +296,22 @@ watch(
     <!-- ① 识别区：封面 + 名称 + 标签 -->
     <section class="dv-zone dv-ident">
       <div class="cover-frame">
-        <img
-          v-if="thumb"
-          class="detail-cover"
-          :src="thumb"
-          alt=""
-          role="button"
-          tabindex="0"
-          :aria-label="t('detail.imagePreviewOpen')"
-          :title="t('detail.imagePreviewOpen')"
-          @load="onThumbLoad"
-          @error="onThumbError"
-          @click="openCoverPreview"
-          @keydown.enter="openCoverPreview"
-          @keydown.space.prevent="openCoverPreview"
-        />
-        <div v-if="thumb && !thumbFailed" class="cover-hover" aria-hidden="true">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16.2 16.2 3.8 3.8" />
-          </svg>
-          <span>{{ t("detail.imagePreviewHover") }}</span>
-        </div>
-        <div v-else class="no-cover-box">
-          {{ coverMode === "local" ? t("detail.coverMissing") : t("online.noThumbnail") }}
-        </div>
-        <button
-          v-if="!thumb || thumbFailed"
-          type="button"
-          class="cover-reload-btn"
-          :disabled="thumbReloading"
-          :aria-label="t('detail.refreshCover')"
-          :title="t('detail.refreshCoverHint')"
-          @click="reloadThumb"
+        <OnlineImageGallery
+          :images="galleryList"
+          :source-map="sourceMap"
+          :checked-urls="checkedUrls"
+          :fallback-src="thumb"
+          :alt="t('detail.imagePreviewOpen')"
+          @update:current="onGalleryCurrent"
+          @preview="openCoverPreview"
+          @all-failed="onGalleryAllFailed"
         >
-          <svg
-            :class="{ 'is-spinning': thumbReloading }"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-          >
-            <path
-              d="M20 12a8 8 0 1 1-2.34-5.66"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-            />
-            <path
-              d="M20 3v4h-4"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
+          <template #placeholder>
+            <div class="no-cover-box">
+              {{ coverMode === "local" ? t("detail.coverMissing") : t("online.noThumbnail") }}
+            </div>
+          </template>
+        </OnlineImageGallery>
       </div>
       <p v-if="coverStatusText" class="cover-status">{{ coverStatusText }}</p>
 
@@ -450,7 +451,21 @@ watch(
           :aria-label="t('online.browseSite')"
           @click="emit('open-webpage')"
         >
-          <span aria-hidden="true">🔗</span>
+          <svg
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M15 3h6v6" />
+            <path d="M10 14 21 3" />
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+          </svg>
           <span class="sr-only">{{ t("online.browseSite") }}</span>
         </button>
         <button
@@ -541,8 +556,10 @@ watch(
   </div>
 
   <ModImagePreview
-    v-if="previewOpen && thumb && !thumbFailed"
-    :url="thumb"
+    v-if="previewOpen && currentSrc && !thumbFailed"
+    :url="currentSrc"
+    :images="previewImages"
+    :start-index="previewStartIndex"
     @close="previewOpen = false"
   />
 

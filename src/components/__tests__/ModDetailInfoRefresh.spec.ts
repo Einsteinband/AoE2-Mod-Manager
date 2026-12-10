@@ -27,6 +27,20 @@ vi.mock("../../online/downloadQueue", () => ({
   latestTaskOfMod: vi.fn(() => null),
 }));
 
+vi.mock("../../online/images", () => ({
+  fetchImages: vi.fn(),
+  localGalleryImages: vi.fn(async () => ({})),
+  fetchGalleryImages: vi.fn(async () => 0),
+  assetUrl: vi.fn((p: string) => p),
+  onImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesFailed: vi.fn(async () => () => {}),
+}));
+
+vi.mock("../../online/networkError", () => ({
+  isNetworkError: { value: false },
+}));
+
 vi.mock("../../online/translation", () => ({
   activeTranslation: vi.fn(() => null),
   canTranslateText: vi.fn(() => true),
@@ -62,6 +76,7 @@ vi.mock("../../userData", () => ({
 
 vi.mock("../../online/service", () => ({
   openModWebpage: vi.fn(() => Promise.resolve()),
+  openModWebviewWindow: vi.fn(() => Promise.resolve()),
   modDetail: mocks.modDetail,
   // 详情面板数据层新增「先读本地索引详情」：显式存在并默认未命中，继续走缓存 / 网络
   indexDetail: vi.fn(async () => null),
@@ -162,7 +177,8 @@ describe("ModDetail: 刷新 Mod 信息", () => {
     await button.trigger("click");
     await flushPromises();
 
-    expect(mocks.modDetail).toHaveBeenCalledTimes(1);
+    // 打开详情时图集已按需发起一次 online_detail；刷新按钮再触发一次
+    expect(mocks.modDetail).toHaveBeenCalledTimes(2);
     expect(mocks.modDetail).toHaveBeenCalledWith(12345);
     expect(mocks.rememberOfficialMeta).toHaveBeenCalledTimes(1);
     const payload = mocks.rememberOfficialMeta.mock.calls[0][0];
@@ -191,7 +207,8 @@ describe("ModDetail: 刷新 Mod 信息", () => {
     await button.trigger("click");
     await flushPromises();
 
-    expect(mocks.modDetail).toHaveBeenCalledTimes(1);
+    // 打开详情时图集按需一次 + 刷新按钮一次；重复点击未再追加请求
+    expect(mocks.modDetail).toHaveBeenCalledTimes(2);
     expect((button.element as HTMLButtonElement).disabled).toBe(true);
     deferred.resolve?.({ creatorName: "PoisonousSnakes" });
     await flushPromises();

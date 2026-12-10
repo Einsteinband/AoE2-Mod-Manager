@@ -28,6 +28,15 @@ vi.mock("../../api", () => ({
 vi.mock("../../online/images", () => ({
   fetchImages: mocks.fetchImages,
   assetUrl: (p: string) => `asset://localhost/${p}`,
+  localGalleryImages: vi.fn(async () => ({})),
+  fetchGalleryImages: vi.fn(async () => 0),
+  onImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesFailed: vi.fn(async () => () => {}),
+}));
+
+vi.mock("../../online/networkError", () => ({
+  isNetworkError: { value: false },
 }));
 
 vi.mock("../../favoriteMeta", () => ({ favoriteMetaOf: mocks.favoriteMetaOf }));
@@ -70,7 +79,10 @@ vi.mock("../../userData", () => ({
   setFavorite: vi.fn(() => Promise.resolve(true)),
 }));
 
-vi.mock("../../online/service", () => ({ openModWebpage: vi.fn(() => Promise.resolve()) }));
+vi.mock("../../online/service", () => ({
+  openModWebpage: vi.fn(() => Promise.resolve()),
+  openModWebviewWindow: vi.fn(() => Promise.resolve()),
+}));
 
 vi.mock("../../format", () => ({
   formatBytes: vi.fn(() => "0 B"),

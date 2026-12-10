@@ -338,3 +338,49 @@ describe("OnlineDetailPanel: 封面大图预览", () => {
     expect(wrapper.find(".image-preview").exists()).toBe(false);
   });
 });
+
+describe("OnlineDetailPanel: 无截图时封面兜底进入 Gallery 来源链路", () => {
+  const REMOTE = "https://cdn.example/fallback-cover.jpeg";
+  const ASSET = "asset://localhost/image_cache/1_xyz.jpg";
+
+  it("截图数组为空、封面兜底为远程 URL：未命中本地缓存时仍显示远程封面", () => {
+    const wrapper = mountPanel({
+      images: [],
+      candidates: [REMOTE],
+      thumb: REMOTE,
+      sourceMap: { [REMOTE]: REMOTE },
+      checkedUrls: [REMOTE],
+    });
+
+    const cover = wrapper.find("img.detail-cover");
+    expect(cover.exists()).toBe(true);
+    expect(cover.attributes("src")).toBe(REMOTE);
+  });
+
+  it("同一兜底封面本地缓存命中：主图绑定本地 asset URL", () => {
+    const wrapper = mountPanel({
+      images: [],
+      candidates: [REMOTE],
+      thumb: REMOTE,
+      sourceMap: { [REMOTE]: ASSET },
+      checkedUrls: [REMOTE],
+    });
+
+    const cover = wrapper.find("img.detail-cover");
+    expect(cover.exists()).toBe(true);
+    expect(cover.attributes("src")).toBe(ASSET);
+  });
+
+  it("无截图也无封面候选：保持现有占位行为", () => {
+    const wrapper = mountPanel({
+      images: [],
+      candidates: [],
+      thumb: null,
+      sourceMap: {},
+      checkedUrls: [],
+    });
+
+    expect(wrapper.find("img.detail-cover").exists()).toBe(false);
+    expect(wrapper.find(".no-cover-box").exists()).toBe(true);
+  });
+});

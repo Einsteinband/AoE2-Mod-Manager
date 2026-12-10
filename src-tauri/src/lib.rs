@@ -1327,8 +1327,13 @@ async fn online_detail(
     let key = cache::detail_key(mod_id);
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let value = client.detail(mod_id)?;
+        let mut value = client.detail(mod_id)?;
         if !value.is_null() {
+            // 注入图集：全部有效图片 URL（首图即封面），供前端轮播组件使用
+            if value.is_object() {
+                let images = online::models::detail_image_urls(&value, mod_id);
+                value["images"] = json!(images);
+            }
             cache::put_for_app(&handle, &key, "detail", value.clone());
             // 同一份回包写回本地索引：详情面板下次命索引即可秒开（零网络）
             online_index::remember_detail(&handle, mod_id, &value);
@@ -1674,6 +1679,23 @@ async fn online_index_detail_backfill_pause(
         .unwrap_or_default()
 }
 
+/// 批量读取本地索引已补齐详情的图集数量（只读内存，零网络）；未命中条目不返回。
+/// 仅用于封面多图标志回填，不发起详情请求、不写盘。
+#[tauri::command]
+async fn online_index_gallery_counts(
+    app: tauri::AppHandle,
+    mod_ids: Vec<i64>,
+) -> std::collections::HashMap<i64, i64> {
+    tauri::async_runtime::spawn_blocking(move || {
+        online_index::gallery_counts_for_app(&app, &mod_ids)
+            .into_iter()
+            .map(|(k, v)| (k, v as i64))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// 暂停 createDate 补齐：当前页完成后保存断点并停止。
 #[tauri::command]
 async fn online_index_create_date_backfill_pause(
@@ -1879,8 +1901,8 @@ async fn online_images_local(
     tauri::async_runtime::spawn_blocking(move || {
         let mut out = Vec::new();
         for id in mod_ids {
-            if let Some(path) = images::local_for(&app, id) {
-                out.push(images::LocalImage { mod_id: id, path });
+            if let Some((path, url)) = images::local_for(&app, id) {
+                out.push(images::LocalImage { mod_id: id, path, url });
             }
         }
         out
@@ -1901,6 +1923,46 @@ async fn online_images_fetch(app: tauri::AppHandle, tasks: Vec<images::FetchTask
     }
     let count = queued.len();
     std::thread::spawn(move || images::download_batch(app, queued));
+    count
+}
+
+/// 批量查询本地是否已有 Gallery 图集图片：返回命中项（modId + url + 绝对路径）。
+/// 前端用 url 反查映射，路径经 convertFileSrc 转 asset URL 给 <img>。
+#[tauri::command]
+async fn online_gallery_images_local(
+    app: tauri::AppHandle,
+    items: Vec<images::GalleryImageQuery>,
+) -> Vec<images::GalleryImageHit> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for item in items {
+            if let Some(path) = images::local_gallery(&app, item.mod_id, &item.url) {
+                out.push(images::GalleryImageHit {
+                    mod_id: item.mod_id,
+                    url: item.url,
+                    path,
+                });
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 后台补齐缺失的 Gallery 图集图片：立即返回排队数量；完成 / 失败分别发
+/// `online://gallery-images-ready` / `online://gallery-images-failed` 事件。
+#[tauri::command]
+async fn online_gallery_images_fetch(app: tauri::AppHandle, tasks: Vec<images::GalleryImageTask>) -> usize {
+    let queued: Vec<images::GalleryImageTask> = tasks
+        .into_iter()
+        .filter(|t| t.url.trim().starts_with("https://"))
+        .collect();
+    if queued.is_empty() {
+        return 0;
+    }
+    let count = queued.len();
+    std::thread::spawn(move || images::download_gallery_batch(app, queued));
     count
 }
 
@@ -1968,8 +2030,8 @@ async fn online_cover_sync(
                 let bytes = client
                     .fetch_bytes(&u, images::MAX_IMAGE_BYTES)
                     .map_err(|e| user_err("cover.network", json!({ "kind": e.kind, "message": e.message, "status": e.status })))?;
-                // 下载成功：先补应用缓存（与既有图片缓存同一目录/命名）
-                let cache = images::store_bytes(&app, mod_id, &bytes)?;
+                // 下载成功：先补应用缓存（与既有图片缓存同一目录/命名），并记入边车 URL
+                let cache = images::store_bytes(&app, mod_id, &bytes, &u)?;
                 (bytes, Some(cache), "downloaded".to_string())
             }
         };
@@ -2069,20 +2131,39 @@ async fn local_cover_refresh(
                 json!({ "modId": mod_id, "kind": e.kind, "message": e.message, "status": e.status }),
             )
         })?;
-        let url = online::models::detail_cover_url(&detail)
-            .ok_or_else(|| user_err("cover.noDetailThumbnail", json!({ "modId": mod_id })))?;
-
-        let bytes = client
-            .fetch_bytes(&url, images::MAX_IMAGE_BYTES)
-            .map_err(|e| {
-                user_err(
-                    "cover.imageDownloadFailed",
-                    json!({ "modId": mod_id, "kind": e.kind, "message": e.message, "status": e.status }),
-                )
-            })?;
-        if !images::looks_valid_image(&bytes) {
-            return Err(user_err("cover.imageInvalid", json!({ "modId": mod_id, "bytes": bytes.len() })));
+        let candidates = online::models::detail_cover_urls(&detail, mod_id);
+        if candidates.is_empty() {
+            return Err(user_err("cover.noDetailThumbnail", json!({ "modId": mod_id })));
         }
+
+        // 首选 URL 失效（404 / 非图片）时，按提取顺序依次尝试备用候选；首张有效图即落盘。
+        let mut last_error: Option<String> = None;
+        let mut chosen: Option<(String, Vec<u8>)> = None;
+        for url in &candidates {
+            match client.fetch_bytes(url, images::MAX_IMAGE_BYTES) {
+                Ok(bytes) if images::looks_valid_image(&bytes) => {
+                    chosen = Some((url.clone(), bytes));
+                    break;
+                }
+                Ok(bytes) => {
+                    last_error = Some(user_err(
+                        "cover.imageInvalid",
+                        json!({ "modId": mod_id, "bytes": bytes.len() }),
+                    ));
+                }
+                Err(e) => {
+                    last_error = Some(user_err(
+                        "cover.imageDownloadFailed",
+                        json!({ "modId": mod_id, "kind": e.kind, "message": e.message, "status": e.status }),
+                    ));
+                }
+            }
+        }
+        let (url, bytes) = chosen.ok_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                user_err("cover.noDetailThumbnail", json!({ "modId": mod_id }))
+            })
+        })?;
 
         let install_path = install::write_thumbnail_atomic(&mod_dir, &bytes)?;
         log::info!(
@@ -4181,6 +4262,7 @@ pub fn run() {
             online_index_detail,
             online_index_detail_backfill_start,
             online_index_detail_backfill_pause,
+            online_index_gallery_counts,
     search_local_mods,
     set_enable_indexing,
     set_enable_local_search,
@@ -4202,6 +4284,8 @@ pub fn run() {
             translator::translation_cache_clear,
             online_images_local,
             online_images_fetch,
+            online_gallery_images_local,
+            online_gallery_images_fetch,
             online_cover_sync,
             local_cover_refresh,
             online_install,

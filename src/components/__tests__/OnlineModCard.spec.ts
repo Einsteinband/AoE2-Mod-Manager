@@ -157,6 +157,69 @@ describe("ModCard 本地卡片", () => {
     const wrapper = mount(ModCard, { props: { mod: makeLocalMod(), active: false } });
     expect(wrapper.find(".badge.installed").exists()).toBe(false);
   });
+
+  it("收藏快照 onlineInfo.galleryCount ≥ 2 时显示多图标志与悬停提示；缺省 / 单图不显示", () => {
+    const withMulti = makeLocalMod({
+      onlineInfo: {
+        publishedMs: null,
+        updatedMs: null,
+        version: null,
+        installs: null,
+        fileSize: null,
+        fileCount: null,
+        rating: null,
+        thumbnailUrl: null,
+        galleryCount: 3,
+      },
+    });
+    const on = mount(ModCard, { props: { mod: withMulti, active: false } });
+    const badge = on.find(".multi-image-badge");
+    expect(badge.exists()).toBe(true);
+    expect(badge.find(".multi-image-tip").exists()).toBe(true);
+
+    const without = makeLocalMod();
+    const off = mount(ModCard, { props: { mod: without, active: false } });
+    expect(off.find(".multi-image-badge").exists()).toBe(false);
+  });
+});
+
+describe("OnlineModCard 多图封面标志", () => {
+  it("API 图集 ≥2 张时显示右下角多图标志与可见悬停提示", () => {
+    const raw = {
+      imageUrls: [
+        { imageName: "https://cdn.example/a.jpeg" },
+        { imageName: "https://cdn.example/b.jpeg" },
+      ],
+    };
+    const wrapper = mountOnline(makeOnlineMod({ raw }));
+    const badge = wrapper.find(".multi-image-badge");
+    expect(badge.exists()).toBe(true);
+    expect(badge.find(".multi-image-tip").exists()).toBe(true);
+    expect(badge.attributes("title")).toBe("card.multiImageBadgeHint");
+    expect(badge.attributes("aria-label")).toBe("card.multiImageBadgeHint");
+  });
+
+  it("点击标志所在位置仍冒泡触发卡片原有 select，不被标志拦截", async () => {
+    const raw = {
+      imageUrls: [
+        { imageName: "https://cdn.example/a.jpeg" },
+        { imageName: "https://cdn.example/b.jpeg" },
+      ],
+    };
+    const wrapper = mountOnline(makeOnlineMod({ raw }));
+    await wrapper.find(".multi-image-badge").trigger("click");
+    expect(wrapper.emitted("select")).toHaveLength(1);
+  });
+
+  it("单图 / 无元数据（raw 为空）时不显示多图标志", () => {
+    const single = mountOnline(
+      makeOnlineMod({ raw: { imageUrls: [{ imageName: "https://cdn.example/a.jpeg" }] } }),
+    );
+    expect(single.find(".multi-image-badge").exists()).toBe(false);
+
+    const empty = mountOnline(makeOnlineMod({ raw: {} }));
+    expect(empty.find(".multi-image-badge").exists()).toBe(false);
+  });
 });
 
 describe("OnlineModCard 名称显示：备注名替换官方标题", () => {

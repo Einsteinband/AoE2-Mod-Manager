@@ -34,6 +34,9 @@ const WORKERS: usize = 3;
 pub struct LocalImage {
     pub mod_id: i64,
     pub path: String,
+    /// 缓存落地时记录的原始封面 URL；旧缓存无边车元数据时为 None（按命中保留，不强制重下）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// 单张封面下载失败的回执（成功走 `online://images-ready`，失败走 `online://images-failed`）
@@ -55,6 +58,45 @@ pub struct FetchTask {
     /// 普通批量缩略图下载保持 false，文件存在即跳过。默认 false 以兼容旧调用。
     #[serde(default)]
     pub force: bool,
+}
+
+/// Gallery 图集图片的本地缓存查询项（与封面缓存同目录、同容量 / LRU / 原子写策略）。
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImageQuery {
+    pub mod_id: i64,
+    pub url: String,
+}
+
+/// Gallery 图集图片本地命中回执：前端用 `url` 反查映射，`path` 转 asset URL。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImageHit {
+    pub mod_id: i64,
+    pub url: String,
+    pub path: String,
+}
+
+/// Gallery 图集图片后台下载任务；按 `(mod_id, url)` 去重，同一 URL 不重复缓存。
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImageTask {
+    pub mod_id: i64,
+    pub url: String,
+    /// 强制刷新：先删旧缓存再下载；普通批量保持 false（文件存在即跳过）。
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Gallery 图集图片下载失败回执（与封面失败回执分开，避免污染封面重试流程）。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImageFailed {
+    pub mod_id: i64,
+    pub url: String,
+    pub kind: String,
+    pub message: String,
+    pub status: Option<u16>,
 }
 
 pub fn dir_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -99,10 +141,43 @@ fn read_header(path: &Path) -> Option<Vec<u8>> {
     Some(head[..n].to_vec())
 }
 
+/// 封面缓存边车元数据：记录落地时对应的原始封面 URL，用于判断旧缓存是否还对应当前封面。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct CoverMeta {
+    url: Option<String>,
+}
+
+/// 封面缓存边车文件路径：`<modId>.json`，与 `<modId>.jpg` 同目录。
+fn meta_path(app: &tauri::AppHandle, mod_id: i64) -> Result<PathBuf, String> {
+    Ok(dir_for(app)?.join(format!("{mod_id}.json")))
+}
+
+/// 读取边车记录的原始封面 URL；文件缺失 / 损坏 / 旧缓存无记录时返回 None（按命中兼容）。
+fn read_cover_meta(app: &tauri::AppHandle, mod_id: i64) -> Option<String> {
+    let path = meta_path(app, mod_id).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let meta: CoverMeta = serde_json::from_str(&raw).ok()?;
+    meta.url.and_then(|u| {
+        let trimmed = u.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
+/// 写入封面边车元数据（图片原子替换成功后调用）；写盘失败不影响已有图片文件。
+fn write_cover_meta(app: &tauri::AppHandle, mod_id: i64, source_url: &str) {
+    let Ok(path) = meta_path(app, mod_id) else { return };
+    let meta = CoverMeta { url: Some(source_url.to_string()) };
+    if let Ok(raw) = serde_json::to_string(&meta) {
+        let _ = fs::write(&path, raw);
+    }
+}
+
 /// 本地是否已有这张封面；命中就顺手 touch 一下（写 mtime 也要节流）。
 /// 只有文件存在且头部魔数有效才算命中：0 字节 / HTML 错误页 / 半截文件都视为缺失，
 /// 交给下载逻辑原子覆盖；已有有效缓存不会因为一次失败下载被删除。
-pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<String> {
+/// 返回 `(图片绝对路径, 边车记录的原始 URL)`；URL 为 None 表示旧缓存无元数据。
+pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<(String, Option<String>)> {
     let path = file_for(app, mod_id).ok()?;
     if !path.is_file() {
         return None;
@@ -113,20 +188,25 @@ pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<String> {
         return None;
     }
     touch(&path);
-    Some(path.display().to_string())
+    let url = read_cover_meta(app, mod_id);
+    Some((path.display().to_string(), url))
 }
 
-/// 删除指定 Mod 的本地封面缓存；返回是否确实删掉了一个已存在文件。
+/// 删除指定 Mod 的本地封面缓存（含边车元数据）；返回是否确实删掉了一个已存在图片文件。
 pub fn remove_for(app: &tauri::AppHandle, mod_id: i64) -> bool {
     let Ok(path) = file_for(app, mod_id) else { return false };
-    match fs::remove_file(&path) {
+    let removed = match fs::remove_file(&path) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
             log::warn!(target: "image-cache", "删除旧封面缓存失败 {mod_id}：{e}");
             false
         }
+    };
+    if let Ok(meta) = meta_path(app, mod_id) {
+        let _ = fs::remove_file(meta);
     }
+    removed
 }
 
 /// 最小图片有效性校验：非空且头部像 JPEG / PNG / WEBP 视为有效；其余按损坏缓存处理。
@@ -150,8 +230,8 @@ pub fn looks_valid_image(bytes: &[u8]) -> bool {
     false
 }
 
-/// 写入图片（原子替换）。返回最终路径。
-pub fn store_bytes(app: &tauri::AppHandle, mod_id: i64, bytes: &[u8]) -> Result<String, String> {
+/// 写入图片（原子替换）。返回最终路径。`source_url` 记入边车元数据，供 URL 一致性比对。
+pub fn store_bytes(app: &tauri::AppHandle, mod_id: i64, bytes: &[u8], source_url: &str) -> Result<String, String> {
     if bytes.is_empty() {
         return Err(user_err("image.empty", json!({})));
     }
@@ -159,6 +239,60 @@ pub fn store_bytes(app: &tauri::AppHandle, mod_id: i64, bytes: &[u8]) -> Result<
     fs::create_dir_all(&dir).map_err(|e| user_err("image.createDirFailed", json!({ "error": e.to_string() })))?;
     let final_path = dir.join(format!("{mod_id}.jpg"));
     let tmp = dir.join(format!("{mod_id}.jpg.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| user_err("image.writeFailed", json!({ "error": e.to_string() })))?;
+    fs::rename(&tmp, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        user_err("image.replaceFailed", json!({ "error": e.to_string() }))
+    })?;
+    write_cover_meta(app, mod_id, source_url);
+    Ok(final_path.display().to_string())
+}
+
+/// FNV-1a 64 位非加密哈希（纯 std，无新依赖），十六进制 16 位。
+/// 同一 URL 稳定得到同一 key；URL 变化即换 key，不会错误复用旧图片。
+fn gallery_hash(url: &str) -> String {
+    const FNV_OFFSET: u64 = 14695981039346656037;
+    const FNV_PRIME: u64 = 1099511628211;
+    let mut hash: u64 = FNV_OFFSET;
+    for b in url.trim().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Gallery 图片缓存路径：`<modId>_<url hash>.jpg`。
+/// 与封面 `<modId>.jpg` 同目录但文件名不冲突；同一 Mod 的多张图片按 URL hash 区分，互不覆盖。
+pub fn gallery_file(app: &tauri::AppHandle, mod_id: i64, url: &str) -> Result<PathBuf, String> {
+    Ok(dir_for(app)?.join(format!("{}_{}.jpg", mod_id, gallery_hash(url))))
+}
+
+/// 本地是否已有这张 Gallery 图片；头部魔数无效（0 字节 / HTML 错误页 / 半截文件）按 miss 并清除坏缓存。
+pub fn local_gallery(app: &tauri::AppHandle, mod_id: i64, url: &str) -> Option<String> {
+    let path = gallery_file(app, mod_id, url).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    let head = read_header(&path)?;
+    if !looks_valid_image(&head) {
+        let _ = fs::remove_file(&path);
+        log::warn!(target: "image-cache", "Gallery 缓存损坏，按 miss 清除 modId={} url={}", mod_id, url);
+        return None;
+    }
+    touch(&path);
+    Some(path.display().to_string())
+}
+
+/// 写入一张 Gallery 图片（原子替换，与封面缓存同一套临时文件 + rename 机制）。
+pub fn store_gallery(app: &tauri::AppHandle, mod_id: i64, url: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err(user_err("image.empty", json!({})));
+    }
+    let dir = dir_for(app)?;
+    fs::create_dir_all(&dir).map_err(|e| user_err("image.createDirFailed", json!({ "error": e.to_string() })))?;
+    let hash = gallery_hash(url);
+    let final_path = dir.join(format!("{mod_id}_{hash}.jpg"));
+    let tmp = dir.join(format!("{mod_id}_{hash}.jpg.tmp"));
     fs::write(&tmp, bytes).map_err(|e| user_err("image.writeFailed", json!({ "error": e.to_string() })))?;
     fs::rename(&tmp, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -271,7 +405,7 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
         let finished = finished.clone();
         let failed = failed.clone();
         handles.push(std::thread::spawn(move || {
-            let Ok(client) = crate::client(&app) else {
+            let Ok(client) = crate::client(&app, true) else {
                 // 未登录 / 网络配置无效：整批放弃，下次进在线页会重试；登记失败便于前端诊断
                 if let Ok(mut list) = failed.lock() {
                     for task in queue.lock().map_err(|p| p.into_inner()).unwrap().iter() {
@@ -294,23 +428,27 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
                     guard.pop()
                 };
                 let Some(task) = next else { break };
-                let exists = local_for(&app, task.mod_id).is_some();
+                let cached = local_for(&app, task.mod_id);
+                let exists = cached.is_some();
+                let cached_url = cached.as_ref().and_then(|(_, u)| u.clone());
+                let url_matches = cached_url.as_deref() == Some(task.url.as_str());
                 log::info!(
                     target: "image-cache",
-                    "封面下载开始 modId={} force={} exists={} url={}",
-                    task.mod_id, task.force, exists, task.url
+                    "封面下载开始 modId={} force={} exists={} url={} cachedUrl={:?}",
+                    task.mod_id, task.force, exists, task.url, cached_url
                 );
                 // 手动强制刷新：先删除既有（可能损坏的）本地缓存，再重新下载；
-                // 普通批量下载文件存在即跳过，行为不变。
+                // 普通批量下载：旧缓存无边车元数据（legacy）或记录的 URL 与当前一致才跳过；
+                // URL 已变化时按 miss 重新下载，旧文件保留到新图原子替换成功后才覆盖。
                 if task.force && exists {
                     let removed = remove_for(&app, task.mod_id);
                     log::info!(target: "image-cache", "强制刷新删除旧缓存 modId={} removed={}", task.mod_id, removed);
-                } else if exists {
+                } else if exists && (cached_url.is_none() || url_matches) {
                     log::info!(target: "image-cache", "封面缓存命中，跳过下载 modId={}", task.mod_id);
                     continue;
                 }
                 match client.fetch_bytes(&task.url, MAX_IMAGE_BYTES) {
-                    Ok(bytes) => match store_bytes(&app, task.mod_id, &bytes) {
+                    Ok(bytes) => match store_bytes(&app, task.mod_id, &bytes, &task.url) {
                         Ok(path) => {
                             log::info!(
                                 target: "image-cache",
@@ -318,7 +456,7 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
                                 task.mod_id, bytes.len(), path
                             );
                             if let Ok(mut list) = finished.lock() {
-                                list.push(LocalImage { mod_id: task.mod_id, path });
+                                list.push(LocalImage { mod_id: task.mod_id, path, url: Some(task.url.clone()) });
                             }
                         }
                         Err(e) => {
@@ -373,6 +511,143 @@ pub fn download_batch(app: tauri::AppHandle, tasks: Vec<FetchTask>) {
     }
 }
 
+/// 后台批量补齐 Gallery 图集图片。
+///
+/// 复用封面缓存的目录、LRU 容量上限、单张体积上限、3 个后台 worker 与原子写入：
+/// - 按 `(mod_id, url)` 去重，同一 URL 不重复排队 / 重复缓存；
+/// - 本地命中（魔数有效）直接跳过下载；损坏缓存按 miss 清除后重建；
+/// - 下载失败不阻塞 UI，也不影响已命中的本地图片；完成 / 失败分别发独立事件；
+/// - 不生成独立缩略图，主图与缩略图栏引用同一份原图。
+pub fn download_gallery_batch(app: tauri::AppHandle, tasks: Vec<GalleryImageTask>) {
+    use tauri::Emitter;
+
+    if tasks.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let tasks: Vec<GalleryImageTask> = tasks
+        .into_iter()
+        .filter(|task| seen.insert((task.mod_id, task.url.clone())))
+        .collect();
+    let queue = Arc::new(Mutex::new(tasks));
+    let finished: Arc<Mutex<Vec<GalleryImageHit>>> = Arc::new(Mutex::new(Vec::new()));
+    let failed: Arc<Mutex<Vec<GalleryImageFailed>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut handles = Vec::new();
+    for _ in 0..WORKERS {
+        let app = app.clone();
+        let queue = queue.clone();
+        let finished = finished.clone();
+        let failed = failed.clone();
+        handles.push(std::thread::spawn(move || {
+            let Ok(client) = crate::client(&app, true) else {
+                if let Ok(mut list) = failed.lock() {
+                    for task in queue.lock().map_err(|p| p.into_inner()).unwrap().iter() {
+                        list.push(GalleryImageFailed {
+                            mod_id: task.mod_id,
+                            url: task.url.clone(),
+                            kind: "client".to_string(),
+                            message: "client unavailable".to_string(),
+                            status: None,
+                        });
+                    }
+                }
+                return;
+            };
+            loop {
+                let next = {
+                    let mut guard = match queue.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.pop()
+                };
+                let Some(task) = next else { break };
+                let exists = local_gallery(&app, task.mod_id, &task.url).is_some();
+                log::info!(
+                    target: "image-cache",
+                    "Gallery 图片下载开始 modId={} force={} exists={} url={}",
+                    task.mod_id, task.force, exists, task.url
+                );
+                if task.force && exists {
+                    let path = gallery_file(&app, task.mod_id, &task.url).ok();
+                    if let Some(p) = path {
+                        let _ = fs::remove_file(p);
+                    }
+                } else if exists {
+                    log::info!(target: "image-cache", "Gallery 缓存命中，跳过下载 modId={} url={}", task.mod_id, task.url);
+                    continue;
+                }
+                match client.fetch_bytes(&task.url, MAX_IMAGE_BYTES) {
+                    Ok(bytes) => match store_gallery(&app, task.mod_id, &task.url, &bytes) {
+                        Ok(path) => {
+                            log::info!(
+                                target: "image-cache",
+                                "Gallery 图片下载成功 modId={} 响应大小={} 写入={}",
+                                task.mod_id, bytes.len(), path
+                            );
+                            if let Ok(mut list) = finished.lock() {
+                                list.push(GalleryImageHit {
+                                    mod_id: task.mod_id,
+                                    url: task.url.clone(),
+                                    path,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(target: "image-cache", "Gallery 图片写入失败 modId={} url={}：{e}", task.mod_id, task.url);
+                            if let Ok(mut list) = failed.lock() {
+                                list.push(GalleryImageFailed {
+                                    mod_id: task.mod_id,
+                                    url: task.url.clone(),
+                                    kind: "store".to_string(),
+                                    message: e,
+                                    status: None,
+                                });
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        log::info!(
+                            target: "image-cache",
+                            "Gallery 图片下载失败 modId={} kind={} status={:?} message={}",
+                            task.mod_id, e.kind, e.status, e.message
+                        );
+                        if let Ok(mut list) = failed.lock() {
+                            list.push(GalleryImageFailed {
+                                mod_id: task.mod_id,
+                                url: task.url.clone(),
+                                kind: e.kind,
+                                message: e.message,
+                                status: e.status,
+                            });
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+
+    let done = Arc::try_unwrap(finished)
+        .map(|mutex| mutex.into_inner().unwrap_or_default())
+        .unwrap_or_default();
+    let failed_list = Arc::try_unwrap(failed)
+        .map(|mutex| mutex.into_inner().unwrap_or_default())
+        .unwrap_or_default();
+    evict(&app);
+    if !done.is_empty() {
+        log::info!(target: "image-cache", "本次新增 Gallery 图片 {} 张", done.len());
+        let _ = app.emit("online://gallery-images-ready", &done);
+    }
+    if !failed_list.is_empty() {
+        log::info!(target: "image-cache", "本次 Gallery 图片下载失败 {} 张", failed_list.len());
+        let _ = app.emit("online://gallery-images-failed", &failed_list);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::FetchTask;
@@ -418,5 +693,21 @@ mod tests {
         assert!(!super::looks_valid_image(b""));
         assert!(!super::looks_valid_image(b"<html>"));
         assert!(super::looks_valid_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]));
+    }
+
+    #[test]
+    fn gallery_hash_is_stable_and_url_sensitive() {
+        let url_a = "https://cdn.ageofempires.com/aoe-mods/2/311654/a.jpg";
+        let url_b = "https://cdn.ageofempires.com/aoe-mods/2/311654/b.jpg";
+        // 同一 URL 多次哈希一致
+        assert_eq!(super::gallery_hash(url_a), super::gallery_hash(url_a));
+        // 不同 URL 哈希不同，不会互相覆盖
+        assert_ne!(super::gallery_hash(url_a), super::gallery_hash(url_b));
+        // URL 变化后旧 key 不复用
+        let url_a_new = "https://cdn.ageofempires.com/aoe-mods/2/311654/a-v2.jpg";
+        assert_ne!(super::gallery_hash(url_a), super::gallery_hash(url_a_new));
+        // 哈希为 16 位小写十六进制
+        assert!(super::gallery_hash(url_a).chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(super::gallery_hash(url_a).len(), 16);
     }
 }

@@ -78,6 +78,10 @@ export function plainText(html: string): string {
 export function useOnlineDetail(deps: {
   selection: OnlineSelection;
   showToast: (text: string, kind?: "ok" | "error") => void;
+  /** 详情刷新成功回调：页面装配层据此把新封面候选同步回在线列表与封面缓存评估 */
+  onDetailRefreshed?: (modId: number, value: Record<string, unknown>) => void;
+  /** 任意来源（索引 / 缓存 / 网络）详情解析成功后的回调：用于把有效封面同步回列表与收藏 */
+  onDetailResolved?: (modId: number, value: Record<string, unknown>) => void;
 }) {
   const { t } = useI18n();
   const { selection } = deps;
@@ -193,6 +197,7 @@ export function useOnlineDetail(deps: {
       if (selection.selectedId.value === id) {
         detail.value = value;
         detailErrorRaw.value = null;
+        deps.onDetailResolved?.(id, value);
       }
     } catch (e) {
       if (selection.selectedId.value === id) {
@@ -232,6 +237,7 @@ export function useOnlineDetail(deps: {
       detail.value = value;
       detailErrorRaw.value = null;
       detailUncached.value = false;
+      deps.onDetailRefreshed?.(id, value);
       deps.showToast(t("detail.infoRefreshed"), "ok");
     } catch (e) {
       // 失败保留已显示内容，只给提示；网络类失败顺带点亮全局断网标志

@@ -1674,40 +1674,8 @@ html[data-back-to-top="off"] .back-to-top {
   position: relative;
 }
 
-.cover-hover {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  gap: 6px;
-  border-radius: 3px;
-  background: rgba(var(--scrim-rgb), 0.52);
-  color: var(--text-inverse);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease-out;
-}
-
-.cover-frame:hover .cover-hover,
-.cover-frame:focus-within .cover-hover {
-  opacity: 1;
-}
-
-.cover-hover svg {
-  width: 22px;
-  height: 22px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-}
-
-.cover-hover span {
-  font-size: calc(11px * var(--global-scale));
-  letter-spacing: calc(0.3px * var(--ui-tracking));
-  text-shadow: 0 1px 2px rgba(var(--shadow-rgb), 0.8);
-}
+/* 「点击预览」覆盖层已由 OnlineImageGallery 组件 scoped 样式持有，仅主图 hover 显现；
+   不再保留全局按 .cover-frame:hover / :focus-within 触发的规则，避免缩略图区悬停误显。 */
 
 .cover-reload-btn {
   position: absolute;

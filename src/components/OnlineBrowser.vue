@@ -12,9 +12,9 @@ import type { ContextMenuItem } from "./common/contextMenuTypes";
 import OnlineSidebar from "./online/OnlineSidebar.vue";
 import OnlineDetailPanel from "./online/OnlineDetailPanel.vue";
 import { onIndexProgress } from "../online/service";
-import { openModWebpage } from "../online/service";
+import { openModWebsite, indexGalleryCounts } from "../online/service";
 import { activeTaskOfMod, enqueueDownload, onTaskSettled, type DownloadTask } from "../online/downloadQueue";
-import { fetchImages, onImagesReady, onImagesFailed, syncCoverToInstall, assetUrl, type FailedImage } from "../online/images";import {
+import { fetchImages, onImagesReady, onImagesFailed, syncCoverToInstall, assetUrl, onGalleryImagesReady, onGalleryImagesFailed, type FailedImage } from "../online/images";import {
   hasTranslatableText,
   isDescriptionLoaded,
   currentTargetLanguageName,
@@ -48,11 +48,13 @@ import { rememberOnlineMeta } from "../favoriteMeta";
 import { useToast } from "../composables/useToast";
 import { useContextMenu } from "../composables/useContextMenu";
 import { useOnlineThumbs } from "../composables/online/useOnlineThumbs";
+import { useGalleryImageSources } from "../composables/online/useGalleryImageSources";
 import { useOnlineSelection } from "../composables/online/useOnlineSelection";
 import { useInstalledIndex } from "../composables/online/useInstalledIndex";
 import { PAGE_SIZE, useOnlineList } from "../composables/online/useOnlineList";
 import { useOnlineDetail } from "../composables/online/useOnlineDetail";
 import { useOnlineFavorite } from "../composables/online/useOnlineFavorite";
+import { useFavorites } from "../favorites/useFavorites";
 import { useOnlineInstall } from "../composables/online/useOnlineInstall";
 import { buildOnlineMenuItems, resolveMenuDescription } from "../composables/online/useOnlineModMenu";
 import { useOnlineSession } from "../composables/online/useOnlineSession";
@@ -61,7 +63,7 @@ import { useLocalSearch } from "../composables/online/useLocalSearch";
 import { ONLINE_SIZE_SORT, sortOnlineModsBySize } from "../composables/online/sortOnlineMods";
 import { hydrateOnlineModSizes } from "../composables/online/onlineSizeSortSetting";
 import { getSettings, openExternalUrl, refreshLocalCover, revealModFolder } from "../api";
-import { buildCoverPlan, localCoverPaths } from "../online/modSource";
+import { buildCoverPlan, localCoverPaths, detailCoverCandidates, detailTopCoverUrl, normalizeGalleryImages } from "../online/modSource";
 
 /**
  * 在线页入口：只做**组件协调 + 状态连接 + 生命周期**。
@@ -94,6 +96,8 @@ const { toast, showToast } = useToast({ errorMs: 3200 });
 // ---------------- 组合各业务层 ----------------
 
 const thumbs = useOnlineThumbs();
+/** Gallery 图集图片本地缓存解析层（在线 / 本地 / 收藏共用同一机制） */
+const gallerySources = useGalleryImageSources();
 const selection = useOnlineSelection();
 const installed = useInstalledIndex();
 
@@ -116,7 +120,13 @@ const list = useOnlineList({
   clearLocalSearch: () => localSearch.clearLocalSearch(),
 });
 
-const detail = useOnlineDetail({ selection, showToast });
+const favorites = useFavorites();
+const detail = useOnlineDetail({
+  selection,
+  showToast,
+  onDetailRefreshed: handleDetailRefreshed,
+  onDetailResolved: syncDetailCover,
+});
 const favorite = useOnlineFavorite({ selection, showToast });
 const install = useOnlineInstall({
   selection,
@@ -518,8 +528,9 @@ async function openMenuWebpage(mod: OnlineMod): Promise<void> {
   if (mod.modId <= 0 || webOpeningId.value !== null) return;
   webOpeningId.value = mod.modId;
   try {
-    const url = await openModWebpage(mod.modId);
-    showToast(t("online.openedBrowser", { url }));
+    const result = await openModWebsite(mod.modId);
+    const toastKey = result.mode === "browser" ? "online.openedBrowser" : "online.openedInApp";
+    showToast(t(toastKey, { url: result.url }));
   } catch (e) {
     showToast(t("online.openFailed", { msg: normalizeBackendError(e) }), "error");
   } finally {
@@ -687,6 +698,38 @@ const visibleItems = computed<OnlineMod[]>(() => {
   return sortOnlineModsBySize(sizedBase, order.value);
 });
 
+/** 批量索引回填的图集数量（modId → 有效图集数）；未命中 / 无元数据缺省按 0，不猜成多图 */
+const galleryCountByModId = ref<Map<number, number>>(new Map());
+
+function galleryCountOf(modId: number): number {
+  return galleryCountByModId.value.get(modId) ?? 0;
+}
+
+async function hydrateGalleryCounts(items: OnlineMod[]): Promise<void> {
+  const ids = [...new Set(items.map((m) => m.modId).filter((id) => id > 0))];
+  const missing = ids.filter((id) => !galleryCountByModId.value.has(id));
+  if (!missing.length) return;
+  try {
+    const counts = await indexGalleryCounts(missing);
+    const next = new Map(galleryCountByModId.value);
+    for (const id of missing) {
+      const rawCount = Number(counts[id]);
+      next.set(id, Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : 0);
+    }
+    galleryCountByModId.value = next;
+  } catch {
+    // 索引暂未覆盖：不显标志，不打断列表加载
+  }
+}
+
+watch(
+  visibleItems,
+  (items) => {
+    void hydrateGalleryCounts(items);
+  },
+  { immediate: true },
+);
+
 const heading = computed(() => {
   if (localMode.value) return t("online.localSearchHeading", { q: localTerm.value });
   if (onlySubscribed.value) return t("online.headingSubscribed");
@@ -715,6 +758,29 @@ const translateNote = computed(() => {
 
 /** 详情面板：封面（按来源分流后的首候选：本地来源只给本机文件） */
 const selectedThumb = computed(() => thumbFor(selected.value));
+
+/** 详情面板：全部封面候选（既有缓存/官网 URL 在前，Detail 备用字段在后，去重保序） */
+const selectedCoverCandidates = computed<string[]>(() => {
+  const mod = selected.value;
+  if (!mod) return [];
+  const merged = [...candidatesFor(mod), ...detailCoverCandidates(detailRaw.value, mod.modId)];
+  return [...new Set(merged)];
+});
+
+/** 详情面板：图集全量图片（归一化层按 API 数量分流：单图用 Cover，多图只留 API 图集） */
+const selectedGalleryImages = computed<string[]>(() => {
+  const mod = selected.value;
+  if (!mod) return [];
+  return normalizeGalleryImages(detailRaw.value, mod.modId, selectedThumb.value);
+});
+
+/** 图集图片 url → 解析地址（本地 asset 优先，未命中保留远程）；供 Gallery 按 url 反查 */
+const selectedGallerySourceMap = computed<Record<string, string | null>>(() =>
+  gallerySources.sourceMap(),
+);
+
+/** 已完成本地缓存查询的 url（未查完先不绑远程，避免已缓存图片仍先打 CDN） */
+const selectedGalleryChecked = computed<string[]>(() => gallerySources.checkedUrls());
 
 const selectedCoverMode = computed<"online" | "local">(() => {
   const mod = selected.value;
@@ -746,12 +812,16 @@ function coverPlanOf(mod: OnlineMod | null) {
   // 只有「收藏标记为本地来源」且安装目录仍在时才按本地分流；
   // 普通搜索列表（未标记）与刚卸载后的条目继续沿用在线封面，避免扩大影响面。
   const useLocal = mod.origin === "local" && !!entry;
+  // 当前选中模组已有详情回包时，把详情封面备用候选接进封面链：首选索引封面 404 后依次回退。
+  const detailFallbacks =
+    mod.modId === selected.value?.modId ? detailCoverCandidates(detailRaw.value, mod.modId) : [];
   return buildCoverPlan({
     origin: useLocal ? "local" : "online",
     localPaths: useLocal && entry ? localCoverPaths(modRoot.value, entry.kind, entry.folderName) : [],
     cachedUrl: thumbs.localThumbs[mod.modId] ?? null,
     // 本地缓存查询完成前，绝不把官网 URL 交给 <img>：否则已缓存封面会先发起网络加载。
     remoteUrl: thumbs.isChecked(mod.modId) ? mod.thumbnail : null,
+    remoteUrls: detailFallbacks,
     toAssetUrl: assetUrl,
   });
 }
@@ -768,6 +838,8 @@ function candidatesFor(mod: OnlineMod): string[] {
 
 /** 当前手动「重新加载封面」的 Mod（用于把后台下载失败回执对应到本次重试） */
 const retryCoverModId = ref<number | null>(null);
+/** 后台封面下载失败回执计数：递增通知详情面板结束下载中阶段，避免转圈卡死 */
+const coverFailTick = ref(0);
 
 /**
  * 详情封面重试：移除本地缓存映射以回退官网缩略图 URL，再走现有后台下载链路强制重下。
@@ -817,6 +889,7 @@ function handleImagesFailed(images: FailedImage[]): void {
   for (const item of images) {
     if (retryCoverModId.value === item.modId) {
       retryCoverModId.value = null;
+      coverFailTick.value += 1;
       showToast(t("detail.coverDownloadFailed"), "error");
     }
   }
@@ -852,6 +925,33 @@ function selectMod(mod: OnlineMod): void {
   void detail.loadDetail(mod);
 }
 
+/**
+ * 详情（索引 / 缓存 / 网络任一来源）成功解析后：从可信详情提取顶层封面候选，
+ * 登记为封面缓存复用的可信来源，同步回在线列表与收藏；封面缺失或 URL 无效时
+ * 不覆盖已有有效封面。缓存 URL 失配时走既有封面下载流程，下载落地后由 images-ready 回填。
+ */
+function syncDetailCover(modId: number, value: Record<string, unknown>): void {
+  const top = detailTopCoverUrl(value, modId);
+  const fallback = detailCoverCandidates(value, modId)[0] ?? null;
+  const detailUrl = top ?? fallback;
+  thumbs.setDetailCover(modId, detailUrl);
+  if (detailUrl) {
+    list.patchMod(modId, { thumbnail: detailUrl });
+  }
+  if (isFavorite(modId)) {
+    favorites.applyDetail(modId, value);
+  }
+  const updated = items.value.find((m) => m.modId === modId) ?? selected.value;
+  if (!updated) return;
+  thumbs.forgetRequested(modId);
+  void thumbs.syncImages([updated]);
+}
+
+/** 手动刷新详情成功回调：与普通详情加载走同一套封面同步链路 */
+function handleDetailRefreshed(modId: number, value: Record<string, unknown>): void {
+  syncDetailCover(modId, value);
+}
+
 /** 详情面板「刷新 Mod 信息」：强制重取当前选中模组的官方详情（不动封面与列表） */
 function onRefreshInfo(): void {
   void detail.refreshDetail();
@@ -875,6 +975,8 @@ defineExpose({ refresh: manualRefresh, loading });
 let unlisten: (() => void) | null = null;
 let unlistenImages: (() => void) | null = null;
 let unlistenImagesFailed: (() => void) | null = null;
+let unlistenGalleryImages: (() => void) | null = null;
+let unlistenGalleryImagesFailed: (() => void) | null = null;
 let unlistenIndex: (() => void) | null = null;
 let observer: IntersectionObserver | null = null;
 let scrollHandler: (() => void) | null = null;
@@ -997,6 +1099,19 @@ watch(translationLangEpoch, () => {
   if (localMode.value && localTerm.value) void localSearch.runLocalSearch(localTerm.value);
 });
 
+/** 选中模组 / 图集 URL 变化 → 批量解析本地缓存：命中回填 asset，未命中保留远程并后台补缓存 */
+watch(
+  () => [selected.value?.modId ?? null, selectedGalleryImages.value] as const,
+  ([modId, images]) => {
+    if (modId == null) return;
+    const mod = selected.value;
+    // 单图场景的封面 asset 随封面解析层提供；多图场景 Cover 不进 Gallery。
+    void gallerySources.sync(modId, images, {
+      asset: mod ? (thumbs.localThumbs[mod.modId] ?? null) : null,
+    });
+  },
+);
+
 /**
  * 队列任务落地（成功 / 失败 / 取消）：同步在线列表的本机状态 + 刷新本地索引 + 轻提示。
  * 下载本身在 `online/downloadQueue.ts` 里执行，本组件只负责展示层的后续刷新。
@@ -1033,11 +1148,17 @@ async function boot(): Promise<void> {
   // 本次手动重试成功落地后清掉重试标记。
   unlistenImages = await onImagesReady((images) => {
     thumbs.applyImages(images);
+    // 封面后台落地后，单图 Gallery 回填同一份封面 asset；多图场景无封面绑定条目，忽略
     for (const item of images) {
+      gallerySources.applyCoverReady(assetUrl(item.path));
       if (retryCoverModId.value === item.modId) retryCoverModId.value = null;
     }
   });
   unlistenImagesFailed = await onImagesFailed(handleImagesFailed);
+
+  // Gallery 图集图片后台落地 / 失败回执：回填本地 asset URL，失败释放去重标记允许重试
+  unlistenGalleryImages = await onGalleryImagesReady((hits) => gallerySources.applyReady(hits));
+  unlistenGalleryImagesFailed = await onGalleryImagesFailed((failed) => gallerySources.markFailed(failed));
 
   // ② 静默校验登录态：App.vue 启动时已发起，这里复用同一个 Promise（并发去重）
   const online = await ensureSession();
@@ -1080,6 +1201,8 @@ onUnmounted(() => {
   if (unlisten) unlisten();
   if (unlistenImages) unlistenImages();
   if (unlistenImagesFailed) unlistenImagesFailed();
+  if (unlistenGalleryImages) unlistenGalleryImages();
+  if (unlistenGalleryImagesFailed) unlistenGalleryImagesFailed();
   if (unlistenIndex) unlistenIndex();
 });
 </script>
@@ -1315,6 +1438,7 @@ onUnmounted(() => {
             :candidates="candidatesFor(mod)"
             :active="selected?.modId === mod.modId"
             :installed="installedEntryOf(mod.modId) !== null"
+            :gallery-count="galleryCountOf(mod.modId)"
             @select="selectMod"
             @context-menu="onCardContextMenu"
           />
@@ -1348,6 +1472,11 @@ onUnmounted(() => {
       <OnlineDetailPanel
         :mod="selected"
         :thumb="selectedThumb"
+        :candidates="selectedCoverCandidates"
+        :images="selectedGalleryImages"
+        :source-map="selectedGallerySourceMap"
+        :checked-urls="selectedGalleryChecked"
+        :cover-fail-tick="coverFailTick"
         :cover-mode="selectedCoverMode"
         :title="headerTitle"
         :subtitle="titleSub"

@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 const props = defineProps<{
   url: string;
+  /**
+   * 可切换的大图地址列表（与详情 Gallery 最终顺序一致）；不传或为空时退化为单图模式，不显示箭头。
+   * 列表条目由父级按 Gallery 同一套缓存解析口径给出，预览层不再另建图片数组。
+   */
+  images?: string[] | null;
+  /** 打开时对齐的起始下标（与 `url` 对应的当前图）；缺省按 `url` 在列表中的位置推断 */
+  startIndex?: number;
 }>();
 
 const emit = defineEmits<{
@@ -15,6 +22,89 @@ const { t } = useI18n();
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 5;
 const ZOOM_STEP = 0.16;
+
+/** 可浏览大图列表：过滤空值；无列表时退回单图 `url` */
+const list = computed<string[]>(() => {
+  const srcs = (props.images ?? []).filter((u): u is string => !!u && !!u.trim());
+  return srcs.length > 0 ? srcs : [props.url];
+});
+
+const hasMany = computed(() => list.value.length > 1);
+
+const initialIndex = (): number => {
+  const start = props.startIndex ?? list.value.indexOf(props.url);
+  return Number.isFinite(start) && start >= 0 && start < list.value.length ? start : 0;
+};
+
+const current = ref(initialIndex());
+const currentUrl = computed(() => list.value[current.value] ?? props.url);
+
+watch(list, () => {
+  current.value = Math.max(0, Math.min(current.value, list.value.length - 1));
+});
+
+/** 导航显隐：鼠标移动时显示，闲置约 1.6s 渐隐；只改透明度，不改命中区尺寸 / 位置 */
+const navVisible = ref(true);
+/** 指针悬停在导航区：悬停期间不参与渐隐，避免操作中途闪烁 */
+const navHover = ref(false);
+/** 指针按下始于导航区：阻止松开落到背景时被误判为背景点击而关闭 */
+const navArmed = ref(false);
+let navTimer: number | null = null;
+const NAV_FADE_MS = 1600;
+
+function clearNavTimer(): void {
+  if (navTimer !== null) {
+    window.clearTimeout(navTimer);
+    navTimer = null;
+  }
+}
+
+function scheduleNavFade(): void {
+  clearNavTimer();
+  navTimer = window.setTimeout(() => {
+    if (navHover.value || navArmed.value) {
+      scheduleNavFade();
+      return;
+    }
+    navVisible.value = false;
+  }, NAV_FADE_MS);
+}
+
+function showNav(): void {
+  navVisible.value = true;
+  scheduleNavFade();
+}
+
+function onNavEnter(): void {
+  navHover.value = true;
+  navVisible.value = true;
+  clearNavTimer();
+}
+
+function onNavLeave(): void {
+  navHover.value = false;
+  scheduleNavFade();
+}
+
+function onNavPointerDown(): void {
+  navArmed.value = true;
+  navVisible.value = true;
+  clearNavTimer();
+}
+
+function onNavPointerUp(): void {
+  navArmed.value = false;
+  scheduleNavFade();
+}
+
+/** 背景点击关闭：若本次按下始于导航区，消化这次点击并不关闭 */
+function onBackdropClick(): void {
+  if (navArmed.value) {
+    navArmed.value = false;
+    return;
+  }
+  closePreview();
+}
 
 const zoom = ref(1);
 const panX = ref(0);
@@ -31,10 +121,38 @@ function closePreview(): void {
   emit("close");
 }
 
+/** 切换图片时复位缩放与拖动偏移，避免上一张的平移 / 缩放带到下一张 */
+function resetView(): void {
+  zoom.value = 1;
+  panX.value = 0;
+  panY.value = 0;
+  dragging.value = false;
+  dragStart = null;
+}
+
+/** 循环前后切换；单图模式不响应 */
+function step(delta: number): void {
+  if (!hasMany.value) return;
+  const total = list.value.length;
+  current.value = (current.value + delta + total) % total;
+  resetView();
+}
+
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape") return;
-  event.preventDefault();
-  closePreview();
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closePreview();
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    step(-1);
+    return;
+  }
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    step(1);
+  }
 }
 
 function clampZoom(value: number): number {
@@ -82,6 +200,7 @@ onMounted(() => {
   window.addEventListener("pointermove", moveDrag);
   window.addEventListener("pointerup", endDrag);
   window.addEventListener("pointercancel", endDrag);
+  scheduleNavFade();
 });
 
 onBeforeUnmount(() => {
@@ -89,6 +208,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("pointermove", moveDrag);
   window.removeEventListener("pointerup", endDrag);
   window.removeEventListener("pointercancel", endDrag);
+  clearNavTimer();
 });
 </script>
 
@@ -99,7 +219,8 @@ onBeforeUnmount(() => {
     aria-modal="true"
     :aria-label="t('detail.imagePreviewOpen')"
     @wheel.prevent="zoomAtCenter"
-    @click.self="closePreview"
+    @mousemove="showNav"
+    @click.self="onBackdropClick"
   >
     <button
       type="button"
@@ -113,7 +234,7 @@ onBeforeUnmount(() => {
     <img
       class="image-preview-image"
       :class="{ 'is-dragging': dragging }"
-      :src="props.url"
+      :src="currentUrl"
       :aria-label="t('detail.imagePreviewOpen')"
       :style="imageStyle"
       draggable="false"
@@ -121,6 +242,46 @@ onBeforeUnmount(() => {
       @dragstart.prevent
       @click.stop
     />
+
+    <!-- 多图左右切换：整条竖向命中区，垂直居中；点击不触发背景关闭 -->
+    <button
+      v-if="hasMany"
+      type="button"
+      class="preview-arrow preview-arrow-left"
+      :class="{ 'is-hidden': !navVisible }"
+      :aria-label="t('index.galleryPrev')"
+      :title="t('index.galleryPrev')"
+      @mouseenter="onNavEnter"
+      @mouseleave="onNavLeave"
+      @pointerdown.stop="onNavPointerDown"
+      @pointerup.stop="onNavPointerUp"
+      @pointercancel.stop="onNavPointerUp"
+      @click.stop="step(-1)"
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m14.5 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+    <button
+      v-if="hasMany"
+      type="button"
+      class="preview-arrow preview-arrow-right"
+      :class="{ 'is-hidden': !navVisible }"
+      :aria-label="t('index.galleryNext')"
+      :title="t('index.galleryNext')"
+      @mouseenter="onNavEnter"
+      @mouseleave="onNavLeave"
+      @pointerdown.stop="onNavPointerDown"
+      @pointerup.stop="onNavPointerUp"
+      @pointercancel.stop="onNavPointerUp"
+      @click.stop="step(1)"
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m9.5 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <p v-if="hasMany" class="preview-count">{{ t("index.galleryCount", { current: current + 1, total: list.length }) }}</p>
 
     <p class="image-preview-hint">{{ t("detail.imagePreviewHint") }}</p>
   </div>
@@ -168,5 +329,77 @@ onBeforeUnmount(() => {
   font-size: calc(11px * var(--global-scale));
   letter-spacing: calc(0.3px * var(--ui-tracking));
   white-space: nowrap;
+}
+
+/* 大图左右箭头：整条竖向命中区（贴边 80px 宽、上下贯通），图标 grid 居中。
+   命中区尺寸 / 位置固定：不使用 transform、不随 hover / active 改变宽高或 padding；
+   按压位移由全局 button:active 规则带来，这里在本组件内显式压平。 */
+.preview-arrow,
+.preview-arrow:hover,
+.preview-arrow:active,
+.preview-arrow:focus-visible {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 80px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+  cursor: pointer;
+  opacity: 1;
+  transition: opacity 0.25s ease-out;
+}
+
+.preview-arrow-left {
+  left: 0;
+}
+
+.preview-arrow-right {
+  right: 0;
+}
+
+.preview-arrow:hover,
+.preview-arrow:focus-visible {
+  background: rgba(var(--scrim-rgb), 0.35);
+}
+
+/* 渐隐只改透明度，命中区仍保留，不因隐藏产生布局 / 位置变化 */
+.preview-arrow.is-hidden {
+  opacity: 0;
+}
+
+.preview-arrow svg {
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  /* 箭头图标固定白色；hover / focus 不改变箭头颜色，仅命中区遮罩变化 */
+  color: #ffffff;
+}
+
+.preview-count {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 2px 10px;
+  border-radius: 3px;
+  background: rgba(var(--scrim-rgb), 0.55);
+  color: var(--text-inverse);
+  font-size: calc(11px * var(--global-scale));
+  letter-spacing: calc(0.3px * var(--ui-tracking));
+  white-space: nowrap;
+  pointer-events: none;
 }
 </style>

@@ -26,6 +26,8 @@ const props = defineProps<{
   selected?: boolean;
   /** v0.7：该模组正在更新中（禁用复选框和更新按钮） */
   updating?: boolean;
+  /** 页面装配层按 workshopId 批量回填的图集数量；缺省回落到 onlineInfo.galleryCount */
+  galleryCount?: number | null;
 }>();
 const emit = defineEmits<{
   (event: "select", mod: ModEntry): void;
@@ -164,6 +166,8 @@ const title = computed(() =>
 /** 有备注名时把原名挂在标题 tooltip 上（卡片正文只显示一个名称，原名数据不丢） */
 const titleHint = computed(() => (custom.value ? props.mod.displayName : null));
 const favorited = computed(() => isFavorite(props.mod.workshopId));
+/** 图集数量：页面回填值优先，回落到收藏快照 onlineInfo.galleryCount；无元数据为 0 */
+const galleryCount = computed(() => props.galleryCount ?? props.mod.onlineInfo?.galleryCount ?? 0);
 
 /** 安装时间：只有 metadata 记录了真实安装时间才显示；旧模组为 null 时不伪造 */
 const installedAtText = computed(() => {
@@ -184,6 +188,7 @@ const installedAtText = computed(() => {
     :author="mod.author"
     :installed="installed"
     :active="active"
+    :gallery-count="galleryCount"
     @click="emit('select', mod)"
     @img-error="onImageError"
     @contextmenu="onContextMenu"

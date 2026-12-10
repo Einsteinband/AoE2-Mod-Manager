@@ -9,7 +9,7 @@
  * 组件内部临时状态（不需要跨页面共享）：`localThumbs` / `requested`。
  */
 import { reactive } from "vue";
-import { assetUrl, fetchImages, localImages, type LocalImage } from "../../online/images";
+import { assetUrl, fetchImages, localImagesDetailed, type LocalImage } from "../../online/images";
 import { isNetworkError } from "../../online/networkError";
 import type { OnlineMod } from "../../online/types";
 
@@ -19,8 +19,12 @@ const IMAGE_BATCH = 60;
 export function useOnlineThumbs() {
   /** 本地封面映射（modId → asset URL），命中就直接读本机 jpg，零网络 */
   const localThumbs = reactive<Record<number, string>>({});
+  /** 本地封面缓存记录的原始 URL（modId → url）；旧缓存无边车元数据时为 null */
+  const localThumbUrls = reactive<Record<number, string | null>>({});
   /** 本次会话已排队下载过的 modId：避免每次重渲染都重复排队 */
   const requested = new Set<number>();
+  /** 已确认有效的详情封面 URL（modId → url）：与列表 thumbnail 并列作为缓存复用可信来源 */
+  const detailCoverUrls = reactive<Record<number, string>>({});
   /**
    * 本地缓存是否已经查过。未查完前不能把官网 URL 交给 <img>：
    * 否则已缓存的封面会先被浏览器发起一次网络请求，本地查询回来后才替换，
@@ -32,18 +36,56 @@ export function useOnlineThumbs() {
     for (const id of ids) localChecked[id] = true;
   }
 
+  /**
+   * 作废某 Mod 的本次会话下载去重标记：封面 URL 刷新 / 切换后允许按新 URL 重新排队。
+   */
+  function forgetRequested(modId: number): void {
+    requested.delete(modId);
+  }
+
+  /** 登记当前详情已确认有效的封面 URL；空值 / 空串表示清除登记 */
+  function setDetailCover(modId: number, url: string | null): void {
+    const text = (url ?? "").trim();
+    if (text) {
+      detailCoverUrls[modId] = text;
+    } else {
+      delete detailCoverUrls[modId];
+    }
+  }
+
   /** 列表变化后同步封面：本地命中直接填，缺失的排队后台下载 */
   async function syncImages(list: OnlineMod[]): Promise<void> {
     if (!list.length) return;
     const ids = list.map((mod) => mod.modId);
     try {
-      const locals = await localImages(ids);
-      for (const [id, url] of Object.entries(locals)) localThumbs[Number(id)] = url;
+      const detailed = await localImagesDetailed(ids);
+      for (const id of ids) {
+        const hit = detailed[id];
+        if (hit) {
+          localThumbs[id] = hit.asset;
+          localThumbUrls[id] = hit.url;
+        }
+      }
     } catch {
       /* 图片缓存不可用时退回官网 URL */
     } finally {
       // 查询成功或失败都算“已查过”，失败时才允许走远程兜底。
       markChecked(ids);
+    }
+    // 缓存 URL 与可信封面来源失配：旧缓存不能冒充新封面，按 miss 清出本地映射后重下。
+    // 可信来源并列两类：列表 thumbnail、已登记有效的详情封面。sidecar URL 命中任一即保留；
+    // 只有两边都对不上、且无法证明旧缓存仍有效时才驱逐。旧缓存无边车元数据（url 为 null）
+    // 时按命中保留，不全部失效重下。
+    for (const mod of list) {
+      const cachedUrl = localThumbUrls[mod.modId];
+      if (!localThumbs[mod.modId] || cachedUrl === null) continue;
+      const listUrl = (mod.thumbnail ?? "").trim();
+      const detailUrl = (detailCoverUrls[mod.modId] ?? "").trim();
+      const trusted = [listUrl, detailUrl].filter(Boolean);
+      if (!trusted.includes(cachedUrl)) {
+        delete localThumbs[mod.modId];
+        delete localThumbUrls[mod.modId];
+      }
     }
     // 本地来源（本机已安装副本）的封面只允许来自磁盘：缺图也不排队官网下载
     const missing = list
@@ -65,6 +107,7 @@ export function useOnlineThumbs() {
   function applyImages(images: LocalImage[]): void {
     for (const item of images) {
       localThumbs[item.modId] = assetUrl(item.path);
+      localThumbUrls[item.modId] = item.url ?? null;
       localChecked[item.modId] = true;
     }
   }
@@ -89,7 +132,7 @@ export function useOnlineThumbs() {
     return mod.thumbnail || null;
   }
 
-  return { localThumbs, syncImages, applyImages, markFailed, isChecked, thumbOf };
+  return { localThumbs, localThumbUrls, detailCoverUrls, syncImages, applyImages, markFailed, forgetRequested, setDetailCover, isChecked, thumbOf };
 }
 
 export type OnlineThumbs = ReturnType<typeof useOnlineThumbs>;

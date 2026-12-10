@@ -49,7 +49,9 @@ use tauri::Emitter;
 use time::{Date, Month, PrimitiveDateTime, Time};
 
 use crate::online::api::{ApiClient, ApiFailure, GAME_AOE2DE};
-use crate::online::models::{pick_str, FindResult, OnlineModSummary};
+use crate::online::models::{
+    detail_gallery_count, detail_top_cover_url, pick_str, FindResult, OnlineModSummary,
+};
 use crate::user_err;
 
 pub const FILE_NAME: &str = "online_index.json";
@@ -3174,6 +3176,38 @@ pub fn detail_for_app(app: &tauri::AppHandle, mod_id: i64) -> Option<Value> {
         .and_then(|item| item.detail.clone())
 }
 
+/// 批量读取索引已补齐详情的图集数量（只读内存，**绝不发网络**）。
+/// 未命中 / 无详情 / 计数为 0 的条目不出现在返回表里；前端缺省按「无元数据」处理，不猜成多图。
+pub fn gallery_counts_for_app(
+    app: &tauri::AppHandle,
+    mod_ids: &[i64],
+) -> std::collections::HashMap<i64, usize> {
+    let mut out = std::collections::HashMap::new();
+    if !is_enabled(app) {
+        return out;
+    }
+    let Ok(guard) = ensure_loaded(app) else {
+        return out;
+    };
+    let Some(mem) = guard.as_ref() else {
+        return out;
+    };
+    for mod_id in mod_ids {
+        if *mod_id <= 0 {
+            continue;
+        }
+        if let Some(item) = mem.store.items.get(&mod_id.to_string()) {
+            if let Some(detail) = &item.detail {
+                let count = detail_gallery_count(detail, *mod_id);
+                if count > 0 {
+                    out.insert(*mod_id, count);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 详情回包写回索引（`online_detail` 成功后调用）。
 /// 只更新**索引里已存在**的条目：不为陌生 modId 凭空插入一条没有 createDate 的骨架。
 pub fn remember_detail(app: &tauri::AppHandle, mod_id: i64, value: &Value) -> bool {
@@ -3187,6 +3221,13 @@ pub fn remember_detail(app: &tauri::AppHandle, mod_id: i64, value: &Value) -> bo
             Some(item) => {
                 // 用户手动打开详情同样顺手补发布时间（与详情补齐同一套规则）
                 fill_create_date_from_detail(item, value);
+                // 详情回包顶层封面候选回填顶层 thumbnail：重启后列表仍能拿到正确候选；
+                // 详情无可用封面时保留索引原有 thumbnail，不用空值覆盖。
+                if let Some(cover) = detail_top_cover_url(value, mod_id) {
+                    if !cover.trim().is_empty() {
+                        item.thumbnail = cover;
+                    }
+                }
                 item.detail = Some(value.clone());
                 item.detail_fetched_at = Some(now_ms());
                 mem.dirty = true;

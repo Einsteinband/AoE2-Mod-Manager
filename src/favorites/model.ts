@@ -13,6 +13,7 @@
 import type { FavoriteMeta } from "../favoriteMeta";
 import type { ModEntry } from "../types";
 import type { OnlineMod } from "../online/types";
+import { galleryImageCount } from "../online/modSource";
 
 /** 官方在线元数据 + 展示字段（收藏卡片与详情的信息来源） */
 export interface FavoriteOnlineSnapshot {
@@ -33,6 +34,8 @@ export interface FavoriteOnlineSnapshot {
   fileCount: number | null;
   /** 官方评分 */
   rating: number | null;
+  /** API 原始图集有效图片数量（≥ 2 显示多图标志）；无元数据时为 0 */
+  galleryCount: number;
 }
 
 function str(value: unknown): string {
@@ -113,6 +116,7 @@ function emptySnapshot(modId: number): FavoriteOnlineSnapshot {
     fileSize: null,
     fileCount: null,
     rating: null,
+    galleryCount: 0,
   };
 }
 
@@ -135,6 +139,8 @@ export function snapshotFromList(mod: OnlineMod): FavoriteOnlineSnapshot {
     fileSize: num(pickRaw(raw, ["modFileSize", "fileSize"])) ?? mod.fileSize ?? null,
     fileCount: num(pickRaw(raw, ["fileCount", "numFiles", "file_count", "modFileCount"])) ?? null,
     rating: mod.rating ?? num(pickRaw(raw, ["currentRating", "rating", "averageRating"])) ?? null,
+    // 列表报文通常不带 imageUrls：优先用批量索引回填的 galleryCount，其次回退 raw 计数；都取不到保持 0
+    galleryCount: mod.galleryCount ?? galleryImageCount(raw, mod.modId),
   };
 }
 
@@ -159,6 +165,7 @@ export function snapshotFromDetail(
   out.fileSize = num(pickRaw(raw, ["modFileSize", "fileSize"]));
   out.fileCount = num(pickRaw(raw, ["fileCount", "numFiles", "file_count", "modFileCount"]));
   out.rating = num(pickRaw(raw, ["currentRating", "rating", "averageRating"]));
+  out.galleryCount = galleryImageCount(raw, modId);
   return out;
 }
 
@@ -181,6 +188,7 @@ export function snapshotFromMeta(meta: FavoriteMeta | null): FavoriteOnlineSnaps
     fileSize: null,
     fileCount: null,
     rating: null,
+    galleryCount: 0,
   };
 }
 
@@ -210,6 +218,8 @@ export function mergeSnapshots(
       fileSize: out.fileSize ?? layer.fileSize,
       fileCount: out.fileCount ?? layer.fileCount,
       rating: out.rating ?? layer.rating,
+      // 图集数量：任一层级取到更大的有效计数（不被后一层 0 覆盖）
+      galleryCount: Math.max(out.galleryCount, layer.galleryCount),
     };
   }
   return out;
@@ -252,6 +262,7 @@ export function buildFavoriteEntry(input: {
     fileCount: online.fileCount,
     rating: online.rating,
     thumbnailUrl: online.thumbnailUrl,
+    galleryCount: online.galleryCount,
   };
   const tags = online.tagNames.length ? [...online.tagNames] : local?.officialTags ?? [];
 

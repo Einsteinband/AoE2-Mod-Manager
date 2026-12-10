@@ -91,6 +91,8 @@ export interface FavoriteOnlineInfo {
   rating?: number | null;
   /** 官方缩略图地址（缺图时据此补图） */
   thumbnailUrl: string | null;
+  /** API 原始图集有效图片数量（≥ 2 显示多图标志）；无元数据时为 null / 0 */
+  galleryCount?: number | null;
 }
 
 export interface ScanReport {

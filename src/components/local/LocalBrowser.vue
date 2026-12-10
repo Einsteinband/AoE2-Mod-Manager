@@ -42,7 +42,7 @@ import {
   translationLangEpoch,
   translationOf,
 } from "../../online/translation";
-import { openModWebsite } from "../../online/service";
+import { openModWebsite, indexGalleryCounts } from "../../online/service";
 import {
   customNameOf,
   ensureUserData,
@@ -120,6 +120,41 @@ const {
   lastScanText,
   chooseRoot,
 } = scan;
+
+/** 本地条目按 workshopId 批量回填的图集数量；workshopId=0 的手动放入条目无在线元数据，不显标志 */
+const galleryCountByWorkshopId = ref<Map<number, number>>(new Map());
+
+function galleryCountOf(workshopId: number | null): number {
+  if (!workshopId || workshopId <= 0) return 0;
+  return galleryCountByWorkshopId.value.get(workshopId) ?? 0;
+}
+
+async function hydrateLocalGalleryCounts(entries: ModEntry[]): Promise<void> {
+  const ids = [
+    ...new Set(entries.map((m) => m.workshopId).filter((id): id is number => !!id && id > 0)),
+  ];
+  const missing = ids.filter((id) => !galleryCountByWorkshopId.value.has(id));
+  if (!missing.length) return;
+  try {
+    const counts = await indexGalleryCounts(missing);
+    const next = new Map(galleryCountByWorkshopId.value);
+    for (const id of missing) {
+      const rawCount = Number(counts[id]);
+      next.set(id, Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : 0);
+    }
+    galleryCountByWorkshopId.value = next;
+  } catch {
+    // 索引暂未覆盖：不显标志，不打断本地列表
+  }
+}
+
+watch(
+  mods,
+  (entries) => {
+    void hydrateLocalGalleryCounts(entries);
+  },
+  { immediate: true },
+);
 
 // ---------------- 详情选中 ----------------
 const selectedEntryId = computed(() => selectedId.value);
@@ -1078,6 +1113,7 @@ defineExpose({
             :selectable="updatesOnly"
             :selected="selectedForUpdate.has(mod.id)"
             :updating="updatingEntryId === mod.id"
+            :gallery-count="galleryCountOf(mod.workshopId)"
             @select="selectMod"
             @toggled="handleCardToggled"
             @toggle-error="handleCardToggleError"

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ModEntry, ModStats, ModUpdateItem } from "../types";
 import { deleteModFiles, fileUrl, refreshLocalCover, revealModFolder, toggleModEnabled } from "../api";
-import { fetchImages } from "../online/images";
-import { isRemoteThumbnail, modEntryOrigin } from "../online/modSource";
+import { fetchImages, onImagesReady, assetUrl, onGalleryImagesReady, onGalleryImagesFailed } from "../online/images";
+import { useGalleryImageSources } from "../composables/online/useGalleryImageSources";
+import { isRemoteThumbnail, modEntryOrigin, normalizeGalleryImages } from "../online/modSource";
 import { favoriteMetaOf, rememberOfficialMeta } from "../favoriteMeta";
 import { activeTaskOfMod, latestTaskOfMod } from "../online/downloadQueue";
 import {
@@ -17,8 +18,10 @@ import {
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ModImagePreview from "./common/ModImagePreview.vue";
 import ModInfoFields from "./common/ModInfoFields.vue";
-import { modDetail, openModWebpage } from "../online/service";
+import { modDetail, openModWebsite } from "../online/service";
+import { readDetailCache } from "../online/cache";
 import { snapshotFromDetail } from "../favorites/model";
+import OnlineImageGallery from "./online/OnlineImageGallery.vue";
 import { localizedTagName } from "../online/types";
 import {
   activeTranslation,
@@ -197,6 +200,8 @@ async function refreshModInfo(): Promise<void> {
       version: snapshot.version,
       installs: snapshot.installs,
     });
+    // 复用本次成功返回的原始报文同步图集，避免重复请求
+    galleryImages.value = normalizeGalleryImages(raw, modId, coverUrl.value);
     showToast(t("detail.infoRefreshed"), "ok");
   } catch (e) {
     // 失败只提示，不清空已有信息
@@ -225,6 +230,9 @@ function showToast(text: string, kind: "ok" | "error" = "ok") {
 
 onBeforeUnmount(() => {
   if (toastTimer !== null) window.clearTimeout(toastTimer);
+  unlistenGalleryReady?.();
+  unlistenGalleryFailed?.();
+  unlistenImagesReady?.();
 });
 
 async function toggleFavorite() {
@@ -488,7 +496,7 @@ async function openWebsite() {
   openingWeb.value = true;
   webError.value = null;
   try {
-    await openModWebpage(id);
+    await openModWebsite(id);
   } catch (e) {
     webError.value = errorText(e, "detail.errOpenWebsite");
   } finally {
@@ -568,21 +576,86 @@ const coverUrl = computed(() => {
   return props.mod.thumbnail ? fileUrl(props.mod.thumbnail) : null;
 });
 
-/** 封面加载成功：结束重试态；成功只在封面区域内部体现，不再弹成功 Toast */
-function onCoverLoad(): void {
-  coverStage.value = "done";
+/** 统一图集数组（归一化后）：单图 / 多图判定只依据此数组长度 */
+const galleryImages = ref<string[]>(coverUrl.value ? [coverUrl.value] : []);
+/** 图集图片本地缓存解析层（与在线详情同一套机制：本地 asset 优先，未命中保留远程并后台补缓存） */
+const gallerySources = useGalleryImageSources();
+/** 图集 url → 解析地址映射，供 Gallery 按 url 反查 */
+const gallerySourceMap = computed<Record<string, string | null>>(() => gallerySources.sourceMap());
+/** 已完成本地缓存查询的 url */
+const galleryChecked = computed<string[]>(() => gallerySources.checkedUrls());
+/** 图集当前可展示地址（供大图预览 / 悬停层使用） */
+const galleryCurrent = ref<string | null>(null);
+
+/** 大图预览地址：优先图集当前图，退回现有封面 */
+const previewUrl = computed(() => galleryCurrent.value ?? coverUrl.value);
+
+/** 与图集组件同一口径的缓存解析：本地 asset 直出；远程查 sourceMap，未回填时保留原 URL */
+function resolveGalleryPreviewSrc(url: string): string {
+  if (!isRemoteThumbnail(url)) return url;
+  return gallerySourceMap.value[url] ?? url;
 }
 
-function openCoverPreview(): void {
-  if (!coverUrl.value) return;
-  previewOpen.value = true;
+/** 大图可切换列表：沿用 Gallery 最终顺序，条目按同一解析口径回填 */
+const previewImages = computed<string[]>(() =>
+  galleryImages.value.map((u) => resolveGalleryPreviewSrc(u)).filter((u): u is string => !!u && !!u.trim()),
+);
+
+/** 大图打开时对齐当前图集所在下标 */
+const previewStartIndex = computed(() =>
+  Math.max(0, previewImages.value.indexOf(previewUrl.value ?? "")),
+);
+
+/** 单图兜底：现有本地封面 / 官方缩略图；不凭 thumbnail 假造第二张图 */
+function singleCoverFallback(): string[] {
+  return previewUrl.value ? [previewUrl.value] : [];
 }
 
-/** 封面加载失败：回到失败态，按钮保留可再次点击 */
-function onCoverError(): void {
+/**
+ * 打开详情时按需取官方 Detail 图集：详情缓存（零网络）→ 现有 `online_detail`。
+ * 仅在有可靠 WorkshopID（>0）时发起；列表加载阶段不批量拉取。请求失败不阻塞页面，回退单图。
+ */
+async function loadGalleryImages(): Promise<void> {
+  const modId = props.mod.workshopId ?? 0;
+  if (modId <= 0) {
+    galleryImages.value = singleCoverFallback();
+    return;
+  }
+  let raw: Record<string, unknown> | null = null;
+  try {
+    const hit = await readDetailCache(modId);
+    raw = hit?.value ?? null;
+  } catch {
+    raw = null;
+  }
+  if (raw) {
+    galleryImages.value = normalizeGalleryImages(raw, modId, coverUrl.value);
+    return;
+  }
+  try {
+    const fresh = await modDetail(modId);
+    galleryImages.value = normalizeGalleryImages(fresh, modId, coverUrl.value);
+  } catch {
+    galleryImages.value = singleCoverFallback();
+  }
+}
+
+/** 图集当前图回执：同步给面板供预览 / 悬停层使用 */
+function onGalleryCurrent(src: string | null): void {
+  galleryCurrent.value = src;
+  if (src) coverStage.value = "done";
+}
+
+/** 图集全部候选失败：结束封面阶段并落占位图 */
+function onGalleryAllFailed(): void {
   imgFailed.value = true;
   coverStage.value = "failed";
   showToast(t("detail.coverLoadFailed"), "error");
+}
+
+function openCoverPreview(): void {
+  if (!previewUrl.value) return;
+  previewOpen.value = true;
 }
 
 /** 本地详情：按官方 Mod ID 请求 Detail、下载有效图片并写入当前 Mod 文件夹 */
@@ -641,26 +714,54 @@ async function refreshCover(): Promise<void> {
   }
 }
 
-watch(
-  () => [props.mod.id, props.mod.workshopId, translationLangEpoch()] as const,
-  () => {
-    imgFailed.value = false;
-    coverStage.value = "idle";
-    // 换模组时描述折叠状态归零，避免上一个模组的「展开」状态被带过来
-    descExpanded.value = false;
-    toggleError.value = null;
-    infoError.value = null;
-    confirmOpen.value = false;
-    deleteError.value = null;
-    favError.value = null;
-    previewOpen.value = false;
-    renameOpen.value = false;
-    descError.value = null;
-    // 只读查一次缓存（无网络）：命中就瞬间显示中文，未命中也只是让按钮可点
-    void probeTranslationCache();
-  },
-  { immediate: true },
-);
+  watch(
+    () => [props.mod.id, props.mod.workshopId, translationLangEpoch()] as const,
+    () => {
+      imgFailed.value = false;
+      coverStage.value = "idle";
+      galleryCurrent.value = null;
+      galleryImages.value = singleCoverFallback();
+      // 换模组后按需重取官方 Detail 图集（WorkshopID=0 直接回退单图，不发请求）
+      void loadGalleryImages();
+      // 换模组时描述折叠状态归零，避免上一个模组的「展开」状态被带过来
+      descExpanded.value = false;
+      toggleError.value = null;
+      infoError.value = null;
+      confirmOpen.value = false;
+      deleteError.value = null;
+      favError.value = null;
+      previewOpen.value = false;
+      renameOpen.value = false;
+      descError.value = null;
+      // 只读查一次缓存（无网络）：命中就瞬间显示中文，未命中也只是让按钮可点
+      void probeTranslationCache();
+    },
+    { immediate: true },
+  );
+
+  /** 图集 URL / 模组变化 → 批量解析本地缓存：命中回填 asset，未命中保留远程并后台补缓存 */
+  watch(
+    () => [props.mod.workshopId ?? 0, galleryImages.value] as const,
+    ([modId, images]) => {
+      // 单图场景的封面 asset 随 coverUrl 提供；多图场景 Cover 不进 Gallery。
+      void gallerySources.sync(modId, images, {
+        asset: props.mod.coverUrl ?? null,
+      });
+    },
+  );
+
+  let unlistenGalleryReady: (() => void) | null = null;
+  let unlistenGalleryFailed: (() => void) | null = null;
+  let unlistenImagesReady: (() => void) | null = null;
+
+  onMounted(async () => {
+    unlistenGalleryReady = await onGalleryImagesReady((hits) => gallerySources.applyReady(hits));
+    unlistenGalleryFailed = await onGalleryImagesFailed((failed) => gallerySources.markFailed(failed));
+    // 封面后台落地后，单图 Gallery 直接回填同一份封面 asset；多图场景无封面绑定条目，忽略
+    unlistenImagesReady = await onImagesReady((images) => {
+      for (const item of images) gallerySources.applyCoverReady(assetUrl(item.path));
+    });
+  });
 </script>
 
 <template>
@@ -672,33 +773,23 @@ watch(
     <!-- ① 识别区：封面 + 模组名 + 来源/分类标签 -->
     <section class="dv-zone dv-ident">
       <div class="cover-frame">
-        <img
-          v-if="coverUrl"
-          :key="coverReloadKey"
-          class="detail-cover"
-          :src="coverUrl"
-          alt=""
-          role="button"
-          tabindex="0"
-          :aria-label="t('detail.imagePreviewOpen')"
-          :title="t('detail.imagePreviewOpen')"
-          @load="onCoverLoad"
-          @error="onCoverError"
-          @click="openCoverPreview"
-          @keydown.enter="openCoverPreview"
-          @keydown.space.prevent="openCoverPreview"
-        />
-        <div v-if="coverUrl" class="cover-hover" aria-hidden="true">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16.2 16.2 3.8 3.8" />
-          </svg>
-          <span>{{ t("detail.imagePreviewHover") }}</span>
-        </div>
-        <div v-else class="no-cover-box">
-          {{ t("detail.coverMissing") }}
-          <template v-if="!onlineFavorite"><br />{{ t("detail.coverMissingDetail") }}</template>
-        </div>
+        <OnlineImageGallery
+          :images="galleryImages"
+          :source-map="gallerySourceMap"
+          :checked-urls="galleryChecked"
+          :fallback-src="coverUrl"
+          :alt="t('detail.imagePreviewOpen')"
+          @update:current="onGalleryCurrent"
+          @preview="openCoverPreview"
+          @all-failed="onGalleryAllFailed"
+        >
+          <template #placeholder>
+            <div class="no-cover-box">
+              {{ t("detail.coverMissing") }}
+              <template v-if="!onlineFavorite"><br />{{ t("detail.coverMissingDetail") }}</template>
+            </div>
+          </template>
+        </OnlineImageGallery>
         <button
           v-if="(!coverUrl || imgFailed) && canRefreshCover"
           type="button"
@@ -876,7 +967,21 @@ watch(
           :aria-label="t('detail.browseSite')"
           @click="openWebsite"
         >
-          <span aria-hidden="true">🔗</span>
+          <svg
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M15 3h6v6" />
+            <path d="M10 14 21 3" />
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+          </svg>
           <span class="sr-only">{{ openingWeb ? t("detail.opening") : t("detail.browseSite") }}</span>
         </button>
         <button
@@ -1015,8 +1120,10 @@ watch(
   />
 
   <ModImagePreview
-    v-if="previewOpen && coverUrl"
-    :url="coverUrl"
+    v-if="previewOpen && previewUrl"
+    :url="previewUrl"
+    :images="previewImages"
+    :start-index="previewStartIndex"
     @close="previewOpen = false"
   />
 
@@ -1025,6 +1132,11 @@ watch(
 </template>
 
 <style scoped>
+/* 重试按钮定位在主图区域右下角，不压到缩略图栏（外框内边距 8 + 栏高 64 + 间距 8 + 边距 8） */
+.cover-reload-btn {
+  bottom: calc(64px + 8px + 8px + 8px);
+}
+
 /* 数据模组提示条：红金边框 + 羊皮纸底，与「可更新」面板同族但语气更克制（不是错误） */
 .dv-datamod-warn {
   display: flex;

@@ -38,6 +38,11 @@ const props = withDefaults(
     extraMeta?: string | null;
     /** 是否激活态 */
     active?: boolean;
+    /**
+     * API 原始图集有效图片数量（≥ 2 显示多图标志）；无可靠元数据传 0，不猜成多图。
+     * 计数口径与 `galleryImageCount` 一致：只数 `imageUrls[]` 有效条目，Cover 不计入。
+     */
+    galleryCount?: number;
   }>(),
   {
     titleHint: null,
@@ -49,8 +54,11 @@ const props = withDefaults(
     installed: false,
     extraMeta: null,
     active: false,
+    galleryCount: 0,
   },
 );
+
+const multiGallery = computed(() => Number(props.galleryCount) >= 2);
 
 const emit = defineEmits<{
   (event: "img-error"): void;
@@ -80,6 +88,24 @@ const displayId = computed(() => {
       <div v-else class="placeholder">{{ fallback }}</div>
       <span v-if="favorited" class="fav-badge" :title="t('favorites.badgeTitle')">⭐</span>
       <span v-if="!coverUrl" class="no-cover">{{ t("card.noCover") }}</span>
+      <!-- 多图标志：封面内部右下角，深色圆角底座 + 后方两张白色线框矩形 + 最前方纯白实心矩形（无数量 chip）；
+           非按钮，点击冒泡回卡片原有封面点击；悬停在标志上显示可见提示（含图集数量） -->
+      <span
+        v-if="multiGallery"
+        class="multi-image-badge"
+        role="img"
+        :title="t('card.multiImageBadgeHint', { count: galleryCount })"
+        :aria-label="t('card.multiImageBadgeHint', { count: galleryCount })"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="10.5" y="3" width="11" height="12" rx="1.5" />
+          <rect x="7.5" y="5.5" width="11" height="12" rx="1.5" />
+          <rect x="3" y="8" width="13" height="13" rx="2" class="front-card" />
+        </svg>
+        <span class="multi-image-tip" role="tooltip">
+          {{ t('card.multiImageBadgeHint', { count: galleryCount }) }}
+        </span>
+      </span>
       <!-- 额外角标 slot：来源角标、可更新红标等 -->
       <slot name="badges" />
     </div>
@@ -118,5 +144,64 @@ const displayId = computed(() => {
   position: absolute;
   top: 0;
   right: 0;
+}
+
+/* 多图标志：封面内部右下角，深色圆角方形底座 + 固定白色三层矩形轮廓；前方矩形内部空白。
+   标志本身保持指针事件（悬停提示需要接收鼠标），但不是按钮，点击仍冒泡回卡片封面点击。 */
+.multi-image-badge {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: 7px;
+  border: 1px solid rgba(var(--sheen-rgb), 0.22);
+  background: rgba(var(--shadow-rgb), 0.92);
+  color: #fff;
+  z-index: 10;
+}
+
+.multi-image-badge svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 最前方相片：纯白实心填充，无线框描边，内部不绘制任何图案 */
+.multi-image-badge .front-card {
+  fill: currentColor;
+  stroke: none;
+}
+
+/* 可见悬停提示：定位在标志上方，右对齐，不被封面容器裁切；pointer-events 关闭，不拦截封面点击 */
+.multi-image-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  white-space: nowrap;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: rgba(var(--shadow-rgb), 0.95);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+
+.multi-image-badge:hover .multi-image-tip,
+.multi-image-badge:focus-visible .multi-image-tip {
+  opacity: 1;
+  visibility: visible;
 }
 </style>

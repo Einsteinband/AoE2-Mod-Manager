@@ -461,6 +461,15 @@ export function indexDetail(modId: number): Promise<Record<string, unknown> | nu
 }
 
 /**
+ * 批量读取本地索引已补齐详情的图集数量（只读内存，零网络）。
+ * 未命中 / 计数为 0 的条目不出现在返回表；前端缺省按「无元数据」处理，不猜成多图。
+ * 仅用于封面多图标志回填，不发起详情请求、不下载图片。
+ */
+export function indexGalleryCounts(modIds: number[]): Promise<Record<number, number>> {
+  return invoke<Record<number, number>>("online_index_gallery_counts", { modIds });
+}
+
+/**
  * 启动后台详情静默补齐（Rust 启动时也会自动跑一轮）。
  * 复用既有的「本地中文搜索与自动索引」开关：开关关闭时后端直接拒绝，不新增 UI 开关。
  */

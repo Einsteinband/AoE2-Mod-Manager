@@ -31,6 +31,20 @@ vi.mock("../../online/downloadQueue", () => ({
   latestTaskOfMod: vi.fn(() => null),
 }));
 
+vi.mock("../../online/images", () => ({
+  fetchImages: vi.fn(),
+  localGalleryImages: vi.fn(async () => ({})),
+  fetchGalleryImages: vi.fn(async () => 0),
+  assetUrl: vi.fn((p: string) => p),
+  onImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesReady: vi.fn(async () => () => {}),
+  onGalleryImagesFailed: vi.fn(async () => () => {}),
+}));
+
+vi.mock("../../online/networkError", () => ({
+  isNetworkError: { value: false },
+}));
+
 vi.mock("../../online/translation", () => ({
   activeTranslation: vi.fn(() => null),
   canTranslateText: vi.fn(() => true),
@@ -67,6 +81,7 @@ vi.mock("../../userData", () => ({
 
 vi.mock("../../online/service", () => ({
   openModWebpage: vi.fn(() => Promise.resolve()),
+  openModWebviewWindow: vi.fn(() => Promise.resolve()),
   // 详情面板数据层新增「先读本地索引详情」：这里必须显式存在，默认未命中
   indexDetail: vi.fn(async () => null),
 }));

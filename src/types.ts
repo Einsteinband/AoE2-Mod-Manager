@@ -379,6 +379,25 @@ export interface UpdateInfo {
   notes: string | null;
 }
 
+// ---------------- R189：安装类型（应用内自动更新的安全闸门） ----------------
+
+/**
+ * 当前运行实例的安装类型，与 Rust 侧 `install_kind::InstallKind` 的序列化值一一对应：
+ * - `installed`：确认来自有效的 NSIS 安装目录；
+ * - `portable`：确认不属于任何有效安装目录；
+ * - `unknown`：证据不足或互相矛盾（**按 portable 同等保守处理**）。
+ */
+export type InstallKind = "installed" | "portable" | "unknown";
+
+/** `install_status` 命令的返回结构（不含注册表原文、安装路径等本机信息） */
+export interface InstallStatus {
+  kind: InstallKind;
+  /** 稳定原因码（诊断用，不直接展示） */
+  reason: string;
+  /** 是否允许应用内自动更新：只有 kind === "installed" 才为 true */
+  autoUpdate: boolean;
+}
+
 // ---------------- v0.4：本地模组批量更新检测 ----------------
 
 /** 单个本地模组的版本比对结果（Rust 侧用 /Installed 分页批量得出） */

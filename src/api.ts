@@ -1,12 +1,21 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { translate } from "./i18n";
+import { normalizeInstallStatus, UNKNOWN_INSTALL_STATUS } from "./update/installKind";
+import {
+  IDLE_UPDATE_SNAPSHOT,
+  normalizeUpdateSnapshot,
+  type UpdateCheckOutcome,
+  type UpdateSnapshot,
+} from "./update/updateFlow";
 import type {
   ApplyReport,
   AppSettings,
   BatchTarget,
   BatchToggleReport,
   DeleteReport,
+  InstallStatus,
   InstalledIndexEntry,
   ModStats,
   ModUpdateReport,
@@ -31,6 +40,19 @@ export function getSettings(): Promise<AppSettings> {
 /** 当前软件版本（编译期 CARGO_PKG_VERSION，唯一来源 tauri.conf.json） */
 export function appVersion(): Promise<string> {
   return invoke<string>("app_version");
+}
+
+/**
+ * 当前安装类型（R189）：`installed` / `portable` / `unknown`。
+ *
+ * Rust 侧只读注册表 + 自身 EXE 目录，无参数、无缓存；前端一次运行内只应问一次。
+ * 返回值先过 `normalizeInstallStatus`：枚举值不认识、字段缺失、命令直接抛错，
+ * 一律收敛成 `unknown`（等价于 Portable 的手动更新策略），绝不在前端猜测。
+ */
+export function installStatus(): Promise<InstallStatus> {
+  return invoke<unknown>("install_status").then(normalizeInstallStatus, () => ({
+    ...UNKNOWN_INSTALL_STATUS,
+  }));
 }
 
 // ---- v0.4.5：本地日志与「复制诊断信息给 AI」 ----
@@ -64,6 +86,53 @@ export function diagnosticsInfo(): Promise<DiagnosticsInfo> {
  */
 export function checkUpdate(): Promise<UpdateInfo> {
   return invoke<UpdateInfo>("check_update");
+}
+
+// ---- R190：应用内更新（Rust 统一控制检查 / 下载 / 验签 / 安装） ----
+//
+// 前端**不**直接调用 tauri-plugin-updater：capabilities 没有授予任何 `updater:*` 权限，
+// 所有流程都在 Rust 侧完成（含第二次安装类型闸门），前端只负责发命令、收事件、显示状态。
+
+/**
+ * 探测「是否有可安装的新版本」。
+ *
+ * 与 `checkUpdate()` 的分工：`checkUpdate` 走 GitHub Releases API，是版本号与更新文案的
+ * 唯一展示来源；本命令走 Updater 清单（latest.json），只用于决定「是否提供应用内更新」。
+ * Rust 侧只允许 `installed` 调用，portable / unknown 会直接返回 `update.installKindBlocked`。
+ */
+export function updateCheck(): Promise<UpdateCheckOutcome> {
+  return invoke<UpdateCheckOutcome>("update_check");
+}
+
+/**
+ * 执行一次完整的应用内更新（检查 → 下载 → 验签 → 安装）。
+ * Windows 上安装器启动后进程直接退出，因此正常情况下不会收到解析值；
+ * 返回 `cancelled` 表示用户取消，抛错表示任一阶段失败。
+ */
+export function updateInstall(): Promise<"installed" | "cancelled"> {
+  return invoke<"installed" | "cancelled">("update_install");
+}
+
+/**
+ * 请求取消：插件的下载不可中断，取消的真实语义是「不再进入安装阶段」。
+ * 返回值表示取消是否被受理（空闲时不生效）。
+ */
+export function updateCancel(): Promise<boolean> {
+  return invoke<boolean>("update_cancel");
+}
+
+/** 读取当前更新状态快照（窗口重载 / 面板重新挂载后对齐用，避免继续显示上一轮进度） */
+export function updateState(): Promise<UpdateSnapshot> {
+  return invoke<unknown>("update_state").then(normalizeUpdateSnapshot, () => ({
+    ...IDLE_UPDATE_SNAPSHOT,
+  }));
+}
+
+/** 订阅更新状态事件（Rust 在每次阶段切换与进度节流点推送） */
+export function onUpdateState(handler: (snapshot: UpdateSnapshot) => void): Promise<UnlistenFn> {
+  return listen<unknown>("update:state", (event) => {
+    handler(normalizeUpdateSnapshot(event.payload));
+  });
 }
 
 /**

@@ -22,6 +22,7 @@ import { buildLocalMenuItems } from "../../composables/local/useLocalModMenu";
 import { useDataModMutex } from "../../composables/local/useDataModMutex";
 import { usePresets } from "../../composables/local/usePresets";
 import { useLocalUpdate } from "../../composables/local/useLocalUpdate";
+import UpdateNoticePanel from "../UpdateNoticePanel.vue";
 import { useLocalBatchUpdate } from "../../composables/local/useLocalBatchUpdate";
 import { useToast } from "../../composables/useToast";
 import { useScrollRestore } from "../../composables/useScrollRestore";
@@ -644,6 +645,8 @@ const update = useLocalUpdate({
   showToast,
 });
 const { updateNotice, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
+// R190：应用内更新（仅安装版可用；Portable / unknown 的 appUpdateView 恒为 null）
+const { appUpdateView, canStartAppUpdate, startAutoUpdate, cancelAutoUpdate } = update;
 
 // ---------------- 可更新视图：批量选择 + 批量更新 ----------------
 const batchUpdate = useLocalBatchUpdate({
@@ -704,11 +707,53 @@ function goToUpdates(): void {
   if (!updatesOnly.value) pickUpdatesOnly();
 }
 
-/** 蓝奏云高速下载（与设置页·关于同链接） */
+/** 蓝奏云下载（与设置页·关于同链接）；密码与 i18n 提示一致，打开前先复制到剪贴板 */
 const LANZOU_URL = "https://wwblm.lanzouv.com/b01i5yfj5e";
+const LANZOU_PASSWORD = "h7dt";
+
+/** 优先 WebView2 Clipboard API，失败退回 textarea + execCommand；与 AboutTab 既有实现一致 */
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 忽略，走下面的兜底
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 async function openLanzouPage() {
   try {
+    // 先把下载密码复制到剪贴板；复制失败不阻断跳转
+    await copyTextToClipboard(LANZOU_PASSWORD);
     await openExternalUrl(LANZOU_URL);
+  } catch (e) {
+    showToast(normalizeBackendError(e), "error");
+  }
+}
+
+/** 面板内「Release 页面」链接：拉系统浏览器打开 Release 地址（不关闭面板） */
+async function openReleasePage() {
+  const url = updateNotice.value?.releaseUrl;
+  if (!url) return;
+  try {
+    await openExternalUrl(url);
   } catch (e) {
     showToast(normalizeBackendError(e), "error");
   }
@@ -1253,29 +1298,23 @@ defineExpose({
     @close="cardMenu.close"
   />
 
-  <!-- 版本更新提示（右下角常驻） -->
-  <div v-if="updateNotice" class="app-toast update-toast">
-    <div class="update-toast-main">
-      <button type="button" class="update-toast-body" @click="openUpdatePage">
-        🎉 {{ t("update.available", { version: updateNotice.version }) }}
-      </button>
-      <div class="update-toast-actions">
-        <button type="button" class="update-toast-lanzou" @click="openLanzouPage">
-          {{ t("update.lanzou") }}
-        </button>
-        <span class="update-toast-hint">{{ t("update.lanzouHint") }}</span>
-      </div>
-    </div>
-    <button
-      type="button"
-      class="update-toast-x"
-      :title="t('update.dismiss')"
-      :aria-label="t('update.dismiss')"
-      @click="dismissUpdateNotice()"
-    >
-      ✕
-    </button>
-  </div>
+  <!-- 版本更新通知面板（右下角常驻，内含双语更新日志 + 安装版的应用内更新） -->
+  <UpdateNoticePanel
+    v-if="updateNotice"
+    :version="updateNotice.version"
+    :current-version="updateNotice.currentVersion"
+    :release-url="updateNotice.releaseUrl"
+    :notes="updateNotice.notes"
+    :release-name="updateNotice.releaseName"
+    :app-update="appUpdateView"
+    :app-update-ready="canStartAppUpdate"
+    @update-now="openUpdatePage"
+    @later="dismissUpdateNotice"
+    @open-release="openReleasePage"
+    @open-lanzou="openLanzouPage"
+    @app-update="startAutoUpdate"
+    @app-cancel="cancelAutoUpdate"
+  />
 </template>
 
 <style scoped>

@@ -22,12 +22,64 @@ import {
 import { msgText, normalizeBackendError, type Msg } from "../../format";
 import { releaseHistory, type ReleaseHistoryEntry } from "../../releaseHistory";
 import type { UpdateInfo } from "../../types";
+import UpdateNoticePanel from "../UpdateNoticePanel.vue";
 
 const { t } = useI18n();
 
 const REPO_URL = "https://github.com/Einsteinband/AoE2-Mod-Manager";
 const ISSUES_URL = "https://github.com/Einsteinband/AoE2-Mod-Manager/issues";
 const LANZOU_URL = "https://wwblm.lanzouv.com/b01i5yfj5e";
+/** 蓝奏云下载密码；与面板密码提示、R183 面板链路保持一致 */
+const LANZOU_PASSWORD = "h7dt";
+
+/**
+ * 验收入口面板开关与数据。
+ * 与真实更新通知完全独立：不写入 useLocalUpdate 的通知状态，不触发下载 / 安装 / 重启。
+ */
+const inspectOpen = ref(false);
+const inspectBusy = ref(false);
+const inspectError = ref(false);
+const inspectData = ref<UpdateInfo | null>(null);
+
+/** 点击验收入口：拉取真实 GitHub Release 信息（复用既有 checkUpdate 只读命令），再用同一通知面板展示 */
+async function openInspectPanel(): Promise<void> {
+  inspectBusy.value = true;
+  inspectError.value = false;
+  inspectData.value = null;
+  try {
+    const info = latest.value ?? (await checkUpdate());
+    inspectData.value = info;
+  } catch {
+    inspectError.value = true;
+    inspectData.value = null;
+  } finally {
+    inspectBusy.value = false;
+    inspectOpen.value = true;
+  }
+}
+
+/** 验收入口：打开本次实际获取到的 Release 页面 */
+async function openInspectRelease(): Promise<void> {
+  const url = inspectData.value?.releaseUrl ?? `${REPO_URL}/releases/latest`;
+  try {
+    await openExternalUrl(url);
+  } catch (e) {
+    checkError.value = normalizeBackendError(e);
+  }
+}
+
+/** 验收入口：先复制蓝奏云密码，再打开蓝奏云页面；复制失败不阻断跳转，给出明确反馈 */
+async function openInspectLanzou(): Promise<void> {
+  const copied = await copyTextToClipboard(LANZOU_PASSWORD);
+  if (!copied) {
+    checkError.value = t("settings.clipboardFailed");
+  }
+  try {
+    await openExternalUrl(LANZOU_URL);
+  } catch (e) {
+    checkError.value = normalizeBackendError(e);
+  }
+}
 
 /** 冷却时长：15 秒内不允许再次请求 GitHub（同时防止 403 限流） */
 const COOLDOWN_MS = 15_000;
@@ -264,16 +316,27 @@ onBeforeUnmount(() => {
         <span class="row-title">{{ t("settings.update") }}</span>
         <span class="row-note">{{ currentVersionText }}</span>
       </div>
-      <button
-        type="button"
-        class="settings-check"
-        :disabled="!canCheck"
-        :title="t('settings.checkUpdate')"
-        @click="runCheck"
-      >
-        <span v-if="checking" class="spinner"></span>
-        {{ checking ? t("settings.checking") : t("settings.checkUpdate") }}
-      </button>
+      <div class="about-actions">
+        <button
+          type="button"
+          class="settings-check"
+          :disabled="!canCheck"
+          :title="t('settings.checkUpdate')"
+          @click="runCheck"
+        >
+          <span v-if="checking" class="spinner"></span>
+          {{ checking ? t("settings.checking") : t("settings.checkUpdate") }}
+        </button>
+        <button
+          type="button"
+          class="settings-check"
+          :title="t('settings.previewUpdate')"
+          :disabled="inspectBusy"
+          @click="openInspectPanel"
+        >
+          {{ t("settings.previewUpdate") }}
+        </button>
+      </div>
     </div>
 
     <p class="settings-status" :class="{ ok: cooldownLeft > 0 && !hasUpdate, bad: !!checkError }">
@@ -380,6 +443,21 @@ onBeforeUnmount(() => {
       <p v-else class="about-history-note">{{ t("settings.changelogEmpty") }}</p>
     </div>
 
+    <!-- 验收入口：与正式通知共用同一 UpdateNoticePanel；展示真实 GitHub Release 信息，不触发下载 / 安装 / 重启 -->
+    <UpdateNoticePanel
+      v-if="inspectOpen"
+      inspect
+      :version="inspectData?.latestVersion ?? '—'"
+      :current-version="version"
+      :release-url="inspectData?.releaseUrl ?? `${REPO_URL}/releases/latest`"
+      :notes="inspectData?.notes ?? null"
+      :release-name="inspectData?.releaseName ?? null"
+      :load-error="inspectError"
+      @close="inspectOpen = false"
+      @open-release="openInspectRelease"
+      @open-lanzou="openInspectLanzou"
+    />
+
     <!-- 「已复制」提示弹窗 -->
     <div v-if="diagCopied" class="modal-backdrop" @click.self="diagCopied = false">
       <div class="modal confirm-modal" role="dialog" aria-modal="true">
@@ -402,6 +480,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.about-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .about-line {
   display: flex;
   align-items: center;

@@ -5,7 +5,10 @@ description = "AoE2 DE Mod Manager (read-only prototype)"
 authors = ["AoE2 Mod Manager"]
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
-rust-version = "1.77"
+# 2026-12（R187）：tauri-plugin-updater 2.14.1 的 crate 元数据为 edition 2024 / rust-version 1.90，
+# 接入后本项目的真实下限随之抬高。声明值必须与可编译事实一致，否则 rust-version 形同虚设。
+# 本机实际工具链为 1.99.1（stable-x86_64-pc-windows-gnu），满足。
+rust-version = "1.90"
 
 [lib]
 name = "aoe2_mod_manager_lib"
@@ -26,6 +29,14 @@ tauri-plugin-single-instance = "2"
 # 主窗口位置/尺寸/最大化状态自动持久化：启动时恢复上次正常关闭时的状态，
 # 移动/缩放后 debounce 自动落盘。filter 只跟踪 label="main"，登录弹窗(ACCOUNT_WINDOW)不记忆。
 tauri-plugin-window-state = "2"
+# 应用内更新（R187 只接入并注册插件，下载/验签/安装/重启留待后续轮次）。
+# 刻意不启用默认 features：
+#   - 去掉 `zip`（只服务 v1 的 .nsis.zip / macOS .app.tar.gz，本项目只发 Windows NSIS v2 产物，
+#     留着会白引入 tar 依赖）；
+#   - 保留 `rustls-tls`：复用 ureq 已经在本机 windows-gnu 下编译成功的 ring/rustls 栈
+#     （target/release/deps/libring-*.rlib 已存在），不引入 native-tls/OpenSSL；
+#   - 保留 `system-proxy`：未显式传 proxy 时退回系统代理，而不是裸连。
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
 log = "0.4"
 # 仅用于生成本次运行的日志文件名（本地时区）。
 # tauri-plugin-log 本身已经依赖 time，这里复用同一版本，不会引入新的依赖树。

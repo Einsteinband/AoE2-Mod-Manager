@@ -14,6 +14,8 @@ mod download;
 mod download_queue;
 mod images;
 mod install;
+// R189：安装类型识别（NSIS 安装版 / Portable / unknown），供自动更新的安全闸门使用
+mod install_kind;
 mod import;
 mod metadata;
 mod models;
@@ -27,6 +29,10 @@ mod secure;
 mod settings;
 mod translator;
 mod update;
+// R189：更新后端的类型与任务状态位（本轮只有结构，不下载 / 不安装）
+mod update_backend;
+// R190：应用内更新核心链路（检查 / 下载 / 验签 / 安装）
+mod update_flow;
 mod user_data;
 
 use online::api::ApiClient;
@@ -164,6 +170,25 @@ async fn check_update_auto(app: tauri::AppHandle) -> Result<Option<update::Updat
     tauri::async_runtime::spawn_blocking(move || update::fetch_latest_auto(&app, proxy))
         .await
         .map_err(|e| user_err("lib.updateThreadFailed", json!({ "error": e.to_string() })))?
+}
+
+/// 当前安装类型（NSIS 安装版 / Portable / 无法判定），R189 新增。
+///
+/// 只读注册表 + 自身 EXE 目录，无参数、无缓存、不写任何东西；前端一次运行内只问一次。
+/// **`unknown` 与真错误必须区分**：
+/// - `Ok(kind = unknown)`：证据不足或互相矛盾 → 前端按 Portable 的保守策略（手动更新）；
+/// - `Err(...)`：连自身 EXE 路径都取不到，属环境异常，前端同样降级但可记日志。
+#[tauri::command]
+fn install_status() -> Result<install_kind::InstallStatus, String> {
+    let status = install_kind::detect(install_kind::PRODUCT_NAME)?;
+    log::info!(
+        target: "install-kind",
+        "安装类型判定：{:?}（reason={}），自动更新={}",
+        status.kind,
+        status.reason,
+        status.auto_update
+    );
+    Ok(status)
 }
 // ---------------- v3.1：GitHub Releases 全量列表（更新历史 / 首启「新版本特性」） ----------------
 
@@ -4143,7 +4168,18 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        // ★ 应用内更新插件（R187 仅注册，不调用 check/download/install）。
+        // 注册位置放在 dialog 之后、setup 之前：它不影响前面几个插件的初始化顺序，
+        // 单实例互斥量仍然是最先建立的。
+        // 本轮不配置 plugins.updater.pubkey，所以：
+        //   - 初始化不需要任何密钥（Builder::new() 只读配置默认值，缺 pubkey 不 panic）；
+        //   - 将来未配公钥就调用 check() 会返回错误，而不是静默放行 —— 这正是我们要的失败方向。
+        // 前端未申请 updater 命令权限（capabilities 未加 updater:*），JS 侧无法直接调用；
+        // 后续轮次全部走 Rust 侧自定义命令。
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(import::ImportTaskRegistry::default())
+        // R189：更新任务状态位（进程内单例，不落盘）。本轮只有结构，R190 起由下载/验签/安装流程写入。
+        .manage(update_backend::UpdateTaskState::default())
         // 封面图缓存在 %APPDATA% 下的 image_cache 目录；
         // tauri.conf.json 的 assetProtocol.scope 是空的，必须在运行时显式放行，
         // 否则前端 asset: URL 读本地 jpg 会被拒绝。
@@ -4218,6 +4254,11 @@ pub fn run() {
             get_settings,
             set_locale,
             app_version,
+            install_status,
+            update_flow::update_check,
+            update_flow::update_install,
+            update_flow::update_cancel,
+            update_flow::update_state,
             check_update,
             check_update_auto,
             fetch_github_releases,

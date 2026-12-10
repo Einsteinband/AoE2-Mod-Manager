@@ -43,8 +43,8 @@ const MIRROR_READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// 直连超时：沿用改造前取值，给慢网络留足时间
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIRECT_READ_TIMEOUT: Duration = Duration::from_secs(12);
-/// JSON 里最多取多少个字符的更新说明（前端只做简短展示，避免撑破弹窗）
-const NOTES_LIMIT: usize = 600;
+/// JSON 里最多取多少个字符的更新说明（前端在面板内滚动阅读；放宽到完整容纳双语段落）
+const NOTES_LIMIT: usize = 4000;
 /// GitHub 强制要求 User-Agent，缺失会被直接判 403
 const USER_AGENT: &str = concat!("AoE2ModManager/", env!("CARGO_PKG_VERSION"), " (Windows)");
 /// 自动检查的最小间隔：2 小时（用户 2026-10-31 确认的取值）。

@@ -109,9 +109,9 @@ fn find_windres() -> Option<PathBuf> {
 }
 
 /// Windows GNU 工具链下 `tauri` 链接的是 `WebView2Loader.dll`（动态导入），
-/// 但 webview2-com-sys 只把该 DLL 放在 build/.../out/x64 里，exe 同目录没有它，
-/// 运行时会去 PATH 里捡到旧版本并报 STATUS_ENTRYPOINT_NOT_FOUND。
-/// 这里在编译期把它复制到 exe 所在目录（仅复制，不涉及游戏目录）。
+/// 但 webview2-com-sys 只把该 DLL 放在 build/.../out/x64 里。
+/// profile 根目录的并排 loader 由 tauri-build 2.7.4 的 GNU staging 负责；
+/// 这里仅保留 deps 目录拷贝（`cargo test` 测试二进制落在 deps/，运行时在该目录查找 DLL）。
 fn stage_webview2_loader() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -146,11 +146,10 @@ fn stage_webview2_loader() {
             .join(arch)
             .join("WebView2Loader.dll");
         if candidate.is_file() {
-            for dest_dir in [profile_dir.clone(), profile_dir.join("deps")] {
-                let dest = dest_dir.join("WebView2Loader.dll");
-                if let Err(err) = std::fs::copy(&candidate, &dest) {
-                    println!("cargo:warning=无法复制 WebView2Loader.dll 到 {}：{err}", dest.display());
-                }
+            let dest_dir = profile_dir.join("deps");
+            let dest = dest_dir.join("WebView2Loader.dll");
+            if let Err(err) = std::fs::copy(&candidate, &dest) {
+                println!("cargo:warning=无法复制 WebView2Loader.dll 到 {}：{err}", dest.display());
             }
             break;
         }

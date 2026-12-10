@@ -43,9 +43,6 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": {
-      "target/release/WebView2Loader.dll": "WebView2Loader.dll"
-    },
     "windows": {
       "allowDowngrades": true,
       "nsis": {

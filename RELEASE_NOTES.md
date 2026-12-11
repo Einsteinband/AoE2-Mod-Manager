@@ -1,3 +1,22 @@
+# v0.6.4 — 2026-12-11
+
+## v0.6.4 - What's New
+
+- **✨ Release History Window:** The release history window now appears automatically after installing and restarting a new version.
+- **📚 Full Release History:** Browse the complete release history of every version and switch between Simplified Chinese and English.
+- **🎯 Auto Focus & Language Memory:** Automatically highlights the newly installed version and remembers your language preference.
+- **📌 About In-App Updates:** In-app updates are supported only by the Windows installer (NSIS) version. Users of the Portable ZIP version need to download new versions manually.
+- **📌 Update Source:** In-app updates use GitHub as the update source. If GitHub is inaccessible, the download fails, or other network problems occur, please download the latest version manually from GitHub Releases or Lanzou Cloud.
+
+## v0.6.4 - 更新内容
+
+- **✨ 更新日志窗口：** 安装新版本并重新启动后，自动显示更新日志。
+- **📚 完整历史：** 可以浏览所有历史版本的更新内容，并在简体中文和 English 之间切换。
+- **🎯 自动定位与语言记忆：** 自动定位到刚刚安装的版本，并记住上次选择的日志语言。
+- **📌 关于应用内更新：** 仅 Windows 安装包（NSIS）版本支持应用内更新。使用 Portable 压缩包版本的用户需要手动下载新版本。
+- **📌 更新源说明：** 应用内更新使用 GitHub 作为更新源。如果遇到 GitHub 无法访问、下载失败或其他网络问题，请前往 GitHub Releases 或蓝奏云手动下载最新版本。
+
+---
 # v0.6.3 — 2026-12-11
 
 ## v0.6.3 - What's New

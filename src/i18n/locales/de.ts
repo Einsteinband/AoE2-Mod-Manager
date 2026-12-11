@@ -10,7 +10,7 @@ export default {
     nameShort2: "AoE II · Mod-Manager",
     mediumName: "AoE II · MM",
     shortName: "AoE II",
-    taglinePrefix: "v0.6.3 · von ",
+    taglinePrefix: "v0.6.4 · von ",
     author: "Einsteinband",
     authorTitle: "GitHub-Profil des Autors im Browser öffnen",
     windowTitle: "AoE2 Mod Manager",

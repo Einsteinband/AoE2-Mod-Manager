@@ -95,6 +95,31 @@ function setNotice(controller: ReturnType<typeof makeController>, version: strin
   };
 }
 
+/** 一份完整的 GitHub 检查结论（默认 0.6.3 → 0.6.4 有更新） */
+const GITHUB_RELEASE: UpdateInfo = {
+  currentVersion: "0.6.3",
+  latestVersion: "0.6.4",
+  hasUpdate: true,
+  releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases/tag/v0.6.4",
+  releaseName: "v0.6.4",
+  publishedAt: "2026-12-11T00:00:00Z",
+  notes: null,
+};
+
+/**
+ * 通过真实控制器入口喂一次 GitHub 事实（R214）。
+ *
+ * 安装准入现在要求 `updateState.canInstall`，只伪造通知已经不够了：
+ * 正式构建必须先有一次成功的 GitHub 检查，否则一律不可安装。
+ */
+async function feedGithub(
+  controller: ReturnType<typeof makeController>,
+  info: Partial<UpdateInfo> = {},
+): Promise<void> {
+  checkUpdateMock.mockResolvedValueOnce({ ...GITHUB_RELEASE, ...info });
+  await controller.api.checkUpdateNow();
+}
+
 async function bootInstalled(
   kind: "installed" | "portable" | "unknown" = "installed",
   options: { authority?: boolean; manifestVersion?: string } = {},
@@ -120,6 +145,8 @@ async function bootInstalled(
 beforeEach(() => {
   pushState = null;
   vi.clearAllMocks();
+  // 启动检查有 10 分钟节流：用例之间必须清掉，否则先跑过的 checkUpdateNow 会把后面的启动检查挡掉
+  window.localStorage.removeItem("aoe2mm.updateCheckAt");
   onUpdateStateMock.mockImplementation(async (handler) => {
     pushState = handler as (s: UpdateSnapshot) => void;
     return () => undefined;
@@ -129,7 +156,7 @@ beforeEach(() => {
 describe("应用内更新入口（R207 修复）", () => {
   it("installed + available：未启动也提供 appUpdateView，且允许点击", async () => {
     const controller = await bootInstalled("installed");
-    setNotice(controller, "0.6.4");
+    await feedGithub(controller);
     await controller.api.refreshInstallable();
     pushState?.(snapshot("available"));
 
@@ -192,6 +219,7 @@ describe("应用内更新入口（R207 修复）", () => {
 
   it("版本一致时启动安装；设置页显式传入目标版本同样生效", async () => {
     const controller = await bootInstalled("installed");
+    await feedGithub(controller);
     await controller.api.refreshInstallable();
     pushState?.(snapshot("available"));
     await controller.api.startAutoUpdate("0.6.4");
@@ -476,15 +504,7 @@ describe("通知面板识别清单版本（R210）", () => {
  * 这些容易出错的真实路径 —— 不是再测一遍纯函数。
  */
 describe("统一更新状态（R212）", () => {
-  const RELEASE = {
-    currentVersion: "0.6.3",
-    latestVersion: "0.6.4",
-    hasUpdate: true,
-    releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases/tag/v0.6.4",
-    releaseName: "v0.6.4",
-    publishedAt: "2026-12-11T00:00:00Z",
-    notes: null,
-  };
+  const RELEASE = GITHUB_RELEASE;
 
   it("正式构建：GitHub 与清单一致 → available，通知与设置页结论同源同版本", async () => {
     const controller = await bootInstalled("installed");
@@ -612,6 +632,123 @@ describe("统一更新状态（R212）", () => {
 
     expect(controller.api.githubInfo.value?.latestVersion).toBe("0.6.5");
     expect(controller.api.updateState.value.version).toBe("0.6.5");
+  });
+});
+
+/**
+ * R214：统一安装准入
+ *
+ * R213 审查发现的真分叉：通知面板用 `canStartAppUpdate`、设置页用 `updateState.canInstall`，
+ * 而 `startAutoUpdate()` 又只看清单版本 —— GitHub 检查失败后设置页报错，面板却还能点。
+ * 这里全部从控制器真实入口驱动（checkUpdateNow / refreshInstallable / startAutoUpdate），
+ * 不测单纯的 computed 布尔表达式。
+ */
+describe("统一安装准入（R214）", () => {
+  it("GitHub 检查失败：通知保留，但面板入口关闭、直接调用 startAutoUpdate 也拒绝", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+    expect(controller.api.canStartAppUpdate.value).toBe(true);
+
+    // 用户手动「检查更新」时 GitHub 403：统一结论撤回，通知仍留作展示
+    checkUpdateMock.mockRejectedValueOnce(new Error("403 rate limited"));
+    await expect(controller.api.checkUpdateNow()).rejects.toThrow();
+
+    expect(controller.api.updateNotice.value?.version).toBe("0.6.4");
+    expect(controller.api.updateState.value.status).toBe("failed");
+    expect(controller.api.updateConclusion.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+
+    // 绕过按钮直接调用，同样拿不到许可（清单版本仍然一致）
+    await controller.api.startAutoUpdate("0.6.4");
+    await controller.api.startAutoUpdate();
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("GitHub 明确说没有更新：清单给出可安装版本也不构成许可", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller, { hasUpdate: false, latestVersion: "0.6.3" });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+    expect(controller.api.installableVersion.value).toBe("0.6.4");
+
+    expect(controller.api.updateState.value.status).toBe("upToDate");
+    expect(controller.api.appUpdateView.value).toBeNull();
+    await controller.api.startAutoUpdate("0.6.4");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("清单探测失败：即使 GitHub 确认有更新，也不给入口、不启动", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+
+    expect(controller.api.updateState.value.canInstall).toBe(false);
+    expect(controller.api.appUpdateView.value).toBeNull();
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+    await controller.api.startAutoUpdate("0.6.4");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("清单探测成功后 installableVersion 由清单事实派生；失败后为 null", async () => {
+    const controller = await bootInstalled("installed");
+    await controller.api.refreshInstallable();
+    expect(controller.api.installableVersion.value).toBe("0.6.4");
+
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+    expect(controller.api.installableVersion.value).toBeNull();
+  });
+
+  it("重新探测开始时不继续暴露过期版本", async () => {
+    const controller = await bootInstalled("installed");
+    await controller.api.refreshInstallable();
+    expect(controller.api.installableVersion.value).toBe("0.6.4");
+
+    const again = controller.api.refreshInstallable();
+    expect(controller.api.installableVersion.value).toBeNull();
+    await again;
+    expect(controller.api.installableVersion.value).toBe("0.6.4");
+  });
+
+  it("Rust 的 available 事件不能把探测失败后的版本重新填回来", async () => {
+    const controller = await bootInstalled("installed");
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+
+    pushState?.(snapshot("available"));
+
+    expect(controller.api.installableVersion.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("不带参数调用 startAutoUpdate 时使用统一结论的版本", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+
+    await controller.api.startAutoUpdate();
+
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("关闭通知只影响展示：设置页仍可用统一结论启动安装", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+
+    controller.api.dismissUpdateNotice();
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.updateState.value.canInstall).toBe(true);
+
+    await controller.api.startAutoUpdate("0.6.4");
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
   });
 });
 

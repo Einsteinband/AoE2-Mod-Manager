@@ -223,8 +223,15 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /** Rust 侧更新任务状态（事件推送 + 挂载时对齐一次） */
   const updateSnapshot = ref<UpdateSnapshot>({ ...IDLE_UPDATE_SNAPSHOT });
 
-  /** 清单里确认可安装的版本；null = 还没有可信结论（不显示应用内更新入口） */
-  const installableVersion = ref<string | null>(null);
+  /**
+   * 清单里确认可安装的版本（R214：派生值，不再独立可写）。
+   *
+   * 唯一来源是 `manifestFacts`：探测失败 / 正在重新探测 / 清理时都自动变回 null，
+   * Rust 的安装进度事件也不能再把它填回来，从根上消除「探测失败后旧版本复活」的漂移。
+   */
+  const installableVersion = computed<string | null>(() =>
+    manifestFacts.value.status === "done" ? manifestFacts.value.version : null,
+  );
 
   /** 用户已经启动过应用内更新：此后才展示下载 / 验签 / 安装进度 */
   const installStarted = ref(false);
@@ -297,6 +304,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * （清单可能已被替换、Release 可能已被删除，版本不一致时装错包比"不装"严重得多）。
    * 测试构建（R209 显式标记）：清单是唯一权威，只要求清单给出结论；
    * 这是唯一的分支差异，签名验证与安装类型闸门都不受影响。
+   *
+   * R214：这只是「版本对不对」的最后一道比较，**不再是安装准入**。
+   * 准入统一由 `updateState.canInstall` 决定，见 `canStartAppUpdate`。
    */
   const noticeMatchesInstallable = computed<boolean>(() => {
     if (manifestAuthority) return installableVersion.value !== null;
@@ -304,12 +314,15 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   });
 
   /**
-   * 是否允许点击应用内更新按钮：
-   * 已确认可安装 + 当前没有别的动作在跑（防重复点击、防并行下载）。
+   * 是否允许点击应用内更新按钮（R214：与设置页、控制器共用统一准入）。
+   *
+   * 组成：`updateState.canInstall`（权威来源已确认更新 + 安装类型允许 + 版本一致）
+   * + 当前没有别的动作在跑（防重复点击、防并行下载）。
+   * 统一状态一旦进入 failed / upToDate，这里立即为 false —— 旧通知不再能放开入口。
    */
   const canStartAppUpdate = computed<boolean>(
     () =>
-      inAppAvailable.value &&
+      updateState.value.canInstall &&
       !appUpdateRequesting.value &&
       updateSnapshot.value.stage !== "installing" &&
       canStartUpdate(updateSnapshot.value.stage),
@@ -321,10 +334,11 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * R207 修复（R206 根因）：旧实现只在 `running || installStarted` 时暴露快照，
    * 而 `installStarted` 只在 `startAutoUpdate()` 里置位、`startAutoUpdate()` 又只能由
    * 面板按钮触发 —— 面板按钮又以本快照非空为前提，形成死锁，首次永远看不到入口。
-   * 现在只要「已确认可安装 + 清单版本与通知版本一致」就暴露 available 快照：
-   * - Portable / unknown：`inAppAvailable=false`，仍为 null（手动入口不变）；
-   * - 探测失败：stage=failed 且 installableVersion 已清空，仍为 null（不刷错误）；
-   * - 已在下载 / 验签 / 安装：无视版本比对照常展示进度（用户已经启动了这次安装）。
+   * R214：可安装入口只在统一状态允许安装时暴露（`updateState.canInstall`），
+   * 不再凭「旧通知 + 清单版本一致」单独放行。
+   * - Portable / unknown：`canInstall=false`，仍为 null（手动入口不变）；
+   * - 探测失败 / 检查失败：状态不可安装，仍为 null（不刷错误、留着手动入口）；
+   * - 已在下载 / 验签 / 安装：照常展示进度（用户已经启动了这次安装）。
    */
   const appUpdateView = computed<UpdateSnapshot | null>(() => {
     const snapshot = updateSnapshot.value;
@@ -333,22 +347,21 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       snapshot.stage === "verifying" ||
       snapshot.stage === "installing";
     if (running || installStarted.value) return snapshot;
-    if (
-      snapshot.stage === "available" &&
-      inAppAvailable.value &&
-      noticeMatchesInstallable.value
-    ) {
+    if (snapshot.stage === "available" && updateState.value.canInstall) {
       return snapshot;
     }
     return null;
   });
 
-  /** 状态事件订阅；整个应用只订阅一次（控制器单例） */
+  /**
+   * 状态事件订阅；整个应用只订阅一次（控制器单例）。
+   *
+   * R214：安装进度事件**不再回写清单事实**。曾经在这里把 `available` 事件的版本
+   * 直接写进 installableVersion，导致探测失败后旧版本被事件重新填回、入口重新放开；
+   * 清单结论现在只由 `refreshInstallable()` 写 `manifestFacts`。
+   */
   void onUpdateState((snapshot) => {
     updateSnapshot.value = snapshot;
-    if (snapshot.stage === "available" && snapshot.version) {
-      installableVersion.value = snapshot.version;
-    }
     if (snapshot.stage === "downloading" || snapshot.stage === "installing") {
       // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度展示
       installStarted.value = true;
@@ -361,9 +374,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   void fetchUpdateState()
     .then((snapshot) => {
       updateSnapshot.value = snapshot;
-      if (snapshot.stage === "available" && snapshot.version) {
-        installableVersion.value = snapshot.version;
-      }
+      // R214：快照只用于进度展示，不回写清单事实（清单结论只来自 refreshInstallable）
     })
     .catch(() => {
       /* 读不到状态就保持 idle：不影响其它功能 */
@@ -480,8 +491,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * - 只在 confirmed `installed` 时发起：Portable / unknown 永远不请求清单；
    * - **单飞**：并发调用共享同一次请求，不重复打清单；
    * - **序号保护**：更晚发起的请求会作废更早的返回，旧结论不得覆盖新结论；
-   * - 失败即清空 `installableVersion` 并标记 `failed`：宁可只给手动入口，
-   *   也不展示装不成的按钮，更不会伪造成「已是最新」。
+   * - 本函数是 `manifestFacts` 的**唯一写入点**（R214）：成功写 done、失败写 failed、
+   *   非安装版写 done + 无版本；`installableVersion` 由它派生，不再单独赋值。
    */
   function refreshInstallable(): Promise<void> {
     if (manifestRequest) return manifestRequest;
@@ -491,7 +502,6 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       const status = await loadInstallStatusOnce();
       installStatus.value = status;
       if (!(status.kind === "installed" && status.autoUpdate)) {
-        installableVersion.value = null;
         manifestFacts.value = {
           status: "done",
           version: null,
@@ -505,7 +515,6 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
         const outcome = await updateCheck();
         if (seq !== manifestSeq) return;
         manifestOutcome.value = outcome;
-        installableVersion.value = outcome.available && outcome.version ? outcome.version : null;
         manifestFacts.value = {
           status: "done",
           version: outcome.available ? outcome.version : null,
@@ -517,7 +526,6 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       } catch {
         if (seq !== manifestSeq) return;
         manifestOutcome.value = null;
-        installableVersion.value = null;
         manifestFacts.value = {
           status: "failed",
           version: null,
@@ -555,19 +563,26 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /**
    * 启动应用内更新（检查 → 下载 → 验签 → 安装全部由 Rust 完成）。
    *
-   * `expectedVersion` 是调用方看到的版本（面板来自通知，设置页来自本次检查结果）：
-   * 与 Updater 清单确认的可安装版本不一致时**拒绝启动**，避免双源不一致时装错包。
+   * R214：这是安装的**唯一入口**，准入与设置页、面板共用 `updateState.canInstall`。
+   * 即使有调用方绕过按钮直接调用本函数，也拿不到安装许可：
+   * - `updateState` 进入 failed / upToDate / 检查未完成时一律拒绝；
+   * - 保留 `canStartAppUpdate`（防重复点击、防并行下载、安装中拒绝）；
+   * - `expectedVersion` 是调用方看到的版本（面板来自统一结论，设置页来自本次检查结果）：
+   *   与 Updater 清单确认的可安装版本不一致时仍然**拒绝启动**，这是最后一道版本一致性保护。
    * Windows 上安装器启动后进程会直接退出，正常情况下这个 Promise 不会解析。
    */
   async function startAutoUpdate(expectedVersion?: string | null): Promise<void> {
-    const target = expectedVersion ?? updateNotice.value?.version ?? null;
+    // 统一准入：与设置页、通知面板同一结论，旧通知不再能单独放开安装
+    if (!updateState.value.canInstall) return;
+    if (!canStartAppUpdate.value) return;
+    const target =
+      expectedVersion ?? updateConclusion.value?.version ?? updateNotice.value?.version ?? null;
     // 正式构建：目标版本必须与清单确认的可安装版本一致；
     // 测试构建（R209）：清单权威，只要清单给出结论即可启动（实际版本由 Rust 侧清单决定）。
     const versionAllowed = manifestAuthority
       ? installableVersion.value !== null
       : sameReleaseVersion(target, installableVersion.value);
     if (!versionAllowed) return;
-    if (!canStartAppUpdate.value) return;
     installStarted.value = true;
     appUpdateRequesting.value = true;
     try {

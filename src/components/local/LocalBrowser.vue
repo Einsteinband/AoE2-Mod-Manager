@@ -644,9 +644,19 @@ const update = useLocalUpdate({
   normalizeError,
   showToast,
 });
-const { updateNotice, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
+const { updateNotice, updateConclusion, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
 // R190：应用内更新（仅安装版可用；Portable / unknown 的 appUpdateView 恒为 null）
 const { appUpdateView, canStartAppUpdate, startAutoUpdate, cancelAutoUpdate } = update;
+
+/**
+ * 面板展示数据（R214）：优先取统一更新结论，通知只负责「是否显示」。
+ *
+ * - `updateNotice` 仍是面板的显示闸门：用户点「稍后」只清通知，不动真实结论，
+ *   所以设置页入口照旧可用；
+ * - 版本 / 日志 / 链接优先来自 `updateConclusion`，避免面板与设置页各拿一份版本；
+ * - 结论被撤回（例如 GitHub 检查失败）时退回旧通知文案，只展示下载入口、不再提供应用内安装。
+ */
+const updateNoticeView = computed(() => updateConclusion.value ?? updateNotice.value);
 
 // ---------------- 可更新视图：批量选择 + 批量更新 ----------------
 const batchUpdate = useLocalBatchUpdate({
@@ -750,7 +760,7 @@ async function openLanzouPage() {
 
 /** 面板内「Release 页面」链接：拉系统浏览器打开 Release 地址（不关闭面板） */
 async function openReleasePage() {
-  const url = updateNotice.value?.releaseUrl;
+  const url = updateNoticeView.value?.releaseUrl;
   if (!url) return;
   try {
     await openExternalUrl(url);
@@ -1300,19 +1310,19 @@ defineExpose({
 
   <!-- 版本更新通知面板（右下角常驻，内含双语更新日志 + 安装版的应用内更新） -->
   <UpdateNoticePanel
-    v-if="updateNotice"
-    :version="updateNotice.version"
-    :current-version="updateNotice.currentVersion"
-    :release-url="updateNotice.releaseUrl"
-    :notes="updateNotice.notes"
-    :release-name="updateNotice.releaseName"
+    v-if="updateNotice && updateNoticeView"
+    :version="updateNoticeView.version"
+    :current-version="updateNoticeView.currentVersion"
+    :release-url="updateNoticeView.releaseUrl"
+    :notes="updateNoticeView.notes"
+    :release-name="updateNoticeView.releaseName"
     :app-update="appUpdateView"
     :app-update-ready="canStartAppUpdate"
     @update-now="openUpdatePage"
     @later="dismissUpdateNotice"
     @open-release="openReleasePage"
     @open-lanzou="openLanzouPage"
-    @app-update="startAutoUpdate(updateNotice?.version)"
+    @app-update="startAutoUpdate(updateConclusion?.version)"
     @app-cancel="cancelAutoUpdate"
   />
 </template>

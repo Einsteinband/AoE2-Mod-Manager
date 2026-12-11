@@ -138,11 +138,16 @@ vi.mock("../../../composables/local/usePresets", () => ({
 vi.mock("../../../composables/local/useLocalUpdate", () => ({
   useLocalUpdate: () => ({
     updateNotice: ref(null),
+    updateConclusion: ref(null),
     updatingEntryId: ref(null),
     handleUpdateMod: vi.fn(),
     runStartupUpdateCheck: vi.fn(),
     openUpdatePage: vi.fn(),
     dismissUpdateNotice: vi.fn(),
+    appUpdateView: ref(null),
+    canStartAppUpdate: ref(false),
+    startAutoUpdate: vi.fn(),
+    cancelAutoUpdate: vi.fn(),
   }),
 }));
 

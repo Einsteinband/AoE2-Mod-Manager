@@ -4,7 +4,9 @@ import {
   canStartUpdate,
   isBusyStage,
   normalizeUpdateSnapshot,
+  normalizeVersionLabel,
   progressPercent,
+  sameReleaseVersion,
 } from "../updateFlow";
 
 /**
@@ -122,5 +124,26 @@ describe("isBusyStage / canStartUpdate", () => {
       expect(isBusyStage(stage)).toBe(false);
       expect(canStartUpdate(stage)).toBe(true);
     }
+  });
+});
+
+describe("版本号双源一致性（R207）", () => {
+  it("归一化去掉 v 前缀、空白与大小写差异", () => {
+    expect(normalizeVersionLabel(" v0.6.4 ")).toBe("0.6.4");
+    expect(normalizeVersionLabel("0.6.4")).toBe("0.6.4");
+    expect(normalizeVersionLabel(null)).toBe("");
+    expect(normalizeVersionLabel(undefined)).toBe("");
+  });
+
+  it("同一版本的不同写法判为一致，不同版本判为不一致", () => {
+    expect(sameReleaseVersion("v0.6.4", "0.6.4")).toBe(true);
+    expect(sameReleaseVersion(" 0.6.4 ", "V0.6.4")).toBe(true);
+    expect(sameReleaseVersion("0.6.4", "0.6.5")).toBe(false);
+  });
+
+  it("任一为空一律视为不一致：宁可只给手动入口", () => {
+    expect(sameReleaseVersion(null, "0.6.4")).toBe(false);
+    expect(sameReleaseVersion("0.6.4", null)).toBe(false);
+    expect(sameReleaseVersion(null, null)).toBe(false);
   });
 });

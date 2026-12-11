@@ -1,0 +1,208 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, mount } from "@vue/test-utils";
+
+/**
+ * 设置 → 关于 的更新入口定向测试（B 级 / R207）
+ *
+ * 覆盖 R206 的第二个缺陷：
+ * - 检查到更新不得自动拉起浏览器；
+ * - 安装版显示应用内更新入口，Portable / unknown 只保留手动入口；
+ * - 只有用户主动点「打开 Release 页面」才调用外链；
+ * - inspect 模式面板里的手动按钮必须真的能打开 Release（不得点了没反应）。
+ *
+ * 控制器（useLocalUpdate / useAppUpdate）按用例注入不同安装类型，避免模块级单例跨用例串状态。
+ */
+const apiMocks = vi.hoisted(() => ({
+  checkUpdate: vi.fn(),
+  openExternalUrl: vi.fn(async () => undefined),
+  appVersion: vi.fn(async () => "0.6.3"),
+  diagnosticsInfo: vi.fn(async () => ({
+    version: "0.6.3",
+    os: "Windows",
+    logDir: "C:/logs",
+    logFile: "C:/logs/a.log",
+    logLines: [],
+  })),
+  openLogsDir: vi.fn(async () => "C:/logs"),
+  fetchGithubReleases: vi.fn(async () => []),
+  renderReleaseMarkdown: vi.fn((text: string) => `<mark>${text}</mark>`),
+}));
+
+vi.mock("vue-i18n", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("vue-i18n")>();
+  return {
+    ...actual,
+    useI18n: () => ({ t: (key: string) => key, locale: { value: "zh" } }),
+  };
+});
+
+vi.mock("../../../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../api")>();
+  return { ...actual, ...apiMocks };
+});
+
+const RELEASE = {
+  currentVersion: "0.6.3",
+  latestVersion: "0.6.4",
+  hasUpdate: true,
+  releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases/tag/v0.6.4",
+  releaseName: "v0.6.4",
+  publishedAt: "2026-12-11T00:00:00Z",
+  notes: "## v0.6.4 - 更新内容\n\n- **测试：** 本地夹具。\n",
+};
+
+type AppState = {
+  kind: "installed" | "portable" | "unknown";
+  /** Updater 清单确认的可安装版本 */
+  installable: string | null;
+  /** 控制器当前暴露的快照（默认按 installable 造一个 available） */
+  view?: unknown;
+  canStart?: boolean;
+};
+
+async function mountAbout(state: AppState) {
+  vi.resetModules();
+  const start = vi.fn(async () => undefined);
+  const refresh = vi.fn(async () => undefined);
+
+  vi.doMock("../../../composables/local/useLocalUpdate", async () => {
+    const { ref, computed } = await import("vue");
+    const installStatus = ref({
+      kind: state.kind,
+      reason: "fixture",
+      autoUpdate: state.kind === "installed",
+    });
+    const installableVersion = ref(state.installable);
+    const appUpdateView = ref(
+      state.view !== undefined
+        ? state.view
+        : state.installable
+          ? {
+              stage: "available",
+              receivedBytes: 0,
+              totalBytes: null,
+              version: state.installable,
+              message: null,
+            }
+          : null,
+    );
+    return {
+      useAppUpdate: () => ({
+        installStatus,
+        installableVersion,
+        appUpdateView,
+        canStartAppUpdate: computed(() => state.canStart !== false),
+        matchesInstallable: (v: string | null | undefined) =>
+          !!v && v.replace(/^v/, "") === state.installable,
+        refreshInstallable: refresh,
+        startAutoUpdate: start,
+      }),
+      useLocalUpdate: () => {
+        throw new Error("AboutTab 不应调用 useLocalUpdate");
+      },
+    };
+  });
+
+  const AboutTab = (await import("../AboutTab.vue")).default;
+  const wrapper = mount(AboutTab, { attachTo: document.body });
+  await flushPromises();
+  return { wrapper, start, refresh };
+}
+
+function findByText(wrapper: ReturnType<typeof mount>, text: string) {
+  return wrapper.findAll("button").find((b) => b.text().includes(text)) ?? null;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  apiMocks.checkUpdate.mockResolvedValue({ ...RELEASE });
+});
+
+afterEach(() => {
+  document.body.innerHTML = "";
+});
+
+describe("设置页检查更新（R207）", () => {
+  it("检查到更新不自动打开浏览器，并刷新清单结论", async () => {
+    const { wrapper, refresh } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    const check = findByText(wrapper, "settings.checkUpdate");
+    expect(check).not.toBeNull();
+    await check!.trigger("click");
+    await flushPromises();
+
+    expect(apiMocks.checkUpdate).toHaveBeenCalledTimes(1);
+    expect(apiMocks.openExternalUrl).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("settings.found");
+  });
+
+  it("安装版显示应用内更新按钮，点击把本次检查到的版本交给控制器", async () => {
+    const { wrapper, start } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    const inApp = findByText(wrapper, "update.autoStart");
+    expect(inApp).not.toBeNull();
+    await inApp!.trigger("click");
+    expect(start).toHaveBeenCalledWith("0.6.4");
+  });
+
+  it("Portable 不显示应用内更新按钮，只保留手动入口", async () => {
+    const { wrapper } = await mountAbout({ kind: "portable", installable: null });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
+    expect(findByText(wrapper, "settings.openRelease")).not.toBeNull();
+  });
+
+  it("unknown 不显示应用内更新按钮", async () => {
+    const { wrapper } = await mountAbout({ kind: "unknown", installable: null });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
+  });
+
+  it("清单版本与检查结果不一致时不显示应用内更新按钮", async () => {
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.3" });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
+  });
+
+  it("只有主动点「打开 Release 页面」才调用外链", async () => {
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+    expect(apiMocks.openExternalUrl).not.toHaveBeenCalled();
+
+    await findByText(wrapper, "settings.openRelease")!.trigger("click");
+    await flushPromises();
+    expect(apiMocks.openExternalUrl).toHaveBeenCalledWith(RELEASE.releaseUrl);
+  });
+
+  it("inspect 模式不渲染操作栏：不存在「点了没反应」的手动按钮，关闭按钮可关闭面板", async () => {
+    const { wrapper } = await mountAbout({ kind: "portable", installable: null });
+    await findByText(wrapper, "settings.previewUpdate")!.trigger("click");
+    await flushPromises();
+
+    const panel = document.body.querySelector(".version-update-panel");
+    expect(panel).not.toBeNull();
+    // 面板在 inspect 模式下整体隐藏 footer，因此不会出现任何无响应的更新按钮
+    expect(panel!.querySelector(".vup-foot")).toBeNull();
+    expect(
+      Array.from(panel!.querySelectorAll("button")).some((b) =>
+        b.textContent?.includes("update.updateNow"),
+      ),
+    ).toBe(false);
+
+    (panel!.querySelector(".vup-x") as HTMLElement).dispatchEvent(
+      new MouseEvent("click", { bubbles: true }),
+    );
+    await flushPromises();
+    expect(document.body.querySelector(".version-update-panel")).toBeNull();
+    void wrapper;
+  });
+});

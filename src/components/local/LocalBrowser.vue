@@ -1312,7 +1312,7 @@ defineExpose({
     @later="dismissUpdateNotice"
     @open-release="openReleasePage"
     @open-lanzou="openLanzouPage"
-    @app-update="startAutoUpdate"
+    @app-update="startAutoUpdate(updateNotice?.version)"
     @app-cancel="cancelAutoUpdate"
   />
 </template>

@@ -141,7 +141,8 @@ describe("关于页更新历史（内置数据）", () => {
     expect(openExternalUrl).toHaveBeenCalledWith("https://github.com/Einsteinband/AoE2-Mod-Manager");
   });
 
-  it("在线检查更新仍然可用，并在有更新时跳到 Release 页面", async () => {
+  // R207：检查更新只做检查，不再自动拉起浏览器（旧断言编码的正是 R206 记录的缺陷）
+  it("在线检查更新仍然可用，有更新时只展示结果、不自动跳 Release 页面", async () => {
     vi.mocked(checkUpdate).mockResolvedValue({
       currentVersion: "0.5.2",
       latestVersion: "0.6.0",
@@ -161,10 +162,10 @@ describe("关于页更新历史（内置数据）", () => {
     await flushPromises();
 
     expect(checkUpdate).toHaveBeenCalledTimes(1);
-    expect(openExternalUrl).toHaveBeenCalledWith(
-      "https://github.com/Einsteinband/AoE2-Mod-Manager/releases/tag/v0.6.0",
-    );
+    expect(openExternalUrl).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain("settings.found");
+    // 手动入口仍然保留：只有用户主动点它才打开外链
+    expect(wrapper.findAll("button").some((b) => b.text().includes("settings.openRelease"))).toBe(true);
     // 更新历史与这条路互不影响：本地归档仍在
     expect(releaseHistory.length).toBeGreaterThan(0);
   });

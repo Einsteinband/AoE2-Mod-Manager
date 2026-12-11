@@ -130,3 +130,27 @@ export function progressPercent(snapshot: UpdateSnapshot): number | null {
 export function canStartUpdate(stage: UpdateStage): boolean {
   return !isBusyStage(stage) && stage !== "installing";
 }
+
+/**
+ * 版本号归一化（R207）：去掉 `v` 前缀、首尾空白并统一小写。
+ *
+ * GitHub Releases API、`latest.json` 清单、`.sig` 的 trusted comment 三处版本写法不保证一致
+ * （`v0.6.4` / `0.6.4` / 前后带空格），比较前必须归一化，否则会把同一个版本判成两个。
+ */
+export function normalizeVersionLabel(value: string | null | undefined): string {
+  return (value ?? "").trim().toLowerCase().replace(/^v/, "");
+}
+
+/**
+ * 两个数据源是否指向**同一个版本**。
+ *
+ * 任一为空一律返回 `false`（宁可只给手动下载入口）：
+ * 版本不一致时启动安装属于「装错包」，代价远大于少一个按钮。
+ */
+export function sameReleaseVersion(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const left = normalizeVersionLabel(a);
+  return left !== "" && left === normalizeVersionLabel(b);
+}

@@ -18,8 +18,10 @@ import {
   openExternalUrl,
   openLogsDir,
 } from "../../api";
-import { msgText, normalizeBackendError, type Msg } from "../../format";
+import { msgText, normalizeBackendError, formatBytes, translateBackendMessage, type Msg } from "../../format";
 import { releaseHistory, type ReleaseHistoryEntry } from "../../releaseHistory";
+import { progressPercent } from "../../update/updateFlow";
+import { useAppUpdate } from "../../composables/local/useLocalUpdate";
 import type { UpdateInfo } from "../../types";
 import ReleaseHistoryList from "../ReleaseHistoryList.vue";
 import UpdateNoticePanel from "../UpdateNoticePanel.vue";
@@ -99,6 +101,99 @@ let cooldownTimer: number | null = null;
 const canCheck = computed(() => !checking.value && cooldownLeft.value === 0);
 const hasUpdate = computed(() => latest.value?.hasUpdate === true);
 
+// ---------------- R207：应用内更新（安装版） ----------------
+
+/**
+ * 复用本地页的同一个更新控制器（模块级单例）。
+ * 这里**不新建**实例：否则会重复订阅 update:state、重复探测清单，且两边状态互不相通。
+ */
+const appUpdate = useAppUpdate();
+const {
+  installStatus,
+  appUpdateView,
+  canStartAppUpdate,
+  matchesInstallable,
+  refreshInstallable,
+  startAutoUpdate,
+} = appUpdate;
+
+/**
+ * 是否显示「应用内更新」按钮：
+ * 安装版 + 本次检查确实有更新 + Updater 清单确认的可安装版本与本次检查版本一致。
+ * 两个数据源不一致（例如 Release 已删除、清单仍指向旧版本）时只保留手动入口。
+ */
+const canOfferInApp = computed<boolean>(
+  () =>
+    installStatus.value.kind === "installed" &&
+    latest.value?.hasUpdate === true &&
+    matchesInstallable(latest.value?.latestVersion),
+);
+
+const appStage = computed(() => appUpdateView.value?.stage ?? "idle");
+
+const appRunning = computed(
+  () =>
+    appStage.value === "downloading" ||
+    appStage.value === "verifying" ||
+    appStage.value === "installing",
+);
+
+/** 失败 / 取消后按钮变成「重试」，其余是「应用内更新」 */
+const appActionLabel = computed(() =>
+  appStage.value === "failed" || appStage.value === "cancelled"
+    ? t("update.autoRetry")
+    : t("update.autoStart"),
+);
+
+const appStageText = computed<string | null>(() => {
+  switch (appStage.value) {
+    case "checking":
+      return t("update.autoChecking");
+    case "downloading":
+      return t("update.autoDownloading");
+    case "verifying":
+      return t("update.autoVerifying");
+    case "installing":
+      return t("update.autoInstalling");
+    case "completed":
+      return t("update.autoCompleted");
+    case "failed":
+      return t("update.autoFailed");
+    case "cancelled":
+      return t("update.autoCancelled");
+    default:
+      return null;
+  }
+});
+
+/** 进度文字：总大小未知时只报已下载量，绝不伪造百分比 */
+const appProgressText = computed<string | null>(() => {
+  const snapshot = appUpdateView.value;
+  if (!snapshot) return null;
+  if (snapshot.stage !== "downloading" && snapshot.stage !== "verifying") return null;
+  if (snapshot.receivedBytes <= 0) return null;
+  const received = formatBytes(snapshot.receivedBytes);
+  const percent = progressPercent(snapshot);
+  if (percent !== null && snapshot.totalBytes) {
+    return t("update.autoProgress", {
+      received,
+      total: formatBytes(snapshot.totalBytes),
+      percent,
+    });
+  }
+  return t("update.autoProgressUnknown", { received });
+});
+
+const appErrorText = computed<string | null>(() => {
+  const message = appUpdateView.value?.message;
+  return message ? translateBackendMessage(message) : null;
+});
+
+/** 用户点「应用内更新」：把本次检查到的版本交给控制器做双源一致校验后再启动 */
+async function startInApp(): Promise<void> {
+  await startAutoUpdate(latest.value?.latestVersion ?? null);
+}
+
 /** 冷却倒计时：250ms 一跳，归零后自动清掉定时器 */
 function startCooldownTimer() {
   const tick = () => {
@@ -145,11 +240,10 @@ async function runCheck(): Promise<void> {
     version.value = info.currentVersion || version.value;
     enterCooldown();
     if (info.hasUpdate) {
-      try {
-        await openExternalUrl(info.releaseUrl);
-      } catch (e) {
-        checkError.value = normalizeBackendError(e);
-      }
+      // R207：检查更新只做检查，绝不自动拉起浏览器。
+      // 安装版顺手刷新 Updater 清单结论，把「应用内更新」按钮的前提凑齐；
+      // 清单拿不到（Release 已删除 / 断网）会清空结论，只剩手动入口。
+      await refreshInstallable();
     }
   } catch (e) {
     checkError.value = normalizeBackendError(e);
@@ -336,6 +430,25 @@ onBeforeUnmount(() => {
       <p v-if="latest?.publishedAt" class="note">
         {{ t("settings.publishedAt", { time: latest.publishedAt }) }}
       </p>
+
+      <!-- R207：安装版的应用内更新入口；Portable / unknown 不渲染，只保留手动入口 -->
+      <div v-if="canOfferInApp" class="about-app-update">
+        <p v-if="appStageText" class="settings-status" :class="{ bad: appStage === 'failed' }">
+          {{ appStageText }}
+        </p>
+        <p v-if="appProgressText" class="settings-status note">{{ appProgressText }}</p>
+        <p v-if="appErrorText" class="settings-status bad">{{ appErrorText }}</p>
+        <button
+          type="button"
+          class="settings-check"
+          :disabled="!canStartAppUpdate || appRunning"
+          @click="startInApp"
+        >
+          {{ appActionLabel }}
+        </button>
+      </div>
+
+      <!-- 手动入口：只有用户主动点这里才打开 GitHub -->
       <button type="button" class="settings-release" @click="openRelease">
         {{ t("settings.openRelease") }}
       </button>
@@ -428,6 +541,7 @@ onBeforeUnmount(() => {
       :release-name="inspectData?.releaseName ?? null"
       :load-error="inspectError"
       @close="inspectOpen = false"
+      @update-now="openInspectRelease"
       @open-release="openInspectRelease"
       @open-lanzou="openInspectLanzou"
     />
@@ -460,6 +574,15 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+/* R207：设置页内的应用内更新区（阶段 / 进度 / 错误 + 触发按钮） */
+.about-app-update {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0;
 }
 
 .about-line {

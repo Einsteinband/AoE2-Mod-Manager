@@ -8,10 +8,15 @@
  * 启动检查用 check_update（无防抖）+ 前端 10 分钟节流，失败静默，
  * 没网 / GitHub 限流不应该在界面上刷错误；
  * 应用内更新只在 confirmed `installed` 且用户点按钮后才动，Portable / unknown 永不放行。
+ *
+ * R207 结构调整：状态从「每次调用新建一份」改为**控制器 + 模块级单例**。
+ * 原因：设置 → 关于（AboutTab）在切 Tab 时反复挂载 / 卸载，若各自新建实例，
+ * 会重复订阅 update:state、重复探测清单，且两边看到的状态互不相通。
+ * 现在 `useLocalUpdate`（本地页）与 `useAppUpdate`（设置页等只读消费方）
+ * 拿到的是同一个控制器，整个应用只订阅一次、只探测一次。
  */
-import { ref, computed, type ComputedRef, onUnmounted } from "vue";
+import { ref, computed, type ComputedRef } from "vue";
 import { useI18n } from "vue-i18n";
-import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   checkUpdate,
   installStatus as fetchInstallStatus,
@@ -34,6 +39,7 @@ import { UNKNOWN_INSTALL_STATUS } from "../../update/installKind";
 import {
   IDLE_UPDATE_SNAPSHOT,
   canStartUpdate,
+  sameReleaseVersion,
   type UpdateSnapshot,
 } from "../../update/updateFlow";
 import type { InstallStatus, ModEntry } from "../../types";
@@ -77,31 +83,27 @@ function writeLastCheckAt(): void {
   }
 }
 
-/**
- * 安装类型一次性读取（R189）。
- *
- * - **模块级单飞**：多个组件挂载 / 多次调用也只读一次注册表，避免无意义的重复 IPC 与磁盘/注册表读取；
- * - **不缓存到磁盘**：注册表与安装目录可能在两次运行之间变化，跨会话缓存只会让判断过期；
- * - **永不 reject**：`api.installStatus()` 内部已把错误与脏数据收敛成 `unknown`，
- *   失败不阻断启动，只让自动更新继续不可用。
- */
-let installStatusRequest: Promise<InstallStatus> | null = null;
+/** 文案函数：与 vue-i18n 的 t 兼容的最小子集，便于控制器脱离 setup 上下文单测 */
+export type Translate = (key: string, named?: Record<string, unknown>) => string;
 
-function loadInstallStatusOnce(): Promise<InstallStatus> {
-  if (!installStatusRequest) {
-    installStatusRequest = fetchInstallStatus().catch(() => ({ ...UNKNOWN_INSTALL_STATUS }));
-  }
-  return installStatusRequest;
-}
-
-export function useLocalUpdate(deps: {
+/** 控制器依赖：LocalBrowser 注入真实实现，设置页等只读消费方注入无副作用兜底实现 */
+export interface LocalUpdateDeps {
   /** 有未保存排序改动时为 true：此时不允许静默丢弃顺序 */
   blocksRescan: ComputedRef<boolean>;
   rescan: () => Promise<void>;
   normalizeError: (e: unknown) => string;
   showToast: (text: string, kind?: "ok" | "error") => void;
-}) {
-  const { t } = useI18n();
+  translate: Translate;
+}
+
+/**
+ * 应用内更新控制器：一份状态 + 一份订阅。
+ * 生产环境由模块级单例持有；测试直接构造，互不污染。
+ */
+export function createUpdateController(initialDeps: LocalUpdateDeps) {
+  let deps = initialDeps;
+  const tr = (key: string, named?: Record<string, unknown>): string =>
+    deps.translate(key, named);
 
   /** 启动时检查到的版本更新提示（右下角常驻，可点击跳转、可手动关闭） */
   const updateNotice = ref<UpdateNotice | null>(null);
@@ -113,11 +115,29 @@ export function useLocalUpdate(deps: {
   const installStatus = ref<InstallStatus>({ ...UNKNOWN_INSTALL_STATUS });
 
   /**
+   * 安装类型一次性读取（R189）。
+   *
+   * - **单飞**：同一控制器内多组件 / 多次调用只读一次注册表，避免无意义的重复 IPC 与磁盘/注册表读取；
+   * - **不缓存到磁盘**：注册表与安装目录可能在两次运行之间变化，跨会话缓存只会让判断过期；
+   * - **永不 reject**：`api.installStatus()` 内部已把错误与脏数据收敛成 `unknown`，
+   *   失败不阻断启动，只让自动更新继续不可用。
+   */
+  let installStatusRequest: Promise<InstallStatus> | null = null;
+
+  function loadInstallStatusOnce(): Promise<InstallStatus> {
+    if (!installStatusRequest) {
+      installStatusRequest = fetchInstallStatus().catch(() => ({
+        ...UNKNOWN_INSTALL_STATUS,
+      }));
+    }
+    return installStatusRequest;
+  }
+
+  /**
    * 是否允许应用内自动更新（R190 起由下载/验签/安装流程消费）。
    *
    * 判定只看 `kind`：Portable 与 unknown 一律 false —— unknown 按 Portable 同等保守处理，
-   * 绝不因为「可能是安装版」就放行。本轮不新增任何自动更新 UI，保留现有
-   * 「打开 Release 页手动下载」的能力（对三种类型都可用）。
+   * 绝不因为「可能是安装版」就放行。
    */
   const canAutoUpdate = computed<boolean>(() => installStatus.value.kind === "installed");
 
@@ -151,6 +171,15 @@ export function useLocalUpdate(deps: {
   );
 
   /**
+   * 通知里的版本（GitHub API 数据源）与 updater 清单里的可安装版本是否一致。
+   * 两个数据源必须指向同一版本才允许展示 / 启动应用内更新：
+   * 清单可能已被替换、Release 可能已被删除，版本不一致时装错包比“不装”严重得多。
+   */
+  const noticeMatchesInstallable = computed<boolean>(() =>
+    sameReleaseVersion(updateNotice.value?.version, installableVersion.value),
+  );
+
+  /**
    * 是否允许点击应用内更新按钮：
    * 已确认可安装 + 当前没有别的动作在跑（防重复点击、防并行下载）。
    */
@@ -164,8 +193,14 @@ export function useLocalUpdate(deps: {
 
   /**
    * 面板要展示的进度快照。
-   * 只有「用户真的启动过」或「Rust 正在下载/验签/安装」时才向上暴露，
-   * 避免启动时那次静默探测失败（例如 latest.json 还没发布）在界面上刷一条错误。
+   *
+   * R207 修复（R206 根因）：旧实现只在 `running || installStarted` 时暴露快照，
+   * 而 `installStarted` 只在 `startAutoUpdate()` 里置位、`startAutoUpdate()` 又只能由
+   * 面板按钮触发 —— 面板按钮又以本快照非空为前提，形成死锁，首次永远看不到入口。
+   * 现在只要「已确认可安装 + 清单版本与通知版本一致」就暴露 available 快照：
+   * - Portable / unknown：`inAppAvailable=false`，仍为 null（手动入口不变）；
+   * - 探测失败：stage=failed 且 installableVersion 已清空，仍为 null（不刷错误）；
+   * - 已在下载 / 验签 / 安装：无视版本比对照常展示进度（用户已经启动了这次安装）。
    */
   const appUpdateView = computed<UpdateSnapshot | null>(() => {
     const snapshot = updateSnapshot.value;
@@ -174,13 +209,17 @@ export function useLocalUpdate(deps: {
       snapshot.stage === "verifying" ||
       snapshot.stage === "installing";
     if (running || installStarted.value) return snapshot;
+    if (
+      snapshot.stage === "available" &&
+      inAppAvailable.value &&
+      noticeMatchesInstallable.value
+    ) {
+      return snapshot;
+    }
     return null;
   });
 
-  /** 状态事件订阅；组件卸载 / 面板销毁时解除，避免多份监听互相覆盖 */
-  let detachUpdateState: UnlistenFn | null = null;
-  let disposed = false;
-
+  /** 状态事件订阅；整个应用只订阅一次（控制器单例） */
   void onUpdateState((snapshot) => {
     updateSnapshot.value = snapshot;
     if (snapshot.stage === "available" && snapshot.version) {
@@ -190,22 +229,13 @@ export function useLocalUpdate(deps: {
       // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度展示
       installStarted.value = true;
     }
-  })
-    .then((fn) => {
-      if (disposed) {
-        fn();
-        return;
-      }
-      detachUpdateState = fn;
-    })
-    .catch(() => {
-      /* 事件订阅失败只影响进度实时性：面板仍可通过 update_state 读取一次 */
-    });
+  }).catch(() => {
+    /* 事件订阅失败只影响进度实时性：面板仍可通过 update_state 读取一次 */
+  });
 
   // 挂载时对齐一次后端状态：避免重载后继续显示上一轮的残留进度
   void fetchUpdateState()
     .then((snapshot) => {
-      if (disposed) return;
       updateSnapshot.value = snapshot;
       if (snapshot.stage === "available" && snapshot.version) {
         installableVersion.value = snapshot.version;
@@ -216,7 +246,29 @@ export function useLocalUpdate(deps: {
     });
 
   /**
-   * 探测一次「是否有可安装的新版本」（R190）。
+   * 重新向 Updater 清单确认「可安装版本」（R207 起对设置页开放）。
+   *
+   * - 只在 confirmed `installed` 时发起：Portable / unknown 永远不请求清单；
+   * - 失败即清空 `installableVersion`：宁可只给手动入口，也不展示装不成的按钮；
+   * - 成功但清单说「没有更新」时同样清空，避免旧结论残留。
+   */
+  async function refreshInstallable(): Promise<void> {
+    const status = await loadInstallStatusOnce();
+    installStatus.value = status;
+    if (!(status.kind === "installed" && status.autoUpdate)) {
+      installableVersion.value = null;
+      return;
+    }
+    try {
+      const outcome = await updateCheck();
+      installableVersion.value = outcome.available && outcome.version ? outcome.version : null;
+    } catch {
+      installableVersion.value = null;
+    }
+  }
+
+  /**
+   * 探测一次「是否有可安装的新版本」（R190 / R207）。
    *
    * - 只在 confirmed `installed` 时发起：Portable / unknown 永远不请求 Updater 清单；
    * - 每次运行最多一次（`probed` 闸门），不因为组件重新挂载或语言切换重复请求；
@@ -227,34 +279,30 @@ export function useLocalUpdate(deps: {
   function probeInstallableUpdate(): void {
     if (probed) return;
     probed = true;
-    if (window.navigator.onLine === false) return;
+    if (typeof window !== "undefined" && window.navigator.onLine === false) return;
     void loadInstallStatusOnce().then((status) => {
       installStatus.value = status;
       if (!(status.kind === "installed" && status.autoUpdate)) return;
-      void updateCheck()
-        .then((outcome) => {
-          if (disposed) return;
-          if (outcome.available && outcome.version) {
-            installableVersion.value = outcome.version;
-          }
-        })
-        .catch(() => {
-          /* 清单不可用：保持「无应用内更新」，手动下载仍然可用 */
-        });
+      void refreshInstallable();
     });
   }
 
   /**
    * 启动应用内更新（检查 → 下载 → 验签 → 安装全部由 Rust 完成）。
+   *
+   * `expectedVersion` 是调用方看到的版本（面板来自通知，设置页来自本次检查结果）：
+   * 与 Updater 清单确认的可安装版本不一致时**拒绝启动**，避免双源不一致时装错包。
    * Windows 上安装器启动后进程会直接退出，正常情况下这个 Promise 不会解析。
    */
-  async function startAutoUpdate(): Promise<void> {
+  async function startAutoUpdate(expectedVersion?: string | null): Promise<void> {
+    const target = expectedVersion ?? updateNotice.value?.version ?? null;
+    if (!sameReleaseVersion(target, installableVersion.value)) return;
     if (!canStartAppUpdate.value) return;
     installStarted.value = true;
     appUpdateRequesting.value = true;
     try {
       const result = await updateInstall();
-      if (result === "cancelled") deps.showToast(t("update.autoCancelled"));
+      if (result === "cancelled") deps.showToast(tr("update.autoCancelled"));
     } catch (e) {
       deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
     } finally {
@@ -269,7 +317,7 @@ export function useLocalUpdate(deps: {
   async function cancelAutoUpdate(): Promise<void> {
     try {
       const accepted = await updateCancel();
-      if (accepted) deps.showToast(t("update.autoCancelRequested"));
+      if (accepted) deps.showToast(tr("update.autoCancelRequested"));
     } catch (e) {
       deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
     }
@@ -303,25 +351,15 @@ export function useLocalUpdate(deps: {
   }
 
   // 监听队列任务完成：local_update 类型的任务成功后清除角标 + rescan
-  const offSettled = onTaskSettled((task) => {
+  onTaskSettled((task) => {
     if (task.kind !== "local_update") return;
     if (task.status === "done") {
       if (task.entryId) markUpdated(task.entryId);
-      deps.showToast(t("update.modDoneToast"));
+      deps.showToast(tr("update.modDoneToast"));
       scheduleRescan();
     } else if (task.status === "failed" && task.error) {
       deps.showToast(task.error, "error");
     }
-  });
-
-  onUnmounted(() => {
-    offSettled();
-    disposed = true;
-    if (detachUpdateState) {
-      detachUpdateState();
-      detachUpdateState = null;
-    }
-    if (rescanTimer !== null) window.clearTimeout(rescanTimer);
   });
 
   /**
@@ -334,16 +372,16 @@ export function useLocalUpdate(deps: {
     if (modId <= 0 || updatingEntryId.value) return;
     // v0.6：离线状态下必须拦截下载（本地收藏/备注仍然可用）
     if (sessionPhase.value !== "online") {
-      deps.showToast(t("online.offlineBlocked"), "error");
+      deps.showToast(tr("online.offlineBlocked"), "error");
       return;
     }
     if (deps.blocksRescan.value) {
-      deps.showToast(t("sort.unsavedBlock"), "error");
+      deps.showToast(tr("sort.unsavedBlock"), "error");
       return;
     }
     const result = enqueueLocalUpdate(modId, mod.displayName, mod.id);
     if (!result.accepted && result.reason === "duplicate") {
-      deps.showToast(t("downloader.alreadyQueued"), "error");
+      deps.showToast(tr("downloader.alreadyQueued"), "error");
     }
   }
 
@@ -369,6 +407,10 @@ export function useLocalUpdate(deps: {
       const info = await checkUpdate();
       writeLastCheckAt();
       if (!info?.hasUpdate) return;
+      if (!sameReleaseVersion(info.latestVersion, updateSnapshot.value.version)) {
+        // 换了新版本：上一轮安装尝试的进度 / 失败态不应带到新提示上
+        installStarted.value = false;
+      }
       updateNotice.value = {
         version: info.latestVersion,
         currentVersion: info.currentVersion,
@@ -399,24 +441,93 @@ export function useLocalUpdate(deps: {
     updateNotice.value = null;
   }
 
+  /**
+   * 设置页消费用：本次检查到的版本是否等于 Updater 清单确认的可安装版本。
+   * 供 AboutTab 决定是否显示「应用内更新」按钮（避免 GitHub API 与清单两条数据源串版本）。
+   */
+  function matchesInstallable(version: string | null | undefined): boolean {
+    return sameReleaseVersion(version, installableVersion.value);
+  }
+
   return {
-    updateNotice,
-    installStatus,
-    canAutoUpdate,
-    ensureInstallStatus,
-    // R190：应用内更新（安装版）
-    updateSnapshot,
-    appUpdateView,
-    inAppAvailable,
-    canStartAppUpdate,
-    startAutoUpdate,
-    cancelAutoUpdate,
-    updatingEntryId,
-    handleUpdateMod,
-    runStartupUpdateCheck,
-    openUpdatePage,
-    dismissUpdateNotice,
+    api: {
+      updateNotice,
+      installStatus,
+      canAutoUpdate,
+      ensureInstallStatus,
+      // R190 / R207：应用内更新（安装版）
+      updateSnapshot,
+      appUpdateView,
+      inAppAvailable,
+      canStartAppUpdate,
+      installableVersion,
+      noticeMatchesInstallable,
+      matchesInstallable,
+      refreshInstallable,
+      startAutoUpdate,
+      cancelAutoUpdate,
+      updatingEntryId,
+      handleUpdateMod,
+      runStartupUpdateCheck,
+      openUpdatePage,
+      dismissUpdateNotice,
+    },
+    /** 后挂载的消费方用真实依赖覆盖兜底依赖（例如设置页先于本地页创建单例） */
+    setDeps(next: LocalUpdateDeps): void {
+      deps = next;
+    },
   };
 }
 
-export type LocalUpdate = ReturnType<typeof useLocalUpdate>;
+export type UpdateController = ReturnType<typeof createUpdateController>;
+export type LocalUpdate = UpdateController["api"];
+
+/** 模块级单例：整个应用只有一份更新状态、一份事件订阅、一次清单探测 */
+let sharedController: UpdateController | null = null;
+
+/** 只读消费方的兜底依赖：不弹 toast、不触发 rescan（真实依赖由本地页覆盖） */
+const FALLBACK_DEPS: LocalUpdateDeps = {
+  blocksRescan: computed(() => false),
+  rescan: async () => undefined,
+  normalizeError: (e) => String(e),
+  showToast: () => undefined,
+  translate: (key) => key,
+};
+
+function wrapTranslate(t: (key: string, named?: Record<string, unknown>) => unknown): Translate {
+  return (key, named) => String(named ? t(key, named) : t(key));
+}
+
+/**
+ * 本地页入口：注入真实依赖（toast / rescan / 排序闸门），返回共享控制器。
+ * 重复调用只更新依赖，不会新建实例。
+ */
+export function useLocalUpdate(deps: Omit<LocalUpdateDeps, "translate">): LocalUpdate {
+  const { t } = useI18n();
+  const withTranslate: LocalUpdateDeps = {
+    ...deps,
+    translate: wrapTranslate(t as (key: string, named?: Record<string, unknown>) => unknown),
+  };
+  if (!sharedController) {
+    sharedController = createUpdateController(withTranslate);
+  } else {
+    sharedController.setDeps(withTranslate);
+  }
+  return sharedController.api;
+}
+
+/**
+ * 设置页等只读消费方入口：复用同一个控制器。
+ *
+ * 只读消费方不注入 toast / rescan（避免在设置页里制造与本地页不同的副作用），
+ * 一旦本地页挂载过，其真实依赖会成为共享依赖。
+ */
+export function useAppUpdate(): LocalUpdate {
+  if (sharedController) return sharedController.api;
+  const { t } = useI18n();
+  sharedController = createUpdateController({
+    ...FALLBACK_DEPS,
+    translate: wrapTranslate(t as (key: string, named?: Record<string, unknown>) => unknown),
+  });
+  return sharedController.api;
+}

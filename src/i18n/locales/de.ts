@@ -231,6 +231,8 @@ export default {
     autoRetry: "Erneut versuchen",
     autoCancel: "Installation abbrechen",
     autoHint: "Nach dem Download wird die Signatur geprüft; die Installation startest du selbst.",
+    downloadSourceGithub: "Download-Quelle: GitHub",
+    downloadSourceLocal: "Download-Quelle: lokaler Testdienst (127.0.0.1:8787)",
     autoManual: "Manuell herunterladen",
     autoChecking: "Suche nach installierbarer Version…",
     autoDownloading: "Update-Paket wird heruntergeladen…",

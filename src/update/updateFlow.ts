@@ -40,6 +40,14 @@ export interface PendingUpdate {
 /** `update_state` 命令 / `update:state` 事件的载荷 */
 export interface UpdateSnapshot {
   stage: UpdateStage;
+  /**
+   * 当前运行版本（R223）。
+   *
+   * 「当前装的是哪一版」是本地事实，Rust 每次读快照都会填。前端判断待安装包
+   * 是否更高时必须优先用它，**不能**只依赖 GitHub / 清单探测结果——那两者都可能失败。
+   * 旧后端不返回该字段时归一化为空串（此时退回检查事实里的 currentVersion）。
+   */
+  currentVersion?: string;
   /** 已下载字节数 */
   receivedBytes: number;
   /** 总字节数；服务端未给 Content-Length 时为 null（**不得**当成 0 或已完成） */
@@ -64,6 +72,7 @@ export interface UpdateCheckOutcome {
 /** 安全兜底：任何异常都按「空闲、无任务」处理，不显示残留进度 */
 export const IDLE_UPDATE_SNAPSHOT: UpdateSnapshot = {
   stage: "idle",
+  currentVersion: "",
   receivedBytes: 0,
   totalBytes: null,
   version: null,
@@ -130,6 +139,8 @@ export function normalizeUpdateSnapshot(raw: unknown): UpdateSnapshot {
   const message = typeof source.message === "string" ? source.message.trim() : "";
   return {
     stage: source.stage,
+    currentVersion:
+      typeof source.currentVersion === "string" ? source.currentVersion.trim() : "",
     receivedBytes: nonNegative(source.receivedBytes),
     totalBytes: total,
     version: version ? version : null,

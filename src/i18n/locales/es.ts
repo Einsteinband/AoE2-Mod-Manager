@@ -244,6 +244,8 @@ export default {
     autoRetry: "Reintentar",
     autoCancel: "Cancelar instalación",
     autoHint: "El paquete se verifica tras la descarga; tú decides cuándo instalar.",
+    downloadSourceGithub: "Origen de la descarga: GitHub",
+    downloadSourceLocal: "Origen de la descarga: servicio de prueba local (127.0.0.1:8787)",
     autoManual: "Descarga manual",
     autoChecking: "Comprobando si hay una versión instalable…",
     autoDownloading: "Descargando el paquete de actualización…",

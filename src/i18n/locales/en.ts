@@ -231,6 +231,8 @@ export default {
     autoRetry: "Retry",
     autoCancel: "Cancel install",
     autoHint: "The package is verified after download; you decide when to install.",
+    downloadSourceGithub: "Download source: GitHub",
+    downloadSourceLocal: "Download source: local test service (127.0.0.1:8787)",
     autoManual: "Manual download",
     autoChecking: "Checking for an installable version…",
     autoDownloading: "Downloading the update package…",

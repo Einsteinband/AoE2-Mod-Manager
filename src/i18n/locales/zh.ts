@@ -230,6 +230,8 @@ export default {
     autoRetry: "重试",
     autoCancel: "取消安装",
     autoHint: "更新包下载后会先校验签名，再由你决定何时安装。",
+    downloadSourceGithub: "下载源：GitHub",
+    downloadSourceLocal: "下载源：本地测试服务（127.0.0.1:8787）",
     autoManual: "手动下载",
     autoChecking: "正在检查可安装版本…",
     autoDownloading: "正在下载更新包…",

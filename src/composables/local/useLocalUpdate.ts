@@ -260,6 +260,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
         autoUpdate: installStatus.value.autoUpdate,
         stage: updateSnapshot.value.stage,
         started: installStarted.value,
+        // R223：当前版本来自本地快照（Rust 每次读状态都填），不依赖检查是否成功
+        currentVersion: updateSnapshot.value.currentVersion ?? null,
         pending: updateSnapshot.value.pending,
       },
       dismissedVersion: dismissedVersion.value,
@@ -369,8 +371,16 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     if (running) return snapshot;
     // R220：下载 + 验签完成，停在这里等用户点「立即安装」。
     // 只有统一状态仍认可这个待安装包时才展示（版本陈旧 / 已装好 / 非安装版一律不展示）。
+    //
+    // R223：**阶段用语由统一状态决定**。后端「检查清单」会把 stage 写成 available
+    // （`update_check` 进入 Available），若这里照抄 stage，两个界面都会把「已有待安装包」
+    // 当成「可以再下载一次」，结果安装入口消失、下载按钮又因 canStartAppUpdate=false 点不动。
+    // 有 pending 且统一状态为 readyToInstall 时，对外统一报 readyToInstall。
     if (snapshot.stage === "readyToInstall" || updateState.value.status === "readyToInstall") {
-      return updateState.value.status === "readyToInstall" && snapshot.pending ? snapshot : null;
+      if (updateState.value.status !== "readyToInstall" || !snapshot.pending) return null;
+      return snapshot.stage === "readyToInstall"
+        ? snapshot
+        : { ...snapshot, stage: "readyToInstall", version: snapshot.pending.version };
     }
     const canInstall = updateState.value.canInstall;
     if (canInstall && (installStarted.value || snapshot.stage === "available")) {
@@ -766,10 +776,12 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     }
   }
 
-  /** 手动关闭提示（用户不想现在更新） */
+  /** 手动关闭提示（用户不想现在更新，或「稍后安装」） */
   function dismissUpdateNotice(): void {
-    // 只关闭通知展示：真实更新状态与设置页入口都保留
-    const version = updateNotice.value?.version;
+    // 只关闭通知展示：真实更新状态与设置页入口都保留。
+    // R223：待安装状态下通知可能由清单/状态层给出，`updateNotice` 未必有值，
+    // 因此关闭时用统一结论的版本兜底，确保同版本不会再弹回。
+    const version = updateNotice.value?.version ?? updateState.value.version;
     if (version) dismissedVersion.value = version;
     noticeFromManifest = false;
     updateNotice.value = null;

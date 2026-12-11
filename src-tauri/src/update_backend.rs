@@ -93,6 +93,13 @@ pub struct PendingUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSnapshot {
     pub stage: UpdateStage,
+    /// 当前运行版本（R223）。
+    ///
+    /// 由 [`UpdateTaskState::snapshot`] 每次读快照时填入 `crate::update::current_version()`：
+    /// 「当前装的是哪一版」是本地事实，**不允许**只能从联网检查结果里拿到。
+    /// 前端据此判断待安装包是否高于当前版本；没有它，一次失败的 GitHub / 清单探测
+    /// 就会让本地已验签的待安装包凭空消失。
+    pub current_version: String,
     /// 已下载字节数
     pub received_bytes: u64,
     /// 总字节数；服务端未给 Content-Length 时为 None（前端**不得**把它当 0% 或已完成）
@@ -109,6 +116,7 @@ impl Default for UpdateSnapshot {
     fn default() -> Self {
         Self {
             stage: UpdateStage::Idle,
+            current_version: String::new(),
             received_bytes: 0,
             total_bytes: None,
             version: None,
@@ -163,6 +171,8 @@ impl UpdateTaskState {
     pub fn snapshot(&self) -> UpdateSnapshot {
         let mut snapshot = self.lock().clone();
         snapshot.pending = self.pending_lock().clone();
+        // R223：「当前版本」是本地事实，每次读快照都填上，不依赖任何联网检查是否成功
+        snapshot.current_version = crate::update::current_version();
         snapshot
     }
 

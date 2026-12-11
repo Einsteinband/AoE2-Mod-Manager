@@ -975,3 +975,129 @@ describe("待安装包与手动确认（R220）", () => {
   });
 });
 
+/**
+ * R223：本地已有验签通过的待安装包时，展示优先级高于在线检查。
+ *
+ * 用户实际观察到的现象：启动时日志已经打印「已恢复待安装更新包」，
+ * 但界面上既看不到安装入口、也点不动下载。这里锁定两条根因：
+ * 1. 「当前版本」只能从检查结论拿 → 检查失败时待安装包被判定为「无法比较」而隐藏；
+ * 2. 后端检查把 stage 写成 available → 两个界面按 stage 判断，安装入口消失、
+ *    下载入口又被 readyToInstall 挡着，形成死局。
+ */
+describe("本地待安装包优先（R223）", () => {
+  const PENDING = {
+    version: "0.6.5",
+    fileName: "pending-setup.exe",
+    sizeBytes: 3_695_212,
+    downloadedAt: 1_700_000_000_000,
+  };
+
+  /** 后端启动恢复后的第一份快照：带当前版本 + 待安装包 */
+  function restoredSnapshot(stage: UpdateSnapshot["stage"] = "readyToInstall"): UpdateSnapshot {
+    return {
+      stage,
+      currentVersion: "0.6.4",
+      receivedBytes: PENDING.sizeBytes,
+      totalBytes: PENDING.sizeBytes,
+      version: PENDING.version,
+      message: null,
+      pending: { ...PENDING },
+    };
+  }
+
+  it("启动恢复待安装包、完全没有检查结论：直接展示安装入口", async () => {
+    installStatusMock.mockResolvedValue({
+      kind: "installed",
+      reason: "registryMatch",
+      autoUpdate: true,
+    });
+    updateStateMock.mockResolvedValue(restoredSnapshot());
+    const controller = makeController(true);
+    controller.api.ensureInstallStatus();
+    await flushPromises();
+
+    // 完全没有 refreshInstallable / checkUpdateNow：清单与 GitHub 事实都还是 unknown
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.updateState.value.version).toBe("0.6.5");
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+  });
+
+  it("GitHub 检查失败 + 清单探测失败：待安装包仍在，安装入口可用", async () => {
+    const controller = await bootInstalled("installed", { authority: true });
+    pushState?.(restoredSnapshot());
+
+    checkUpdateMock.mockRejectedValueOnce(new Error("offline"));
+    await controller.api.checkUpdateNow().catch(() => undefined);
+    updateCheckMock.mockRejectedValueOnce(new Error("offline"));
+    await controller.api.refreshInstallable();
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.canInstallPending.value).toBe(true);
+    // 有包待装时不允许再下载一次（那会把已验签的包覆盖掉）
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+  });
+
+  it("后端检查把 stage 写成 available：界面仍按 readyToInstall 展示，不出现点不动的下载按钮", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    // update_check 之后的后端快照：stage=available，但 pending 仍在
+    pushState?.(restoredSnapshot("available"));
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.appUpdateView.value?.stage).toBe("readyToInstall");
+    expect(controller.api.appUpdateView.value?.version).toBe("0.6.5");
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+  });
+
+  it("清单给出更高版本时，本地待安装包仍然优先", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.6",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(restoredSnapshot());
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.updateState.value.version).toBe("0.6.5");
+    expect(controller.api.canInstallPending.value).toBe(true);
+  });
+
+  it("多次检查后再推状态：待安装包不丢", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    pushState?.(restoredSnapshot());
+    await controller.api.refreshInstallable();
+    await controller.api.refreshInstallable();
+    updateStateMock.mockResolvedValue(restoredSnapshot());
+    const again = makeController(true);
+    await flushPromises();
+
+    expect(again.api.updateState.value.status).toBe("readyToInstall");
+  });
+
+  it("稍后安装只收起提示：待安装包与安装入口保留，不调用安装命令", async () => {
+    const controller = await bootInstalled("installed", { authority: true });
+    pushState?.(restoredSnapshot());
+    setNotice(controller, "0.6.5");
+    // 安装类型由启动流程读取；这里显式对齐一次，否则准入仍是 unknown
+    controller.api.ensureInstallStatus();
+    await flushPromises();
+
+    controller.api.dismissUpdateNotice();
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.updateState.value.noticeVisible).toBe(false);
+    expect(controller.api.updateSnapshot.value.pending).not.toBeNull();
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(updateInstallPendingMock).not.toHaveBeenCalled();
+  });
+});
+
+

@@ -205,6 +205,11 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateCheckOutcome, String> 
     ensure_auto_update_allowed(kind)?;
 
     // ② 重复操作保护：下载/安装进行中不允许再起一个检查
+    //
+    // R223：检查前先记住「有没有待安装包」。检查只该刷新「清单里有什么」，
+    // 不该把「本地已有验签通过的包、等用户点安装」这个事实冲掉——否则一次检查
+    // 就会把 stage 从 readyToInstall 改成 available，两个界面随后都不再给安装入口。
+    let pending_before = app.state::<UpdateTaskState>().pending();
     {
         let state = app.state::<UpdateTaskState>();
         if !state.begin(UpdateStage::Checking, None) {
@@ -229,13 +234,26 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateCheckOutcome, String> 
                 notes: update.body.clone(),
                 published_at: update.date.map(|d| d.to_string()),
             };
-            app.state::<UpdateTaskState>()
-                .enter(UpdateStage::Available, Some(version));
+            match pending_before {
+                // 有包待装：阶段保持 readyToInstall（版本号用待安装版本），检查结论照常返回
+                Some(pending) => app
+                    .state::<UpdateTaskState>()
+                    .enter(UpdateStage::ReadyToInstall, Some(pending.version)),
+                None => app
+                    .state::<UpdateTaskState>()
+                    .enter(UpdateStage::Available, Some(version)),
+            }
             emit_state(&app);
             Ok(outcome)
         }
         Ok(None) => {
-            app.state::<UpdateTaskState>().finish(UpdateStage::Idle);
+            match pending_before {
+                // 清单说没有更新，但本地仍有待安装包：同样不能降级成 idle
+                Some(pending) => app
+                    .state::<UpdateTaskState>()
+                    .enter(UpdateStage::ReadyToInstall, Some(pending.version)),
+                None => app.state::<UpdateTaskState>().finish(UpdateStage::Idle),
+            }
             emit_state(&app);
             Ok(UpdateCheckOutcome {
                 available: false,
@@ -345,10 +363,16 @@ fn save_pending(app: &AppHandle, bytes: &[u8], version: &str) -> Result<PendingU
     })
 }
 
-/// 启动时恢复待安装状态（R220）。
+/// 启动时恢复待安装状态（R220，R223 加版本闸门）。
 ///
-/// 只信任「记录能解析 + 文件存在 + 字节数与记录一致」三者同时成立的记录；
+/// 只信任「记录能解析 + 文件存在 + 字节数与记录一致 + 版本高于当前运行版本」的记录；
 /// 任何一项不成立就清掉记录与文件 —— 宁可让用户重新下载，也不拿半个包去装。
+///
+/// **签名验证的范围（不要误读）**：本函数**不做**磁盘字节的重新验签，只做上述结构核对。
+/// 记录只会在 `update_download` 里 `update.verify()` 通过之后才写入，所以「记录存在」
+/// 代表「下载当时用正式公钥验签通过」；真正的权威复核发生在
+/// `update_install_pending`（重新查清单 + 对磁盘字节再次验签）之后，才可能启动安装器。
+/// 因此恢复出来的包只用于「提示用户有包待装」，绝不等于「已经在本进程验证过」。
 pub fn restore_pending(app: &AppHandle) {
     let Ok(dir) = pending_dir(app) else { return };
     let record_path = dir.join(PENDING_RECORD);
@@ -370,6 +394,20 @@ pub fn restore_pending(app: &AppHandle) {
         clear_pending(app);
         return;
     }
+    // 版本闸门（R223）：只有「严格高于当前运行版本」才值得提示安装。
+    // 等于 = 这个包已经装上了（陈旧记录）；低于 = 旧包，绝不降级 —— 两种都清掉记录，
+    // 让「下载」入口重新可用，而不是把一个不能装的入口摆在那里。
+    let current = crate::update::current_version();
+    if !crate::update::is_newer(&record.version, &current) {
+        log::warn!(
+            target: "update",
+            "待安装包版本 {} 不高于当前版本 {}，已清理",
+            record.version,
+            current
+        );
+        clear_pending(app);
+        return;
+    }
 
     let state = app.state::<UpdateTaskState>();
     state.set_pending(Some(PendingUpdate {
@@ -380,7 +418,11 @@ pub fn restore_pending(app: &AppHandle) {
     }));
     // 只把「有包待装」这一事实摆到 stage 上；这一步不启动任何安装程序
     state.enter(UpdateStage::ReadyToInstall, Some(record.version));
-    log::info!(target: "update", "已恢复待安装更新包（{} 字节）", record.size_bytes);
+    log::info!(
+        target: "update",
+        "已恢复待安装更新包（{} 字节，仅做结构与版本核对；签名在下载时已验证，安装前会再次验签）",
+        record.size_bytes
+    );
 }
 
 /// 下载阶段的结论：`Downloaded` = 已下载 + 验签通过，停在待安装；`Cancelled` = 用户取消。

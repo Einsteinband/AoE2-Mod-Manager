@@ -513,3 +513,62 @@ describe("设置页应用内下载（R221）", () => {
     expect(install).toHaveBeenCalledTimes(1);
   });
 });
+
+/**
+ * R223：在「下载更新」按钮旁说明下载源。
+ *
+ * 要求只有一条：说清「这个按钮从哪儿取包」，且不能暗示会打开浏览器；
+ * 测试构建（本地清单权威）必须如实显示本地测试服务，不能冒充 GitHub。
+ */
+describe("下载源说明（R223）", () => {
+  const PENDING_FIXTURE = {
+    version: "0.6.4",
+    fileName: "pending-setup.exe",
+    sizeBytes: 3_695_212,
+    downloadedAt: 1_700_000_000_000,
+  };
+
+  it("下载阶段在按钮旁显示「下载源：GitHub」", async () => {
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).not.toBeNull();
+    const source = wrapper.find(".about-app-source");
+    expect(source.exists()).toBe(true);
+    expect(source.text()).toBe("update.downloadSourceGithub");
+  });
+
+  it("测试构建显示本地测试服务，不冒充 GitHub", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.5",
+      manifestAuthority: true,
+    });
+
+    const source = wrapper.find(".about-app-source");
+    expect(source.exists()).toBe(true);
+    expect(source.text()).toBe("update.downloadSourceLocal");
+    expect(wrapper.text()).not.toContain("update.downloadSourceGithub");
+  });
+
+  it("等待安装阶段不再显示下载源（按钮已是「立即安装」）", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+      canStart: false,
+      manifestAuthority: true,
+      view: {
+        stage: "readyToInstall",
+        receivedBytes: PENDING_FIXTURE.sizeBytes,
+        totalBytes: PENDING_FIXTURE.sizeBytes,
+        version: "0.6.4",
+        message: null,
+        pending: PENDING_FIXTURE,
+      },
+    });
+
+    expect(findByText(wrapper, "update.autoInstallNow")).not.toBeNull();
+    expect(wrapper.find(".about-app-source").exists()).toBe(false);
+  });
+});

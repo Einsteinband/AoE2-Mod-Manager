@@ -232,6 +232,18 @@ const appReadyDetail = computed<string | null>(() => {
   });
 });
 
+/**
+ * R223：下载源说明（紧邻「下载更新」按钮）。
+ *
+ * 只说「这个按钮从哪儿取包」，**不暗示**会打开浏览器：正式构建取 GitHub Release，
+ * 测试构建（本地清单权威）取本地 127.0.0.1:8787 测试通道，两者不能互相冒充。
+ */
+const downloadSourceText = computed<string>(() =>
+  manifestAuthority
+    ? t("update.downloadSourceLocal")
+    : t("update.downloadSourceGithub"),
+);
+
 /** 用户点「应用内更新」：目标版本来自统一结论，由控制器再做一次安全闸门后才真正启动 */
 async function startInApp(): Promise<void> {
   await startAutoUpdate(updateConclusion.value?.version ?? null);
@@ -521,6 +533,8 @@ onBeforeUnmount(() => {
           >
             {{ t("update.autoInstallLater") }}
           </button>
+          <!-- R223：下载源说明（仅下载阶段显示；待安装阶段改为安装入口，不再提下载源） -->
+          <span v-if="!appReady" class="about-app-source">{{ downloadSourceText }}</span>
         </div>
       </div>
 
@@ -684,6 +698,12 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* R223：下载源说明与按钮同一行，弱化显示，不抢按钮的视觉焦点 */
+.about-app-source {
+  font-size: calc(11px * var(--global-scale));
+  color: var(--muted);
 }
 
 .about-line {

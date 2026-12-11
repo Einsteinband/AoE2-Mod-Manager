@@ -32,7 +32,12 @@ vi.mock("vue-i18n", async (importOriginal) => {
   const actual = await importOriginal<typeof import("vue-i18n")>();
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key, locale: { value: "zh" } }),
+    useI18n: () => ({
+      // 带上具名参数，才能断言"页面显示的是哪个版本号"
+      t: (key: string, named?: Record<string, unknown>) =>
+        named ? `${key} ${JSON.stringify(named)}` : key,
+      locale: { value: "zh" },
+    }),
   };
 });
 
@@ -58,6 +63,8 @@ type AppState = {
   /** 控制器当前暴露的快照（默认按 installable 造一个 available） */
   view?: unknown;
   canStart?: boolean;
+  /** R209：本次构建是否为「本地清单版本权威」的测试构建 */
+  manifestAuthority?: boolean;
 };
 
 async function mountAbout(state: AppState) {
@@ -90,6 +97,7 @@ async function mountAbout(state: AppState) {
       useAppUpdate: () => ({
         installStatus,
         installableVersion,
+        manifestAuthority: state.manifestAuthority === true,
         appUpdateView,
         canStartAppUpdate: computed(() => state.canStart !== false),
         matchesInstallable: (v: string | null | undefined) =>
@@ -204,5 +212,73 @@ describe("设置页检查更新（R207）", () => {
     await flushPromises();
     expect(document.body.querySelector(".version-update-panel")).toBeNull();
     void wrapper;
+  });
+});
+
+/**
+ * R209：测试构建（本地清单版本权威）与正式构建的行为边界。
+ *
+ * 同一个页面、同一份"GitHub 报无更新 + 清单给出 0.6.5"的输入，
+ * 两种构建必须给出相反结论：测试构建显示应用内更新入口，正式构建什么都不显示。
+ */
+describe("测试构建：设置页清单权威入口（R209）", () => {
+  const NO_GITHUB_UPDATE = {
+    ...RELEASE,
+    hasUpdate: false,
+    latestVersion: "0.6.3",
+    releaseName: "v0.6.3",
+  };
+
+  it("测试构建：GitHub 无更新但清单确认 0.6.5 时显示应用内更新按钮", async () => {
+    apiMocks.checkUpdate.mockResolvedValue({ ...NO_GITHUB_UPDATE });
+    const { wrapper, refresh, start } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.5",
+      manifestAuthority: true,
+    });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    // 没有 GitHub 更新也要刷新清单：清单是权威数据源
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(apiMocks.openExternalUrl).not.toHaveBeenCalled();
+
+    const inApp = findByText(wrapper, "update.autoStart");
+    expect(inApp).not.toBeNull();
+    expect(wrapper.text()).toContain("settings.found");
+    // 版本号来自清单（0.6.5），而不是 GitHub 的 0.6.3
+    const note = wrapper.find(".settings-update-note");
+    expect(note.text()).toContain("0.6.5");
+    expect(note.text()).not.toContain("0.6.3");
+
+    await inApp!.trigger("click");
+    expect(start).toHaveBeenCalledWith("0.6.5");
+  });
+
+  it("正式构建：同样的无更新 + 清单 0.6.5 不显示任何应用内入口", async () => {
+    apiMocks.checkUpdate.mockResolvedValue({ ...NO_GITHUB_UPDATE });
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.5",
+      manifestAuthority: false,
+    });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
+    expect(wrapper.find(".settings-update-note").exists()).toBe(false);
+  });
+
+  it("测试构建：Portable 仍然不显示应用内更新按钮", async () => {
+    apiMocks.checkUpdate.mockResolvedValue({ ...NO_GITHUB_UPDATE });
+    const { wrapper } = await mountAbout({
+      kind: "portable",
+      installable: "0.6.5",
+      manifestAuthority: true,
+    });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
   });
 });

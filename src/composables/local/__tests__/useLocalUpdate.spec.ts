@@ -72,13 +72,14 @@ function snapshot(stage: UpdateSnapshot["stage"], version: string | null = "0.6.
   return { stage, receivedBytes: 0, totalBytes: null, version, message: null };
 }
 
-function makeController() {
+function makeController(localManifestAuthority?: boolean) {
   return createUpdateController({
     blocksRescan: computed(() => false),
     rescan: async () => undefined,
     normalizeError: (e) => String(e),
     showToast: () => undefined,
     translate: (key) => key,
+    ...(localManifestAuthority === undefined ? {} : { localManifestAuthority }),
   });
 }
 
@@ -95,6 +96,7 @@ function setNotice(controller: ReturnType<typeof makeController>, version: strin
 
 async function bootInstalled(
   kind: "installed" | "portable" | "unknown" = "installed",
+  options: { authority?: boolean; manifestVersion?: string } = {},
 ): Promise<ReturnType<typeof makeController>> {
   installStatusMock.mockResolvedValue({
     kind,
@@ -104,12 +106,12 @@ async function bootInstalled(
   updateStateMock.mockResolvedValue(snapshot("idle", null));
   updateCheckMock.mockResolvedValue({
     available: true,
-    version: "0.6.4",
+    version: options.manifestVersion ?? "0.6.4",
     currentVersion: "0.6.3",
     notes: null,
     publishedAt: null,
   });
-  const controller = makeController();
+  const controller = makeController(options.authority);
   await flushPromises();
   return controller;
 }
@@ -212,8 +214,7 @@ describe("应用内更新入口（R207 修复）", () => {
   });
 });
 
-describe("启动检查与通知", () => {
-  it("检查到新版本时写入通知，且不自动打开浏览器", async () => {
+describe("启动检查与通知", () => {  it("检查到新版本时写入通知，且不自动打开浏览器", async () => {
     const controller = await bootInstalled("installed");
     checkUpdateMock.mockResolvedValue({
       currentVersion: "0.6.3",
@@ -227,6 +228,89 @@ describe("启动检查与通知", () => {
     await controller.api.runStartupUpdateCheck();
 
     expect(controller.api.updateNotice.value?.version).toBe("0.6.4");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * R209：测试构建的「本地清单版本权威」模式。
+ *
+ * 与上面 R207 用例的区别只有一处：是否存在 GitHub 通知（`updateNotice`）。
+ * 正式构建必须有通知且版本一致；测试构建只要清单给出结论就放行。
+ * 安装类型闸门、失败清空结论等安全行为在两种模式下必须完全一致。
+ */
+describe("测试构建：本地清单权威模式（R209）", () => {
+  it("测试构建：无 GitHub 通知时，清单确认的版本也会暴露应用内更新入口", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    expect(controller.api.manifestAuthority).toBe(true);
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.installableVersion.value).toBe("0.6.5");
+    expect(controller.api.appUpdateView.value?.stage).toBe("available");
+    expect(controller.api.canStartAppUpdate.value).toBe(true);
+  });
+
+  it("测试构建：无通知也能启动安装（目标版本来自清单）", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    await controller.api.startAutoUpdate("0.6.5");
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("测试构建：清单没有结论时不得暴露入口、也不得启动", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    pushState?.(snapshot("available", "0.6.5"));
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("failed", "0.6.5"));
+
+    expect(controller.api.installableVersion.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+    await controller.api.startAutoUpdate("0.6.5");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("测试构建：Portable 依然不暴露入口（安装类型闸门不受标记影响）", async () => {
+    const controller = await bootInstalled("portable", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    expect(controller.api.appUpdateView.value).toBeNull();
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+    await controller.api.startAutoUpdate("0.6.5");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("正式构建：同样的「无通知 + 清单有版本」不会暴露入口（行为边界对照）", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: false,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    expect(controller.api.manifestAuthority).toBe(false);
+    // 没有 GitHub 通知，面板 / 设置页都拿不到 appUpdateView，入口不可达
+    expect(controller.api.appUpdateView.value).toBeNull();
+    expect(controller.api.noticeMatchesInstallable.value).toBe(false);
+    // 正式构建的双源闸门仍然生效：目标版本与清单不一致一律拒绝
+    await controller.api.startAutoUpdate("0.6.4");
     expect(updateInstallMock).not.toHaveBeenCalled();
   });
 });

@@ -42,6 +42,7 @@ import {
   sameReleaseVersion,
   type UpdateSnapshot,
 } from "../../update/updateFlow";
+import { isLocalManifestAuthorityEnabled } from "../../update/updateChannel";
 import type { InstallStatus, ModEntry } from "../../types";
 
 /**
@@ -94,6 +95,14 @@ export interface LocalUpdateDeps {
   normalizeError: (e: unknown) => string;
   showToast: (text: string, kind?: "ok" | "error") => void;
   translate: Translate;
+  /**
+   * 本地清单版本权威模式（R209）。
+   *
+   * 不传 = 按构建标记判定（`import.meta.env.VITE_UPDATE_TEST_LOCAL_MANIFEST`）：
+   * 只有显式设置该标记的测试构建才为 true，正式构建恒为 false。
+   * 仅供单测显式注入，真实调用方（LocalBrowser）不要传这个字段。
+   */
+  localManifestAuthority?: boolean;
 }
 
 /**
@@ -104,6 +113,13 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   let deps = initialDeps;
   const tr = (key: string, named?: Record<string, unknown>): string =>
     deps.translate(key, named);
+
+  /**
+   * 本地清单版本权威模式（R209）：只由构建标记 / 单测注入决定，**与 endpoint 地址无关**。
+   * 为 false 时保持 R207 行为：GitHub 版本与清单版本必须严格一致才放行。
+   */
+  const manifestAuthority: boolean =
+    initialDeps.localManifestAuthority ?? isLocalManifestAuthorityEnabled();
 
   /** 启动时检查到的版本更新提示（右下角常驻，可点击跳转、可手动关闭） */
   const updateNotice = ref<UpdateNotice | null>(null);
@@ -172,12 +188,15 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
 
   /**
    * 通知里的版本（GitHub API 数据源）与 updater 清单里的可安装版本是否一致。
-   * 两个数据源必须指向同一版本才允许展示 / 启动应用内更新：
-   * 清单可能已被替换、Release 可能已被删除，版本不一致时装错包比“不装”严重得多。
+   * 正式构建：两个数据源必须指向同一版本才允许展示 / 启动应用内更新
+   * （清单可能已被替换、Release 可能已被删除，版本不一致时装错包比"不装"严重得多）。
+   * 测试构建（R209 显式标记）：清单是唯一权威，只要求清单给出结论；
+   * 这是唯一的分支差异，签名验证与安装类型闸门都不受影响。
    */
-  const noticeMatchesInstallable = computed<boolean>(() =>
-    sameReleaseVersion(updateNotice.value?.version, installableVersion.value),
-  );
+  const noticeMatchesInstallable = computed<boolean>(() => {
+    if (manifestAuthority) return installableVersion.value !== null;
+    return sameReleaseVersion(updateNotice.value?.version, installableVersion.value);
+  });
 
   /**
    * 是否允许点击应用内更新按钮：
@@ -296,7 +315,12 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    */
   async function startAutoUpdate(expectedVersion?: string | null): Promise<void> {
     const target = expectedVersion ?? updateNotice.value?.version ?? null;
-    if (!sameReleaseVersion(target, installableVersion.value)) return;
+    // 正式构建：目标版本必须与清单确认的可安装版本一致；
+    // 测试构建（R209）：清单权威，只要清单给出结论即可启动（实际版本由 Rust 侧清单决定）。
+    const versionAllowed = manifestAuthority
+      ? installableVersion.value !== null
+      : sameReleaseVersion(target, installableVersion.value);
+    if (!versionAllowed) return;
     if (!canStartAppUpdate.value) return;
     installStarted.value = true;
     appUpdateRequesting.value = true;
@@ -462,6 +486,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       canStartAppUpdate,
       installableVersion,
       noticeMatchesInstallable,
+      /** R209：是否处于「本地清单版本权威」的测试构建（正式构建恒为 false） */
+      manifestAuthority,
       matchesInstallable,
       refreshInstallable,
       startAutoUpdate,

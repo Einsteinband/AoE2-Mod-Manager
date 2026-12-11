@@ -112,22 +112,42 @@ const {
   installStatus,
   appUpdateView,
   canStartAppUpdate,
+  installableVersion,
+  manifestAuthority,
   matchesInstallable,
   refreshInstallable,
   startAutoUpdate,
 } = appUpdate;
 
 /**
+ * 是否存在「可安装的更新」。
+ *
+ * 正式构建：只看 GitHub 检查结论（`latest.hasUpdate`）。
+ * 测试构建（R209，仅构建标记启用）：没有对应 GitHub Release，清单里确认到可安装版本也算有更新，
+ * 否则本地真实更新测试永远走不到应用内更新入口。
+ */
+const updateAvailable = computed<boolean>(() => {
+  if (hasUpdate.value) return true;
+  return manifestAuthority && installableVersion.value !== null;
+});
+
+/** 本次要展示的目标版本：正式构建用 GitHub 版本，测试构建在无 GitHub 更新时用清单版本 */
+const displayVersion = computed<string>(() => {
+  if (latest.value?.hasUpdate) return latest.value?.latestVersion ?? "";
+  return installableVersion.value ?? latest.value?.latestVersion ?? "";
+});
+
+/**
  * 是否显示「应用内更新」按钮：
  * 安装版 + 本次检查确实有更新 + Updater 清单确认的可安装版本与本次检查版本一致。
  * 两个数据源不一致（例如 Release 已删除、清单仍指向旧版本）时只保留手动入口。
+ * 测试构建（R209）：清单即权威，只要清单给出可安装版本就显示，不再要求 GitHub 版本一致。
  */
-const canOfferInApp = computed<boolean>(
-  () =>
-    installStatus.value.kind === "installed" &&
-    latest.value?.hasUpdate === true &&
-    matchesInstallable(latest.value?.latestVersion),
-);
+const canOfferInApp = computed<boolean>(() => {
+  if (installStatus.value.kind !== "installed") return false;
+  if (manifestAuthority) return installableVersion.value !== null;
+  return latest.value?.hasUpdate === true && matchesInstallable(latest.value?.latestVersion);
+});
 
 const appStage = computed(() => appUpdateView.value?.stage ?? "idle");
 
@@ -189,9 +209,11 @@ const appErrorText = computed<string | null>(() => {
   return message ? translateBackendMessage(message) : null;
 });
 
-/** 用户点「应用内更新」：把本次检查到的版本交给控制器做双源一致校验后再启动 */
+/** 用户点「应用内更新」：正式构建把本次检查到的版本交给控制器做双源一致校验后再启动 */
 async function startInApp(): Promise<void> {
-  await startAutoUpdate(latest.value?.latestVersion ?? null);
+  await startAutoUpdate(
+    manifestAuthority ? installableVersion.value : (latest.value?.latestVersion ?? null),
+  );
 }
 
 /** 冷却倒计时：250ms 一跳，归零后自动清掉定时器 */
@@ -223,7 +245,7 @@ function enterCooldown() {
 const checkStatusText = computed(() => {
   if (checking.value) return t("settings.checking");
   if (checkError.value) return checkError.value;
-  if (latest.value?.hasUpdate) return t("settings.found", { version: latest.value.latestVersion });
+  if (updateAvailable.value) return t("settings.found", { version: displayVersion.value });
   if (cooldownLeft.value > 0) return t("settings.cooldown", { s: cooldownLeft.value });
   if (latest.value) return t("settings.upToDate");
   return t("settings.checkIdle");
@@ -239,10 +261,11 @@ async function runCheck(): Promise<void> {
     latest.value = info;
     version.value = info.currentVersion || version.value;
     enterCooldown();
-    if (info.hasUpdate) {
+    if (info.hasUpdate || manifestAuthority) {
       // R207：检查更新只做检查，绝不自动拉起浏览器。
       // 安装版顺手刷新 Updater 清单结论，把「应用内更新」按钮的前提凑齐；
       // 清单拿不到（Release 已删除 / 断网）会清空结论，只剩手动入口。
+      // R209：测试构建即使 GitHub 报「无更新」也要刷新清单，清单才是权威数据源。
       await refreshInstallable();
     }
   } catch (e) {
@@ -425,8 +448,8 @@ onBeforeUnmount(() => {
       {{ checkStatusText }}
     </p>
 
-    <div v-if="hasUpdate" class="settings-update-note">
-      <p>{{ t("settings.foundBody", { version: latest?.latestVersion ?? "" }) }}</p>
+    <div v-if="updateAvailable" class="settings-update-note">
+      <p>{{ t("settings.foundBody", { version: displayVersion }) }}</p>
       <p v-if="latest?.publishedAt" class="note">
         {{ t("settings.publishedAt", { time: latest.publishedAt }) }}
       </p>

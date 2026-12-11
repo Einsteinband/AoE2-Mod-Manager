@@ -195,9 +195,14 @@ Check "全部可纳入：CanPublish=true" ($p.CanPublish -and $p.Include.Count -
 $p = Get-ReleaseFilePlan -StatusLines @()
 Check "空工作区：三份清单都为空" (($p.Total -eq 0) -and $p.CanPublish)
 
-# 真实仓库：应能识别出「可纳入 + 阻断」而不是无脑全收
+# 发布专属文件必须能被识别为「可纳入」：用合成状态行断言，不依赖真实工作区此刻是否有未提交改动
+$incProbe = Get-ReleaseFilePlan -StatusLines @(" M package.json", " M src-tauri/tauri.conf.json", " M RELEASE_NOTES.md")
+Check "发布专属文件被识别为可纳入（>0）" ($incProbe.Include.Count -eq 3) "实际 $($incProbe.Include.Count)"
+
+# 真实仓库：纳入清单必须与当前工作区状态一致（干净则全空，有改动则有条目），不得无脑全收也不得漏判
 $realPlan = Get-ReleaseFilePlan -StatusLines $realLines
-Check "真实仓库：识别出待纳入的文件（>0）" ($realPlan.Include.Count -gt 0) "实际 $($realPlan.Include.Count)"
+$realDirty = @($realLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+Check "真实仓库：纳入清单与工作区状态一致" (((($realDirty -eq 0) -and ($realPlan.Total -eq 0)) -or (($realDirty -gt 0) -and ($realPlan.Total -gt 0)))) ("状态行=$realDirty 合计=$($realPlan.Total) 纳入=$($realPlan.Include.Count)")
 
 # 真实仓库的未跟踪内容没有任何按名字放行的特例：凡是无法归类的，一律进入阻断清单。
 $realExcludePaths = @($realPlan.Exclude | ForEach-Object { $_.Path })

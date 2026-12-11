@@ -91,7 +91,7 @@ function New-Fixture {
     [byte]$KeySeed = 7,
     [byte]$SigKeySeed = 0,
     [switch]$NoVersionInSig,
-    [string]$NotesText = "# notes`n`n- item"
+    [string]$NotesText = ""
   )
 
   $dir = Join-Path $work $Name
@@ -116,7 +116,14 @@ function New-Fixture {
 
   Write-Utf8 -Path (Join-Path $dir "src-tauri\Cargo.toml") -Text ("[package]`nname = `"fixture`"`nversion = `"$Version`"`n")
 
-  if ($NotesText) { Write-Utf8 -Path (Join-Path $dir "RELEASE_NOTES.md") -Text $NotesText }
+  # R204：默认造一份「带当前版本一级标题」的累计式更新日志，模拟仓库真实结构；
+  # 显式传入 -NotesText 时按传入内容写（用于缺失版本 / 超长等场景）。
+  $notesToWrite = if ($PSBoundParameters.ContainsKey("NotesText")) {
+    $NotesText
+  } else {
+    "# v$Version - fixture`n`n## v$Version - What's New`n`n- item`n`n---`n`n# v0.0.1 - fixture history`n`n- old item`n"
+  }
+  if ($notesToWrite) { Write-Utf8 -Path (Join-Path $dir "RELEASE_NOTES.md") -Text $notesToWrite }
 
   $exeVersion = if ($ExeVersionOverride) { $ExeVersionOverride } else { $Version }
   $assetName = "AoE2.Mod.Manager_${exeVersion}_x64-setup.exe"
@@ -313,7 +320,7 @@ Write-Case -Name "不一致时失败" -Ok ($c17.Code -eq 1 -and $c17.Text -match
 
 # ---------------- 17. 超长 Release Notes 截断 ----------------
 Write-Host "`n[17] Release Notes 超长时截断为摘要" -ForegroundColor Yellow
-$longNotes = ("x" * 9000)
+$longNotes = "# v0.6.2 - fixture`n`n" + ("x" * 9000)
 $fx18 = New-Fixture -Name "long-notes" -NotesText $longNotes
 $g18 = Invoke-Manifest -ScriptArgs (New-Args -Fx $fx18 -Mode "generate")
 if ($g18.Code -eq 0) {
@@ -323,6 +330,28 @@ if ($g18.Code -eq 0) {
 } else {
   Write-Case -Name "notes ≤ 4100 字符" -Ok $false -Detail $g18.Text
 }
+
+# ---------------- 18. R204：清单 notes 只取当前版本 ----------------
+Write-Host "`n[18] latest.json notes 只含当前版本日志" -ForegroundColor Yellow
+$mixedNotes = "# v0.6.2 - New`n`n- **Current feature:** belongs to 0.6.2.`n`n---`n`n# v0.6.1 - New`n`n- **History feature:** belongs to 0.6.1.`n"
+$fx19 = New-Fixture -Name "notes-current-only" -NotesText $mixedNotes
+$g19 = Invoke-Manifest -ScriptArgs (New-Args -Fx $fx19 -Mode "generate")
+if ($g19.Code -eq 0) {
+  $m19 = Get-Content -LiteralPath $fx19.Out -Raw -Encoding UTF8 | ConvertFrom-Json
+  $n19 = [string]$m19.notes
+  Write-Case -Name "保留当前版本内容" -Ok ($n19 -match "Current feature") $n19
+  Write-Case -Name "剔除历史版本内容" -Ok (-not ($n19 -match "History feature") -and -not ($n19 -match "v0\.6\.1")) $n19
+} else {
+  Write-Case -Name "保留当前版本内容" -Ok $false -Detail $g19.Text
+  Write-Case -Name "剔除历史版本内容" -Ok $false -Detail $g19.Text
+}
+
+# ---------------- 19. R204：找不到当前版本必须阻断 ----------------
+Write-Host "`n[19] 更新日志缺少当前版本时阻断" -ForegroundColor Yellow
+$fx20 = New-Fixture -Name "notes-missing-version" -NotesText "# v0.6.1 - New`n`n- old item.`n"
+$g20 = Invoke-Manifest -ScriptArgs (New-Args -Fx $fx20 -Mode "generate")
+Write-Case -Name "generate 失败且报 E_NOTES_SECTION" -Ok ($g20.Code -eq 1 -and $g20.Text -match "E_NOTES_SECTION") -Detail $g20.Text
+Write-Case -Name "不生成清单文件" -Ok (-not (Test-Path -LiteralPath $fx20.Out)) $fx20.Out
 
 # ---------------- 汇总 ----------------
 Write-Host ""

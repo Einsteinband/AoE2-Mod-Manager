@@ -53,6 +53,8 @@ $ErrorActionPreference = "Stop"
 # R200：远端资产命名（含空格 -> 点号的历史映射）只在 scripts\publish-assets.ps1 里定义，
 # 这里 dot-source 复用，避免清单 URL 与实际上传资产名再次漂移。
 . (Join-Path $PSScriptRoot "publish-assets.ps1")
+# R204：notes 只取 RELEASE_NOTES.md 中当前版本的一段（累计式档案不允许整份进入清单）
+. (Join-Path $PSScriptRoot "release-notes.ps1")
 
 function Write-Step {
   param([string]$Text)
@@ -250,15 +252,19 @@ function Build-ExpectedUrl {
 }
 
 function Get-NotesText {
-  param([string]$NotesPath, [string]$TagName)
-  # 清单每次检查都会被拉一遍；正式 Release Notes 动辄几十 KB，这里只保留摘要，
-  # 完整说明仍在 Release 页面（前端 R190 也不依赖清单里的 notes 做展示）。
+  param([string]$NotesPath, [string]$TagName, [string]$Version)
+  # 清单每次检查都会被拉一遍；这里只放**当前版本**的说明并保留摘要长度。
+  # R204：RELEASE_NOTES.md 是累计式档案，直接截取会把 v0.6.2 / v0.6.1 等历史段落
+  # 一起塞进 latest.json.notes，应用内更新面板就会显示旧版本内容；因此必须先按版本取段。
   $limit = 4000
   $tail = "`n`n…（完整说明见 Release 页面）"
   if (Test-Path -LiteralPath $NotesPath -PathType Leaf) {
-    $text = (Get-Content -LiteralPath $NotesPath -Raw -Encoding UTF8)
+    $section = Get-ReleaseNotesSection -Path $NotesPath -Version $Version
+    if (-not $section.Ok) {
+      Fail "E_NOTES_SECTION" ("latest.json 的 notes 只能来自当前版本区段，但提取失败：" + $section.Error)
+    }
+    $text = ([string]$section.Text).Trim()
     if (-not [string]::IsNullOrWhiteSpace($text)) {
-      $text = $text.Trim()
       if ($text.Length -gt $limit) { return $text.Substring(0, $limit) + $tail }
       return $text
     }
@@ -395,7 +401,7 @@ if ($Mode -eq "verify") {
 
 # generate
 $pubDate = Get-PubDateValue -Explicit $PubDate
-$notes = Get-NotesText -NotesPath $paths.Notes -TagName $paths.Tag
+$notes = Get-NotesText -NotesPath $paths.Notes -TagName $paths.Tag -Version $ver
 
 $manifest = [ordered]@{
   version   = $ver

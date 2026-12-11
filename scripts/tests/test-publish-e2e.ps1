@@ -52,13 +52,13 @@ Write-File $tmp "src-tauri/Cargo.toml" ("[package]`nname = `"fake`"`nversion = `
 Write-File $tmp "src-tauri/tauri.updater.conf.json" ('{ "bundle": { "createUpdaterArtifacts": true } }')
 Write-File $tmp ".gitignore" ("latest.json`ndist-portable/`nsrc-tauri/target/`n")
 Write-File $tmp "README.md" "# fake"
-Write-File $tmp "RELEASE_NOTES.md" "notes"
+Write-File $tmp "RELEASE_NOTES.md" ("# v0.6.4 - New`n`n## v0.6.4 - What's New`n`n- **Fake:** 0.6.4 entry.`n`n---`n`n# v0.6.3 - New`n`n## v0.6.3 - What's New`n`n- **Fake:** 0.6.3 entry.`n")
 Write-File $tmp "AGENTS.md" "local rules"
 Write-File $tmp "publish.ps1" "# local publish stub"
 Write-File $tmp "src/app.ts" "export const v = 1;"
 
 New-Item -ItemType Directory -Path (Join-Path $tmp "scripts") -Force | Out-Null
-foreach ($f in @("publish-guard.ps1", "publish-git.ps1", "publish-assets.ps1", "update-manifest.ps1")) {
+foreach ($f in @("publish-guard.ps1", "publish-git.ps1", "publish-assets.ps1", "update-manifest.ps1", "release-notes.ps1")) {
   Copy-Item -LiteralPath (Join-Path $repo "scripts\$f") -Destination (Join-Path $tmp "scripts\$f") -Force
 }
 Copy-Item -LiteralPath (Join-Path $repo "publish.ps1") -Destination (Join-Path $tmp "publish.ps1") -Force
@@ -139,6 +139,16 @@ Check "非零字节的同名文件同样阻断" (($b3.Text -match '正式发布�
 Check "阻断时不声称通过" (-not ($b3.Text -match '结论：本地前置条件通过'))
 Remove-Item -LiteralPath (Join-Path $tmp "=ro") -Force
 
+# ===== 场景 B4：更新日志缺少当前版本必须阻断（R204）=====
+Write-File $tmp "RELEASE_NOTES.md" ("# v0.6.1 - New`n`n- **Fake:** 0.6.1 entry.`n")
+$b4 = Invoke-Dry -Dir $tmp
+Write-Host ""
+Write-Host "[B4] RELEASE_NOTES.md 缺当前版本 v0.6.3"
+Check "如实报告提取失败" ($b4.Text -match 'Release 正文无法从 RELEASE_NOTES\.md 提取 v0\.6\.3 区段')
+Check "阻断进入结论" ($b4.Text -match '正式发布会在此中止')
+Check "阻断时不声称通过" (-not ($b4.Text -match '结论：本地前置条件通过'))
+Write-File $tmp "RELEASE_NOTES.md" ("# v0.6.4 - New`n`n## v0.6.4 - What's New`n`n- **Fake:** 0.6.4 entry.`n`n---`n`n# v0.6.3 - New`n`n## v0.6.3 - What's New`n`n- **Fake:** 0.6.3 entry.`n")
+
 # ===== 场景 D：干净工作区 + 领先两个日常提交 =====
 Write-File $tmp "src/feature.ts" "export const a = 1;"
 $null = & git -C $tmp add -- src/feature.ts 2>&1
@@ -156,6 +166,7 @@ Check "明确复用 HEAD、不创建 Release Commit" ($d.Text -match '复用当�
 Check "显示将推送 2 个本地提交" ($d.Text -match '2 个本地提交')
 Check "分支推送决策为 push" ($d.Text -match '分支推送决策\s+：push')
 Check "本地前置条件通过" ($d.Text -match '结论：本地前置条件通过')
+Check "Release 正文只取当前版本区段" ($d.Text -match '更新日志：v0\.6\.3 段 \d+ 字符（已排除历史版本）')
 Check "DryRun 未移动 HEAD" (((G $tmp @("rev-parse", "HEAD")).Text.Trim()) -eq $headD)
 Check "DryRun 未创建标签" (((G $tmp @("tag", "--list")).Text.Trim()) -eq $tagsBefore)
 Check "DryRun 未生成 latest.json" (-not (Test-Path (Join-Path $tmp "latest.json")))

@@ -73,6 +73,7 @@ async function mountAbout(state: AppState) {
   vi.resetModules();
   const start = vi.fn(async () => undefined);
   const install = vi.fn(async () => undefined);
+  const reveal = vi.fn(async () => undefined);
   const dismiss = vi.fn();
   const refresh = vi.fn(async () => undefined);
 
@@ -101,7 +102,9 @@ async function mountAbout(state: AppState) {
     const authority = state.manifestAuthority === true;
     /** 与真实控制器一致：GitHub 事实由 checkUpdateNow 写入，结论由状态层派生 */
     const githubInfo = ref<null | Record<string, unknown>>(state.github ?? null);
-    const stageOf = () => (appUpdateView.value as { stage?: string } | null)?.stage ?? "idle";
+    /** R225：安装包只看 pending，不再看 stage */
+    const pendingOf = () =>
+      (appUpdateView.value as { pending?: unknown } | null)?.pending ?? null;
     const updateState = computed(() => {
       const githubHasUpdate = githubInfo.value?.hasUpdate === true;
       const manifestHas = authority && installableVersion.value !== null;
@@ -110,13 +113,10 @@ async function mountAbout(state: AppState) {
         !!installableVersion.value &&
         String(githubInfo.value?.latestVersion ?? "").replace(/^v/, "") ===
           String(installableVersion.value).replace(/^v/, "");
-      const ready = stageOf() === "readyToInstall";
       return {
-        status: ready ? "readyToInstall" : available ? "available" : githubInfo.value ? "upToDate" : "idle",
+        status: available ? "available" : githubInfo.value ? "upToDate" : "idle",
         canInstall:
-          (ready || available) &&
-          state.kind === "installed" &&
-          (authority ? manifestHas : ready || versionMatch),
+          available && state.kind === "installed" && (authority ? manifestHas : versionMatch),
       };
     });
     const updateConclusion = computed(() => {
@@ -157,12 +157,13 @@ async function mountAbout(state: AppState) {
         manifestAuthority: authority,
         appUpdateView,
         canStartAppUpdate: computed(() => state.canStart !== false),
-        canInstallPending: computed(() => stageOf() === "readyToInstall"),
+        canInstallPending: computed(() => pendingOf() !== null),
         matchesInstallable: (v: string | null | undefined) =>
           !!v && v.replace(/^v/, "") === state.installable,
         refreshInstallable: refresh,
         startAutoUpdate: start,
         installPendingUpdate: install,
+        revealPendingPackage: reveal,
         updateState,
         updateConclusion,
         githubInfo,
@@ -178,7 +179,7 @@ async function mountAbout(state: AppState) {
   const AboutTab = (await import("../AboutTab.vue")).default;
   const wrapper = mount(AboutTab, { attachTo: document.body });
   await flushPromises();
-  return { wrapper, start, install, dismiss, refresh };
+  return { wrapper, start, install, reveal, dismiss, refresh };
 }
 
 function findByText(wrapper: ReturnType<typeof mount>, text: string) {
@@ -310,9 +311,11 @@ describe("测试构建：设置页清单权威入口（R209）", () => {
     const inApp = findByText(wrapper, "update.autoStart");
     expect(inApp).not.toBeNull();
     expect(wrapper.text()).toContain("settings.found");
-    // 版本号来自清单（0.6.5），而不是 GitHub 的 0.6.3
+    // 版本号来自清单（0.6.5），而不是 GitHub 的 0.6.3。
+    // R225 删掉了 foundBody 长句，目标版本改由检查状态行展示。
+    expect(wrapper.text()).toContain("0.6.5");
     const note = wrapper.find(".settings-update-note");
-    expect(note.text()).toContain("0.6.5");
+    expect(note.exists()).toBe(true);
     expect(note.text()).not.toContain("0.6.3");
 
     await inApp!.trigger("click");
@@ -404,7 +407,8 @@ describe("验收入口检查路径（R216）", () => {
 describe("设置页应用内下载（R221）", () => {
   const PENDING = {
     version: "0.6.4",
-    fileName: "pending-setup.exe",
+    fileName: "aoe2mm-update-0.6.4-setup.exe",
+    path: "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.4-setup.exe",
     sizeBytes: 3_695_212,
     downloadedAt: 1_700_000_000_000,
   };
@@ -479,8 +483,8 @@ describe("设置页应用内下载（R221）", () => {
     expect(wrapper.text()).toContain("update.autoProgressUnknown");
   });
 
-  it("下载完成停在等待安装：显示立即安装 / 稍后安装，且不自动调用安装", async () => {
-    const { wrapper, install, dismiss } = await mountAbout({
+  it("下载完成展示签名结论、文件名与真实路径，不再有「稍后安装」", async () => {
+    const { wrapper, install, reveal, dismiss } = await mountAbout({
       kind: "installed",
       installable: "0.6.4",
       canStart: false,
@@ -497,17 +501,24 @@ describe("设置页应用内下载（R221）", () => {
 
     // 仅渲染状态，不应自动触发安装
     expect(install).not.toHaveBeenCalled();
-    expect(wrapper.text()).toContain("update.autoReadyTitle");
-    expect(wrapper.text()).toContain("update.autoReadyDetail");
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("update.downloadedTitle");
+    expect(wrapper.text()).toContain("update.downloadedVerified");
+    expect(wrapper.text()).toContain("update.packageFile");
+    expect(wrapper.text()).toContain("update.packagePath");
+    // 路径参数来自快照的真实 path（t 桩把具名参数序列化成 JSON，所以匹配转义后的形式）
+    expect(wrapper.text()).toContain(PENDING.path.replace(/\\/g, "\\\\"));
+    // R225：面向用户的「稍后安装」入口彻底消失
+    expect(findByText(wrapper, "update.autoInstallLater")).toBeNull();
 
     const installNow = findByText(wrapper, "update.autoInstallNow");
-    const installLater = findByText(wrapper, "update.autoInstallLater");
+    const openFolder = findByText(wrapper, "update.openFolder");
     expect(installNow).not.toBeNull();
-    expect(installLater).not.toBeNull();
+    expect(openFolder).not.toBeNull();
 
-    await installLater!.trigger("click");
+    await openFolder!.trigger("click");
+    expect(reveal).toHaveBeenCalledTimes(1);
     expect(install).not.toHaveBeenCalled();
-    expect(dismiss).toHaveBeenCalledTimes(1);
 
     await installNow!.trigger("click");
     expect(install).toHaveBeenCalledTimes(1);
@@ -520,10 +531,11 @@ describe("设置页应用内下载（R221）", () => {
  * 要求只有一条：说清「这个按钮从哪儿取包」，且不能暗示会打开浏览器；
  * 测试构建（本地清单权威）必须如实显示本地测试服务，不能冒充 GitHub。
  */
-describe("下载源说明（R223）", () => {
+describe("下载源说明（R223 / R225）", () => {
   const PENDING_FIXTURE = {
     version: "0.6.4",
-    fileName: "pending-setup.exe",
+    fileName: "aoe2mm-update-0.6.4-setup.exe",
+    path: "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.4-setup.exe",
     sizeBytes: 3_695_212,
     downloadedAt: 1_700_000_000_000,
   };
@@ -552,7 +564,7 @@ describe("下载源说明（R223）", () => {
     expect(wrapper.text()).not.toContain("update.downloadSourceGithub");
   });
 
-  it("等待安装阶段不再显示下载源（按钮已是「立即安装」）", async () => {
+  it("下载完成态不再显示下载源（按钮已是「立即安装」/「打开文件所在目录」）", async () => {
     const { wrapper } = await mountAbout({
       kind: "installed",
       installable: "0.6.4",
@@ -569,6 +581,7 @@ describe("下载源说明（R223）", () => {
     });
 
     expect(findByText(wrapper, "update.autoInstallNow")).not.toBeNull();
+    expect(findByText(wrapper, "update.openFolder")).not.toBeNull();
     expect(wrapper.find(".about-app-source").exists()).toBe(false);
   });
 });

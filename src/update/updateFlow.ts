@@ -25,12 +25,14 @@ export type UpdateStage =
   | "cancelled"
   | "failed";
 
-/** 已下载并验签通过、等待用户确认安装的更新包（R220，与 Rust `PendingUpdate` 对应） */
+/** 已下载并验签通过的更新包（R220 落盘，R225 只描述「本次运行刚下载的这一个」） */
 export interface PendingUpdate {
   /** 待安装版本（已去 v 前缀） */
   version: string;
   /** 安装包文件名（位于数据目录 update_pending 下） */
   fileName: string;
+  /** 安装包绝对路径（来自后端真实保存位置，界面直接展示，不由前端拼装） */
+  path: string;
   /** 安装包字节数 */
   sizeBytes: number;
   /** 下载完成时间（unix 毫秒） */
@@ -40,14 +42,6 @@ export interface PendingUpdate {
 /** `update_state` 命令 / `update:state` 事件的载荷 */
 export interface UpdateSnapshot {
   stage: UpdateStage;
-  /**
-   * 当前运行版本（R223）。
-   *
-   * 「当前装的是哪一版」是本地事实，Rust 每次读快照都会填。前端判断待安装包
-   * 是否更高时必须优先用它，**不能**只依赖 GitHub / 清单探测结果——那两者都可能失败。
-   * 旧后端不返回该字段时归一化为空串（此时退回检查事实里的 currentVersion）。
-   */
-  currentVersion?: string;
   /** 已下载字节数 */
   receivedBytes: number;
   /** 总字节数；服务端未给 Content-Length 时为 null（**不得**当成 0 或已完成） */
@@ -72,7 +66,6 @@ export interface UpdateCheckOutcome {
 /** 安全兜底：任何异常都按「空闲、无任务」处理，不显示残留进度 */
 export const IDLE_UPDATE_SNAPSHOT: UpdateSnapshot = {
   stage: "idle",
-  currentVersion: "",
   receivedBytes: 0,
   totalBytes: null,
   version: null,
@@ -115,6 +108,8 @@ function pendingUpdateOf(value: unknown): PendingUpdate | null {
   return {
     version,
     fileName,
+    // 路径只做去空白：后端给什么就显示什么，前端不拼路径、不猜目录
+    path: typeof source.path === "string" ? source.path.trim() : "",
     sizeBytes,
     downloadedAt: nonNegative(source.downloadedAt),
   };
@@ -139,8 +134,6 @@ export function normalizeUpdateSnapshot(raw: unknown): UpdateSnapshot {
   const message = typeof source.message === "string" ? source.message.trim() : "";
   return {
     stage: source.stage,
-    currentVersion:
-      typeof source.currentVersion === "string" ? source.currentVersion.trim() : "",
     receivedBytes: nonNegative(source.receivedBytes),
     totalBytes: total,
     version: version ? version : null,

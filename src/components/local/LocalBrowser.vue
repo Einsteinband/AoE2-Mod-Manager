@@ -646,7 +646,7 @@ const update = useLocalUpdate({
 });
 const { updateNotice, updateConclusion, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
 // R190：应用内更新（仅安装版可用；Portable / unknown 的 appUpdateView 恒为 null）
-const { appUpdateView, canStartAppUpdate, canInstallPending, startAutoUpdate, installPendingUpdate, cancelAutoUpdate } = update;
+const { appUpdateView, canStartAppUpdate, canInstallPending, startAutoUpdate, installPendingUpdate, revealPendingPackage, cancelAutoUpdate } = update;
 
 /**
  * 面板展示数据（R214）：优先取统一更新结论，通知只负责「是否显示」。
@@ -1324,6 +1324,7 @@ defineExpose({
     @open-lanzou="openLanzouPage"
     @app-update="startAutoUpdate(updateConclusion?.version)"
     @app-install="installPendingUpdate"
+    @app-reveal="revealPendingPackage"
     @app-cancel="cancelAutoUpdate"
   />
 </template>

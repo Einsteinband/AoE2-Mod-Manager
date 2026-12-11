@@ -70,19 +70,22 @@ impl UpdateStage {
     }
 }
 
-/// 已下载并验签通过、等待用户确认安装的更新包（R220）。
+/// 本次运行中「已下载 + 验签通过」的更新包（R220 引入，R225 取消跨重启恢复）。
 ///
-/// 落盘位置：`<data_root>\update_pending\pending.json` + 同目录的安装包文件。
-/// 只保存「文件名 + 大小 + 版本」，不保存绝对路径：数据总目录可以被用户迁移，
-/// 存绝对路径会在迁移后指向不存在的旧位置。
+/// 落盘位置：`<data_root>\update_pending\` 下的版本化安装包文件。
+/// R225 起不再写 `pending.json`，也不再在启动时恢复：这份结构只描述**本次运行**
+/// 刚刚下载完成的那一个包，用于「立即安装 / 打开文件所在目录 / 展示完整路径」。
+/// 进程退出后它消失，但磁盘上的安装包文件保留，用户可以自行运行。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingUpdate {
     /// 待安装版本（已去 v 前缀）
     pub version: String,
-    /// 安装包在 pending 目录内的文件名
+    /// 安装包文件名（位于 `update_pending` 目录下）
     pub file_name: String,
-    /// 安装包字节数（恢复时必须与磁盘实际大小一致，否则视为不可信）
+    /// 安装包绝对路径：UI 必须显示真实保存位置，不能由前端拼装或猜测
+    pub path: String,
+    /// 安装包字节数（安装前必须与磁盘实际大小一致，否则视为不可信）
     pub size_bytes: u64,
     /// 下载完成时间（unix 毫秒，仅用于展示 / 排查）
     pub downloaded_at: u64,
@@ -93,13 +96,6 @@ pub struct PendingUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSnapshot {
     pub stage: UpdateStage,
-    /// 当前运行版本（R223）。
-    ///
-    /// 由 [`UpdateTaskState::snapshot`] 每次读快照时填入 `crate::update::current_version()`：
-    /// 「当前装的是哪一版」是本地事实，**不允许**只能从联网检查结果里拿到。
-    /// 前端据此判断待安装包是否高于当前版本；没有它，一次失败的 GitHub / 清单探测
-    /// 就会让本地已验签的待安装包凭空消失。
-    pub current_version: String,
     /// 已下载字节数
     pub received_bytes: u64,
     /// 总字节数；服务端未给 Content-Length 时为 None（前端**不得**把它当 0% 或已完成）
@@ -116,7 +112,6 @@ impl Default for UpdateSnapshot {
     fn default() -> Self {
         Self {
             stage: UpdateStage::Idle,
-            current_version: String::new(),
             received_bytes: 0,
             total_bytes: None,
             version: None,
@@ -167,16 +162,14 @@ impl UpdateTaskState {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 读出快照：`pending` 始终取自独立存储，避免 stage 推进时丢失待安装包
+    /// 读出快照：`pending` 始终取自独立存储，避免 stage 推进时丢失「刚下载完」的事实
     pub fn snapshot(&self) -> UpdateSnapshot {
         let mut snapshot = self.lock().clone();
         snapshot.pending = self.pending_lock().clone();
-        // R223：「当前版本」是本地事实，每次读快照都填上，不依赖任何联网检查是否成功
-        snapshot.current_version = crate::update::current_version();
         snapshot
     }
 
-    /// 当前待安装包（存在即表示「下载 + 验签已完成」）
+    /// 当前待安装包（存在即表示「本次运行已下载 + 验签完成」）
     pub fn pending(&self) -> Option<PendingUpdate> {
         self.pending_lock().clone()
     }
@@ -358,7 +351,8 @@ mod tests {
         let state = UpdateTaskState::default();
         state.set_pending(Some(PendingUpdate {
             version: "0.6.5".into(),
-            file_name: "pending-setup.exe".into(),
+            file_name: "aoe2mm-update-0.6.5-setup.exe".into(),
+            path: "C:\\data\\update_pending\\aoe2mm-update-0.6.5-setup.exe".into(),
             size_bytes: 32,
             downloaded_at: 1,
         }));

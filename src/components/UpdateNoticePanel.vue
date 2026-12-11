@@ -59,6 +59,7 @@ const emit = defineEmits<{
   (e: "close"): void;
   (e: "appUpdate"): void;
   (e: "appInstall"): void;
+  (e: "appReveal"): void;
   (e: "appCancel"): void;
 }>();
 
@@ -113,7 +114,7 @@ const appStage = computed(() => props.appUpdate?.stage ?? "idle");
 /** 是否展示应用内更新区域（Portable / unknown 上层不传 appUpdate，这里自然不渲染） */
 const appVisible = computed(() => props.appUpdate !== null && props.appUpdate !== undefined);
 
-/** 是否还能发起 / 重试下载：任务不在跑、也没停在 installing / 待安装 */
+/** 是否还能发起 / 重试下载：任务不在跑（R225 起「已下载」也不再挡住重新下载） */
 const appUpdateActionable = computed(() => {
   const stage = appStage.value;
   return (
@@ -121,14 +122,15 @@ const appUpdateActionable = computed(() => {
     stage !== "checking" &&
     stage !== "downloading" &&
     stage !== "verifying" &&
-    stage !== "installing" &&
-    // R220：已下载待安装时，这里不再提供「再下载一次」，交给「立即安装」
-    stage !== "readyToInstall"
+    stage !== "installing"
   );
 });
 
-/** R220：下载 + 验签完成，等待用户确认安装 */
-const appReady = computed(() => appVisible.value && appStage.value === "readyToInstall");
+/** R225：下载完成 = 本次运行有一个验签通过的包（不看阶段名，检查不会把它冲掉） */
+const appReady = computed(() => appVisible.value && props.appUpdate?.pending != null);
+
+/** 本次下载的安装包真实路径（由后端提供，前端只展示） */
+const appPackagePath = computed(() => props.appUpdate?.pending?.path ?? "");
 
 /** 是否可以取消（只在下载 / 验签阶段有意义：下载本身不可中断，取消仅拦下这次安装） */
 const appCancellable = computed(
@@ -152,7 +154,7 @@ const appStageText = computed<string | null>(() => {
     case "verifying":
       return t("update.autoVerifying");
     case "readyToInstall":
-      return t("update.autoReadyTitle");
+      return t("update.downloadedTitle");
     case "installing":
       return t("update.autoInstalling");
     case "cancelled":
@@ -175,6 +177,21 @@ const appReadyDetail = computed<string | null>(() => {
     size: formatBytes(pending.sizeBytes),
   });
 });
+
+/** R225：签名结论单独一行 */
+const appVerifiedText = computed<string | null>(() =>
+  appReady.value ? t("update.downloadedVerified") : null,
+);
+
+/** R225：安装包文件名（路径另起一行，避免长路径把这一行挤爆） */
+const appPackageFileText = computed<string | null>(() => {
+  const pending = props.appUpdate?.pending;
+  return pending ? t("update.packageFile", { name: pending.fileName }) : null;
+});
+
+const appPackagePathText = computed<string | null>(() =>
+  appPackagePath.value ? t("update.packagePath", { path: appPackagePath.value }) : null,
+);
 
 /** 百分比：总大小未知时为 null（**绝不**显示成 0%） */
 const appPercent = computed<number | null>(() =>
@@ -311,7 +328,13 @@ const appErrorText = computed<string | null>(() => {
       <div v-if="appVisible" class="vup-app">
         <p v-if="appStageText" class="vup-app-stage">{{ appStageText }}</p>
         <p v-else class="vup-app-hint">{{ t("update.autoHint") }}</p>
+        <!-- R225：下载完成 → 签名结论、版本大小、文件名、真实保存路径 -->
+        <p v-if="appVerifiedText" class="vup-app-bytes">{{ appVerifiedText }}</p>
         <p v-if="appReadyDetail" class="vup-app-bytes">{{ appReadyDetail }}</p>
+        <p v-if="appPackageFileText" class="vup-app-bytes">{{ appPackageFileText }}</p>
+        <p v-if="appPackagePathText" class="vup-app-bytes vup-app-path">
+          {{ appPackagePathText }}
+        </p>
         <div
           v-if="appPercent !== null"
           class="vup-bar"
@@ -330,7 +353,7 @@ const appErrorText = computed<string | null>(() => {
             {{ t("update.autoCancel") }}
           </button>
         </div>
-        <!-- R220：下载完成 + 验签通过后停在「等用户确认」，绝不自动安装 / 退出 -->
+        <!-- R225：下载完成后由用户选「立即安装」或用资源管理器定位安装包；不再有「稍后安装」 -->
         <div v-if="appReady" class="vup-app-actions">
           <button
             type="button"
@@ -340,11 +363,8 @@ const appErrorText = computed<string | null>(() => {
           >
             {{ t("update.autoInstallNow") }}
           </button>
-          <button type="button" class="vup-secondary" @click="emit('later')">
-            {{ t("update.autoInstallLater") }}
-          </button>
-          <button type="button" class="vup-secondary" @click="emit('updateNow')">
-            {{ t("update.autoManual") }}
+          <button type="button" class="vup-secondary" @click="emit('appReveal')">
+            {{ t("update.openFolder") }}
           </button>
         </div>
       </div>
@@ -639,6 +659,12 @@ const appErrorText = computed<string | null>(() => {
   font-size: calc(10px * var(--global-scale));
   line-height: 1.4;
   color: var(--text-soft);
+}
+
+/* R225：安装包完整路径要能看全，长路径必须换行而不是被横向裁掉 */
+.vup-app-path {
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .vup-app-error {

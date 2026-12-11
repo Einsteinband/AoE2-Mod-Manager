@@ -387,35 +387,44 @@ describe("UpdateNoticePanel 应用内更新（R190）", () => {
   });
 
   /**
-   * R220 / R221：下载完成 + 验签通过后停在待安装，由用户决定何时装。
-   * 面板与设置页共用同一快照：同一 stage 必须给出同一组按钮。
+   * R220 / R225：下载完成 + 验签通过后展示安装包位置，由用户决定「立即安装」或自行运行。
+   * 面板与设置页共用同一快照：同一 pending 必须给出同一组按钮。
    */
-  describe("等待安装（R220）", () => {
+  describe("下载完成（R220 / R225）", () => {
     const pending = {
       version: "0.6.4",
-      fileName: "pending-setup.exe",
+      fileName: "aoe2mm-update-0.6.4-setup.exe",
+      path: "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.4-setup.exe",
       sizeBytes: 3_695_212,
       downloadedAt: 1_700_000_000_000,
     };
 
-    it("readyToInstall 显示完成状态与立即安装 / 稍后安装，不再提供再下载", async () => {
+    it("显示下载完成、签名通过、文件名与真实路径，按钮是立即安装 / 打开文件夹", () => {
       mountPanel({
         appUpdate: snapshot({ stage: "readyToInstall", version: "0.6.4", pending }),
         appUpdateReady: true,
       });
       const el = panelEl();
-      expect(el.querySelector(".vup-app-stage")!.textContent).toContain("update.autoReadyTitle");
-      expect(el.querySelector(".vup-app-bytes")!.textContent).toContain("update.autoReadyDetail");
+      expect(el.querySelector(".vup-app-stage")!.textContent).toContain("update.downloadedTitle");
+      const text = el.textContent ?? "";
+      expect(text).toContain("update.downloadedVerified");
+      expect(text).toContain("update.autoReadyDetail");
+      expect(text).toContain("update.packageFile");
+      expect(text).toContain("update.packagePath");
+      // 路径单独一行渲染，样式允许长路径换行（面板的 t 桩不展开具名参数）
+      expect(el.querySelector(".vup-app-path")!.textContent).toContain("update.packagePath");
 
       const buttons = Array.from(el.querySelectorAll(".vup-app-actions button"));
       const labels = buttons.map((b) => b.textContent ?? "");
       expect(labels.some((l) => l.includes("update.autoInstallNow"))).toBe(true);
-      expect(labels.some((l) => l.includes("update.autoInstallLater"))).toBe(true);
-      // 主下载按钮不再出现，避免「再下一遍」打乱待安装包
+      expect(labels.some((l) => l.includes("update.openFolder"))).toBe(true);
+      // R225：「稍后安装」不再存在
+      expect(text).not.toContain("update.autoInstallLater");
+      // 下载完成不再显示底部下载按钮组，避免重复下载
       expect(el.querySelector(".vup-actions")).toBeNull();
     });
 
-    it("立即安装抛 appInstall，稍后安装只抛 later，都不直接触发下载", async () => {
+    it("立即安装抛 appInstall，打开目录抛 appReveal，都不触发下载", async () => {
       const wrapper = mountPanel({
         appUpdate: snapshot({ stage: "readyToInstall", version: "0.6.4", pending }),
         appUpdateReady: true,
@@ -424,14 +433,14 @@ describe("UpdateNoticePanel 应用内更新（R190）", () => {
         panelEl().querySelectorAll(".vup-app-actions button"),
       ) as HTMLButtonElement[];
       const installNow = buttons.find((b) => b.textContent!.includes("update.autoInstallNow"))!;
-      const installLater = buttons.find((b) => b.textContent!.includes("update.autoInstallLater"))!;
+      const openFolder = buttons.find((b) => b.textContent!.includes("update.openFolder"))!;
 
       await clickEl(installNow);
       expect(wrapper.emitted("appInstall")).toHaveLength(1);
       expect(wrapper.emitted("appUpdate")).toBeUndefined();
 
-      await clickEl(installLater);
-      expect(wrapper.emitted("later")).toHaveLength(1);
+      await clickEl(openFolder);
+      expect(wrapper.emitted("appReveal")).toHaveLength(1);
       expect(wrapper.emitted("appInstall")).toHaveLength(1);
     });
   });

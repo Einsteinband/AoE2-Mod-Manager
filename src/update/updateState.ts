@@ -26,8 +26,7 @@ export type UpdateStatus =
   | "upToDate"
   | "failed"
   | "installing"
-  | "installFailed"
-  | "readyToInstall";
+  | "installFailed";
 
 /** 结论来源：正式构建来自 GitHub，测试构建来自 updater 清单 */
 export type UpdateAuthority = "github" | "manifest";
@@ -47,7 +46,6 @@ export type UpdateReason =
   | "not-installed"
   | "installing"
   | "install-failed"
-  | "ready"
   | "dismissed";
 
 /** GitHub 侧事实（`check_update` 的结论，缺失即 unknown） */
@@ -79,13 +77,11 @@ export interface InstallFacts {
   /** 用户已经启动过本次安装（失败态只在此后展示） */
   started: boolean;
   /**
-   * 当前运行版本（R223，来自 `update_state` 快照）。
+   * 本次运行刚下载并验签通过的更新包（R220；R225 起仅描述当前会话）。
    *
-   * 「当前装的是哪一版」是本地事实：检查失败 / 没网 / 还没检查时也必须能拿到，
-   * 否则本地已验签的待安装包会被判定为「不知道当前版本」而不展示。
+   * 它**不参与**「有没有更新」的判定：取消自动恢复后，盘上的旧安装包不再影响状态，
+   * 这里只用于「下载完成」界面与「立即安装 / 打开文件所在目录」入口。
    */
-  currentVersion?: string | null;
-  /** 已下载并验签通过、等待用户确认的更新包（R220）；没有 / 未提供都视为 null */
   pending?: PendingUpdate | null;
 }
 
@@ -145,10 +141,9 @@ export function deriveUpdateState(input: DeriveUpdateStateInput): DerivedUpdateS
   const { github, manifest, install, dismissedVersion } = input;
   const installing = isInstallingStage(install.stage);
   const installFailed = install.started && install.stage === "failed";
-  // R223：当前版本优先取本地快照（Rust 每次读状态都填，最直接也最不容易缺席）；
-  // 旧后端不返回该字段时，才退回检查事实里的 currentVersion。
+  // R225：取消自动恢复后，「当前版本」只来自检查事实（清单优先，其次 GitHub）。
+  // 不再需要本地待安装包参与版本比较。
   const currentVersion =
-    normalizeVersion(install.currentVersion) ||
     normalizeVersion(manifest.currentVersion) ||
     normalizeVersion(github.currentVersion) ||
     "";
@@ -188,25 +183,8 @@ export function deriveUpdateState(input: DeriveUpdateStateInput): DerivedUpdateS
     };
   }
 
-  // R220：已下载 + 验签通过 = 等待用户确认安装。
-  // 这个分支必须**压过**检查结论：普通检查请求不得把 readyToInstall 覆盖成 available/upToDate，
-  // 否则面板上的「立即安装」会在用户点「检查更新」后凭空消失。
-  const pending = readyPending(input, currentVersion);
-  if (pending) {
-    const installed = install.kind === "installed" && install.autoUpdate === true;
-    const dismissed = pending.version === dismissedVersion;
-    return {
-      ...base,
-      status: "readyToInstall",
-      source: conclusion.source,
-      version: pending.version,
-      canInstall: installed,
-      // 关掉通知面板只影响展示：待安装包与结论都保留，「关于」页仍可安装
-      noticeVisible: !dismissed,
-      reason: dismissed ? "dismissed" : "ready",
-    };
-  }
-
+  // R225：待安装包不再构成独立状态。下载完成后展示什么由快照里的 `pending` 决定，
+  // 不参与「有没有更新」的判定，也不会因为检查结果而消失或被升级成安装入口。
   return {
     ...base,
     status: conclusion.status,
@@ -218,28 +196,6 @@ export function deriveUpdateState(input: DeriveUpdateStateInput): DerivedUpdateS
       ? "dismissed"
       : conclusion.reason,
   };
-}
-
-/**
- * 待安装包是否构成「可以安装」的结论。
- *
- * R223：待安装包是**独立权威**，不再要求与在线检查结论的版本一致。
- * 理由（用户实际遇到的场景）：包已经在本地验签通过，而清单随后可能指向更新的版本、
- * 或干脆探测失败 / GitHub 说没有更新；用「检查结论版本必须相同」去否决本地包，
- * 会让用户既装不了已有的包、也下载不了新的（下载入口被待安装状态挡着），
- * 形成死局。这里只保留两条真正与安全相关的限制：
- * 1. 待安装版本必须**高于**当前版本（等于 = 已经装好了；低于 = 陈旧记录，绝不降级）；
- * 2. 只信任结构完整的 pending（缺字段已在 `normalizeUpdateSnapshot` 归零）。
- */
-function readyPending(
-  input: DeriveUpdateStateInput,
-  currentVersion: string,
-): PendingUpdate | null {
-  const pending = input.install.pending;
-  if (!pending || !pending.version) return null;
-  if (!currentVersion) return null;
-  const order = compareVersions(pending.version, currentVersion);
-  return order !== null && order > 0 ? pending : null;
 }
 
 interface ResolvedConclusion {

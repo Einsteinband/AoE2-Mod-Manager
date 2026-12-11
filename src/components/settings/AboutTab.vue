@@ -95,7 +95,6 @@ let lastCheckMs = 0;
 
 // ---------------- 版本 + 检查更新 ----------------
 const version = ref("—");
-const currentVersionText = computed(() => t("settings.currentVersion", { version: version.value }));
 
 const checking = ref(false);
 const checkError = ref<string | null>(null);
@@ -123,11 +122,11 @@ const {
   refreshInstallable,
   startAutoUpdate,
   installPendingUpdate,
+  revealPendingPackage,
   updateState,
   updateConclusion,
   githubInfo,
   checkUpdateNow,
-  dismissUpdateNotice,
 } = appUpdate;
 
 /** 是否存在可展示的更新结论（与通知面板同源） */
@@ -137,7 +136,7 @@ const updateAvailable = computed<boolean>(() => updateConclusion.value !== null)
 const displayVersion = computed<string>(() => updateConclusion.value?.version ?? "");
 
 const hasUpdate = computed<boolean>(
-  () => updateState.value.status === "available" || updateState.value.status === "readyToInstall",
+  () => updateState.value.status === "available",
 );
 
 /** 是否显示「应用内更新」按钮：安装类型 + 版本一致性 + 当前没有别的动作在跑，全由状态层给出 */
@@ -146,7 +145,13 @@ const canOfferInApp = computed<boolean>(() => updateState.value.canInstall);
 const appStage = computed(() => appUpdateView.value?.stage ?? "idle");
 
 /** R220：已下载 + 验签通过，按钮改为「立即安装」，绝不显示成「正在安装」 */
-const appReady = computed(() => appStage.value === "readyToInstall");
+/**
+ * R225：下载完成 = 本次运行有一个验签通过的包。
+ *
+ * 不再看阶段名：取消自动恢复后，后端仍用 `readyToInstall` 表示「下载完成」，
+ * 但界面语义统一由 `pending` 决定，检查 / 断网都不会让它消失。
+ */
+const appReady = computed(() => appUpdateView.value?.pending != null);
 
 const appRunning = computed(
   () =>
@@ -155,16 +160,15 @@ const appRunning = computed(
     appStage.value === "installing",
 );
 
-/** 按钮能否点击：待安装看安装准入，其余看下载准入 */
+/** 按钮能否点击：下载完成看安装准入，其余看下载准入 */
 const appActionDisabled = computed(() =>
   appReady.value
     ? !canInstallPending.value || appRunning.value
     : !canStartAppUpdate.value || appRunning.value,
 );
 
-/** 失败 / 取消后按钮变成「重试」，待安装是「立即安装」，其余是「应用内更新」 */
+/** 失败 / 取消后按钮变成「重试」，其余是「下载更新」 */
 const appActionLabel = computed(() => {
-  if (appReady.value) return t("update.autoInstallNow");
   return appStage.value === "failed" || appStage.value === "cancelled"
     ? t("update.autoRetry")
     : t("update.autoStart");
@@ -179,7 +183,8 @@ const appStageText = computed<string | null>(() => {
     case "verifying":
       return t("update.autoVerifying");
     case "readyToInstall":
-      return t("update.autoReadyTitle");
+      // R225：语义改为「下载完成」；签名结论单独一行展示
+      return t("update.downloadedTitle");
     case "installing":
       return t("update.autoInstalling");
     case "completed":
@@ -232,6 +237,22 @@ const appReadyDetail = computed<string | null>(() => {
   });
 });
 
+/** R225：签名结论单独一行，避免和「下载完成」挤在同一句里被忽略 */
+const appVerifiedText = computed<string | null>(() =>
+  appReady.value ? t("update.downloadedVerified") : null,
+);
+
+/** R225：安装包文件名与真实保存路径（路径来自后端，前端只展示） */
+const appPackageFileText = computed<string | null>(() => {
+  const pending = appUpdateView.value?.pending;
+  return pending ? t("update.packageFile", { name: pending.fileName }) : null;
+});
+
+const appPackagePathText = computed<string | null>(() => {
+  const pending = appUpdateView.value?.pending;
+  return pending?.path ? t("update.packagePath", { path: pending.path }) : null;
+});
+
 /**
  * R223：下载源说明（紧邻「下载更新」按钮）。
  *
@@ -244,18 +265,9 @@ const downloadSourceText = computed<string>(() =>
     : t("update.downloadSourceGithub"),
 );
 
-/** 用户点「应用内更新」：目标版本来自统一结论，由控制器再做一次安全闸门后才真正启动 */
+/** 用户点「下载更新」：目标版本来自统一结论，由控制器再做一次安全闸门后才真正启动 */
 async function startInApp(): Promise<void> {
   await startAutoUpdate(updateConclusion.value?.version ?? null);
-}
-
-/** R220：待安装状态下按钮变成「立即安装」，只有这里会启动安装程序 */
-async function runAppAction(): Promise<void> {
-  if (appReady.value) {
-    await installPendingUpdate();
-    return;
-  }
-  await startInApp();
 }
 
 /** 冷却倒计时：250ms 一跳，归零后自动清掉定时器 */
@@ -460,7 +472,6 @@ onBeforeUnmount(() => {
     <div class="settings-row">
       <div class="row-label">
         <span class="row-title">{{ t("settings.update") }}</span>
-        <span class="row-note">{{ currentVersionText }}</span>
       </div>
       <div class="about-actions">
         <button
@@ -490,7 +501,6 @@ onBeforeUnmount(() => {
     </p>
 
     <div v-if="updateAvailable" class="settings-update-note">
-      <p>{{ t("settings.foundBody", { version: displayVersion }) }}</p>
       <p v-if="updateConclusion?.publishedAt" class="note">
         {{ t("settings.publishedAt", { time: updateConclusion?.publishedAt }) }}
       </p>
@@ -500,7 +510,13 @@ onBeforeUnmount(() => {
         <p v-if="appStageText" class="settings-status" :class="{ bad: appStage === 'failed' }">
           {{ appStageText }}
         </p>
+        <!-- R225：下载完成的四件事——签名结论、版本大小、文件名、真实保存路径 -->
+        <p v-if="appVerifiedText" class="settings-status ok">{{ appVerifiedText }}</p>
         <p v-if="appReadyDetail" class="settings-status note">{{ appReadyDetail }}</p>
+        <p v-if="appPackageFileText" class="settings-status note">{{ appPackageFileText }}</p>
+        <p v-if="appPackagePathText" class="settings-status note about-app-path">
+          {{ appPackagePathText }}
+        </p>
         <!-- R221：真实进度条；总大小未知时 appPercent 为 null，只显示已下载字节 -->
         <div
           v-if="appPercent !== null"
@@ -516,25 +532,32 @@ onBeforeUnmount(() => {
         <p v-if="appProgressText" class="settings-status note">{{ appProgressText }}</p>
         <p v-if="appErrorText" class="settings-status bad">{{ appErrorText }}</p>
         <div class="about-app-actions">
-          <button
-            type="button"
-            class="settings-check"
-            :disabled="appActionDisabled"
-            @click="runAppAction"
-          >
-            {{ appActionLabel }}
-          </button>
-          <!-- R220 / R221：等待安装时由用户决定何时装；「稍后安装」只收起提示，不删包、不退出 -->
-          <button
-            v-if="appReady"
-            type="button"
-            class="settings-release"
-            @click="dismissUpdateNotice"
-          >
-            {{ t("update.autoInstallLater") }}
-          </button>
-          <!-- R223：下载源说明（仅下载阶段显示；待安装阶段改为安装入口，不再提下载源） -->
-          <span v-if="!appReady" class="about-app-source">{{ downloadSourceText }}</span>
+          <!-- R225：下载完成 → 用户自己决定「立即安装」还是去文件夹里找包；不再有「稍后安装」 -->
+          <template v-if="appReady">
+            <button
+              type="button"
+              class="settings-check"
+              :disabled="appActionDisabled"
+              @click="installPendingUpdate"
+            >
+              {{ t("update.autoInstallNow") }}
+            </button>
+            <button type="button" class="settings-release" @click="revealPendingPackage">
+              {{ t("update.openFolder") }}
+            </button>
+          </template>
+          <!-- 其余阶段：下载 / 重试。下载源说明与按钮始终同屏（R225 修正 R224 未显示的问题） -->
+          <template v-else>
+            <button
+              type="button"
+              class="settings-check"
+              :disabled="appActionDisabled"
+              @click="startInApp"
+            >
+              {{ appActionLabel }}
+            </button>
+            <span class="about-app-source">{{ downloadSourceText }}</span>
+          </template>
         </div>
       </div>
 
@@ -704,6 +727,15 @@ onBeforeUnmount(() => {
 .about-app-source {
   font-size: calc(11px * var(--global-scale));
   color: var(--muted);
+  /* R225：说明可能较长（本地测试服务那一条），允许换行但不挤掉按钮 */
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* R225：安装包完整路径可能很长，必须允许换行，不能截断成看不出位置 */
+.about-app-path {
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .about-line {

@@ -73,8 +73,6 @@ export default {
     upToDate: "✓ 已是最新版本",
     cooldown: "✓ 已是最新（{s}s 后可再次检查）",
     found: "发现新版本 v{version}",
-    foundBody:
-      "发现新版本 v{version}，可在应用内下载并校验签名；下载完成后由你决定何时安装。",
     publishedAt: "发布于 {time}",
     openRelease: "前往 GitHub 下载",
     networkNote:
@@ -244,9 +242,13 @@ export default {
     autoProgressUnknown: "已下载 {received}（总大小未知，无法显示百分比）",
     autoCancelRequested: "已请求取消：下载无法中断，本次安装会被拦下。",
     autoReadyTitle: "下载完成，签名校验已通过",
-    autoReadyDetail: "v{version} · {size}，确认后才会开始安装",
+    autoReadyDetail: "v{version} · {size}，可立即安装，也可打开文件夹自行运行",
     autoInstallNow: "立即安装",
-    autoInstallLater: "稍后安装",
+    downloadedTitle: "下载完成",
+    downloadedVerified: "签名验证通过",
+    packageFile: "安装包：{name}",
+    packagePath: "保存位置：{path}",
+    openFolder: "打开文件所在目录",
     autoDownloadedToast: "更新包已下载并通过签名校验，请在通知面板点击「立即安装」。",
   },
   versionNotes: {

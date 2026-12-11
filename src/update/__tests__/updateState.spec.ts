@@ -298,146 +298,79 @@ describe("辅助判定", () => {
 });
 
 /**
- * R223：本地已有验签通过的待安装包时，展示优先级高于在线检查。
+ * R225：本地已有安装包不再影响更新结论。
  *
- * 这些用例锁定「一次失败的 GitHub / 清单探测，或一次说没有更新的清单，
- * 都不能让本地待安装包从界面上消失」；同时不允许用它降级或重复安装。
+ * 取消「启动恢复待安装包」后，pending 只是「这次下载得到的文件」，
+ * 既不进 status，也不覆盖一次正常的 GitHub / 清单结论。
  */
-describe("本地待安装包优先（R223）", () => {
-  const pending = { version: "0.6.5", fileName: "pending-setup.exe", sizeBytes: 3_695_212, downloadedAt: 1 };
+describe("已有安装包不影响检查结论（R225）", () => {
+  const pending = {
+    version: "0.6.5",
+    fileName: "aoe2mm-update-0.6.5-setup.exe",
+    path: "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.5-setup.exe",
+    sizeBytes: 3_695_212,
+    downloadedAt: 1,
+  };
 
-  it("没有任何检查结论时，只要有待安装包就展示（当前版本来自本地快照）", () => {
+  it("有安装包但没有检查结论 → 仍是 idle，不弹通知", () => {
     const state = deriveUpdateState(
       input({
         github: { status: "idle", hasUpdate: false, version: null, currentVersion: null },
         manifest: { status: "idle", version: null, currentVersion: null, available: false },
-        install: {
-          kind: "installed",
-          autoUpdate: true,
-          stage: "readyToInstall",
-          started: true,
-          currentVersion: "0.6.4",
-          pending,
-        },
+        install: { kind: "installed", autoUpdate: true, stage: "idle", started: true, pending },
       }),
     );
-    expect(state.status).toBe("readyToInstall");
-    expect(state.version).toBe("0.6.5");
-    expect(state.canInstall).toBe(true);
-    expect(state.noticeVisible).toBe(true);
-    expect(state.reason).toBe("ready");
+    expect(state.status).toBe("idle");
+    expect(state.noticeVisible).toBe(false);
+    expect(state.canInstall).toBe(false);
   });
 
-  it("GitHub 明确说没有更新：待安装包仍然展示", () => {
+  it("GitHub 明确说没有更新 → 结论是 upToDate，不被安装包改写", () => {
     const state = deriveUpdateState(
       input({
-        github: { status: "done", hasUpdate: false, version: "0.6.3", currentVersion: "0.6.4" },
-        install: {
-          kind: "installed",
-          autoUpdate: true,
-          stage: "available",
-          started: true,
-          currentVersion: "0.6.4",
-          pending,
-        },
+        github: { status: "done", hasUpdate: false, version: "0.6.4", currentVersion: "0.6.4" },
+        install: { kind: "installed", autoUpdate: true, stage: "idle", started: true, pending },
       }),
     );
-    expect(state.status).toBe("readyToInstall");
-    expect(state.version).toBe("0.6.5");
+    expect(state.status).toBe("upToDate");
+    expect(state.version).toBeNull();
+    expect(state.canInstall).toBe(false);
   });
 
-  it("GitHub 与清单都失败（断网）：待安装包仍然展示", () => {
+  it("断网失败 → 仍是 failed，安装包不会把它变成可安装", () => {
     for (const authority of ["github", "manifest"] as const) {
       const state = deriveUpdateState(
         input({
           authority,
           github: { status: "failed", hasUpdate: false, version: null, currentVersion: null },
           manifest: { status: "failed", version: null, currentVersion: null, available: false },
-          install: {
-            kind: "installed",
-            autoUpdate: true,
-            stage: "idle",
-            started: true,
-            currentVersion: "0.6.4",
-            pending,
-          },
+          install: { kind: "installed", autoUpdate: true, stage: "idle", started: true, pending },
         }),
       );
-      expect(state.status).toBe("readyToInstall");
-      expect(state.canInstall).toBe(true);
-    }
-  });
-
-  it("清单给出更高版本时，本地待安装包仍然优先（不因版本不一致被隐藏）", () => {
-    const state = deriveUpdateState(
-      input({
-        authority: "manifest",
-        manifest: { status: "done", version: "0.6.6", currentVersion: "0.6.4", available: true },
-        install: {
-          kind: "installed",
-          autoUpdate: true,
-          stage: "available",
-          started: true,
-          currentVersion: "0.6.4",
-          pending,
-        },
-      }),
-    );
-    expect(state.status).toBe("readyToInstall");
-    expect(state.version).toBe("0.6.5");
-    expect(state.canInstall).toBe(true);
-  });
-
-  it("待安装版本不高于当前版本：不构成可安装，也不进 readyToInstall", () => {
-    for (const version of ["0.6.4", "0.6.3"]) {
-      const state = deriveUpdateState(
-        input({
-          install: {
-            kind: "installed",
-            autoUpdate: true,
-            stage: "readyToInstall",
-            started: true,
-            currentVersion: "0.6.4",
-            pending: { ...pending, version },
-          },
-        }),
-      );
-      expect(state.status).not.toBe("readyToInstall");
+      expect(state.status).toBe("failed");
       expect(state.canInstall).toBe(false);
     }
   });
 
-  it("完全拿不到当前版本时不展示待安装包（不猜）", () => {
+  it("清单给出更高版本 → 展示清单版本，不再被旧安装包压住", () => {
     const state = deriveUpdateState(
       input({
-        github: { status: "idle", hasUpdate: false, version: null, currentVersion: null },
-        manifest: { status: "idle", version: null, currentVersion: null, available: false },
-        install: {
-          kind: "installed",
-          autoUpdate: true,
-          stage: "readyToInstall",
-          started: true,
-          pending,
-        },
+        authority: "manifest",
+        manifest: { status: "done", version: "0.6.6", currentVersion: "0.6.4", available: true },
+        install: { kind: "installed", autoUpdate: true, stage: "idle", started: true, pending },
       }),
     );
-    expect(state.status).toBe("idle");
+    expect(state.status).toBe("available");
+    expect(state.version).toBe("0.6.6");
   });
 
-  it("待安装包不被安装类型放行时仍展示结论，但不可安装", () => {
+  it("Portable 构建同样不受安装包影响", () => {
     const state = deriveUpdateState(
       input({
-        install: {
-          kind: "portable",
-          autoUpdate: false,
-          stage: "readyToInstall",
-          started: true,
-          currentVersion: "0.6.4",
-          pending,
-        },
+        install: { kind: "portable", autoUpdate: false, stage: "idle", started: true, pending },
       }),
     );
-    expect(state.status).toBe("readyToInstall");
+    expect(state.status).toBe("upToDate");
     expect(state.canInstall).toBe(false);
   });
 });

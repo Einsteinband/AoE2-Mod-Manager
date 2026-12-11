@@ -26,6 +26,7 @@ import {
   updateCheck,
   updateInstall,
   updateInstallPending,
+  updateRevealPending,
   updateState as fetchUpdateState,
 } from "../../api";
 import {
@@ -260,8 +261,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
         autoUpdate: installStatus.value.autoUpdate,
         stage: updateSnapshot.value.stage,
         started: installStarted.value,
-        // R223：当前版本来自本地快照（Rust 每次读状态都填），不依赖检查是否成功
-        currentVersion: updateSnapshot.value.currentVersion ?? null,
+        // R225：待安装包只用于「下载完成」展示，不再参与版本比较或状态优先级
         pending: updateSnapshot.value.pending,
       },
       dismissedVersion: dismissedVersion.value,
@@ -275,10 +275,10 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   const updateConclusion = computed<UpdateNotice | null>(() => {
     const state = updateState.value;
     if (!state.version) return null;
-    // R220：待安装包一定来自 updater 清单；此时即便 GitHub 侧没给出结论（source=null），
-    // 版本与日志仍应挂在清单上，否则「关于」页会拿不到待安装版本号。
+    // R220：下载好的包一定来自 updater 清单；此时即便 GitHub 侧没给出结论（source=null），
+    // 版本与日志仍应挂在清单上，否则「关于」页会拿不到已下载版本号。
     const source =
-      state.source ?? (state.status === "readyToInstall" ? "manifest" : null);
+      state.source ?? (updateSnapshot.value.pending ? "manifest" : null);
     if (source === "manifest") {
       const outcome = manifestOutcome.value;
       return {
@@ -322,7 +322,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   });
 
   /**
-   * 是否允许点击应用内更新按钮（R214：与设置页、控制器共用统一准入）。
+   * 是否允许点击「下载更新」（R225：已下载过也可以再下载一次，不再被待安装包挡住）。
    *
    * 组成：`updateState.canInstall`（权威来源已确认更新 + 安装类型允许 + 版本一致）
    * + 当前没有别的动作在跑（防重复点击、防并行下载）。
@@ -333,16 +333,17 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       updateState.value.canInstall &&
       !appUpdateRequesting.value &&
       updateSnapshot.value.stage !== "installing" &&
-      // R220：已有待安装包时不再「下载」，改为「安装」入口，故这里不再放行下载
-      updateState.value.status !== "readyToInstall" &&
       canStartUpdate(updateSnapshot.value.stage),
   );
 
-  /** 是否允许点击「立即安装」：只由待安装包 + 安装类型决定，与「要不要下载」互斥 */
+  /**
+   * 是否允许点击「立即安装」（R225）：唯一依据是「本次运行已经下载并验签通过一个包」，
+   * 与是否还能再下载一次无关（两者可以同时可用）。
+   */
   const canInstallPending = computed<boolean>(
     () =>
-      updateState.value.status === "readyToInstall" &&
-      updateState.value.canInstall &&
+      updateSnapshot.value.pending !== null &&
+      canAutoUpdate.value &&
       !appUpdateRequesting.value &&
       updateSnapshot.value.stage !== "installing",
   );
@@ -353,14 +354,11 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * R207 修复（R206 根因）：旧实现只在 `running || installStarted` 时暴露快照，
    * 而 `installStarted` 只在 `startAutoUpdate()` 里置位、`startAutoUpdate()` 又只能由
    * 面板按钮触发 —— 面板按钮又以本快照非空为前提，形成死锁，首次永远看不到入口。
-   * R214：可安装入口只在统一状态允许安装时暴露（`updateState.canInstall`），
-   * 不再凭「旧通知 + 清单版本一致」单独放行。
-   * R216：区分「安装真的在跑」与「旧的安装标记」——
-   * - 下载 / 验签 / 安装中：无条件展示真实进度，与当前是否还可安装无关
-   *   （结论在这一刻失效也不能把正在进行的安装藏起来）；
-   * - 非运行阶段（available / failed / cancelled / idle）且带旧的 `installStarted`：
-   *   只有统一状态仍允许安装时才展示（保留失败重试），否则视为过期入口直接不渲染；
-   * - Portable / unknown 或检查失败：`canInstall=false`，仍为 null（手动入口不变）。
+   * R214：可安装入口只在统一状态允许安装时暴露（`updateState.canInstall`）。
+   * R216：区分「安装真的在跑」与「旧的安装标记」。
+   * R225：**下载完成后的展示改为看 `pending`**。它不再是一种「更新状态优先级」，
+   * 只是「本次运行已经拿到一个验签通过的包」这一事实；检查、断网、GitHub 无更新
+   * 都不会让它消失，两处界面因此不会再分叉。
    */
   const appUpdateView = computed<UpdateSnapshot | null>(() => {
     const snapshot = updateSnapshot.value;
@@ -369,19 +367,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       snapshot.stage === "verifying" ||
       snapshot.stage === "installing";
     if (running) return snapshot;
-    // R220：下载 + 验签完成，停在这里等用户点「立即安装」。
-    // 只有统一状态仍认可这个待安装包时才展示（版本陈旧 / 已装好 / 非安装版一律不展示）。
-    //
-    // R223：**阶段用语由统一状态决定**。后端「检查清单」会把 stage 写成 available
-    // （`update_check` 进入 Available），若这里照抄 stage，两个界面都会把「已有待安装包」
-    // 当成「可以再下载一次」，结果安装入口消失、下载按钮又因 canStartAppUpdate=false 点不动。
-    // 有 pending 且统一状态为 readyToInstall 时，对外统一报 readyToInstall。
-    if (snapshot.stage === "readyToInstall" || updateState.value.status === "readyToInstall") {
-      if (updateState.value.status !== "readyToInstall" || !snapshot.pending) return null;
-      return snapshot.stage === "readyToInstall"
-        ? snapshot
-        : { ...snapshot, stage: "readyToInstall", version: snapshot.pending.version };
-    }
+    // 下载完成：展示版本、文件名、真实路径与「立即安装 / 打开文件所在目录」
+    if (snapshot.pending) return snapshot;
     const canInstall = updateState.value.canInstall;
     if (canInstall && (installStarted.value || snapshot.stage === "available")) {
       return snapshot;
@@ -398,12 +385,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    */
   void onUpdateState((snapshot) => {
     updateSnapshot.value = snapshot;
-    if (
-      snapshot.stage === "downloading" ||
-      snapshot.stage === "installing" ||
-      snapshot.stage === "readyToInstall"
-    ) {
-      // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度 / 待安装展示
+    if (snapshot.stage === "downloading" || snapshot.stage === "installing") {
+      // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度展示
       installStarted.value = true;
     }
   }).catch(() => {
@@ -641,8 +624,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /**
    * 安装已经下载并验签通过的更新包（R220：**唯一**会启动安装器的入口）。
    *
-   * 只在 `readyToInstall` + `canInstall` 时放行；重复点击由 `appUpdateRequesting` 与
-   * Rust 侧 `begin()` 双重拦截。Windows 上安装器启动后进程会退出，Promise 通常不会解析。
+   * R225：只要本次运行有验签通过的包即可安装；下载入口不再被它挡住。
+   * 重复点击由 `appUpdateRequesting` 与 Rust 侧 `begin()` 双重拦截。
+   * Windows 上安装器启动后进程会退出，Promise 通常不会解析。
    */
   async function installPendingUpdate(): Promise<void> {
     if (!canInstallPending.value) return;
@@ -654,6 +638,21 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
     } finally {
       appUpdateRequesting.value = false;
+    }
+  }
+
+  /**
+   * 在文件管理器中定位刚下载的安装包（R225）。
+   *
+   * 路径完全来自后端（真实保存位置），前端不拼路径；后端只对「本次运行下载完成」
+   * 的包放行，取消自动恢复后它不会猜上一次运行留下的文件。
+   */
+  async function revealPendingPackage(): Promise<void> {
+    if (!updateSnapshot.value.pending) return;
+    try {
+      await updateRevealPending();
+    } catch (e) {
+      deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
     }
   }
 
@@ -820,6 +819,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       refreshInstallable,
       startAutoUpdate,
       installPendingUpdate,
+      revealPendingPackage,
       cancelAutoUpdate,
       updatingEntryId,
       handleUpdateMod,

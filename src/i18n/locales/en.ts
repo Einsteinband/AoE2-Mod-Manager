@@ -74,8 +74,6 @@ export default {
     upToDate: "✓ You are on the latest version",
     cooldown: "✓ Up to date (retry in {s}s)",
     found: "New version v{version} found",
-    foundBody:
-      "Version v{version} is available. Download it in the app and verify its signature — you decide when to install.",
     publishedAt: "Published {time}",
     openRelease: "Open GitHub release",
     networkNote:
@@ -245,9 +243,13 @@ export default {
     autoProgressUnknown: "Downloaded {received} (total size unknown, no percentage available)",
     autoCancelRequested: "Cancellation requested: the download cannot be interrupted, so this install will be skipped.",
     autoReadyTitle: "Download complete — signature verified",
-    autoReadyDetail: "v{version} · {size}. Installation starts only after you confirm.",
+    autoReadyDetail: "v{version} · {size}. Install now, or open the folder and run the setup yourself.",
     autoInstallNow: "Install now",
-    autoInstallLater: "Install later",
+    downloadedTitle: "Download complete",
+    downloadedVerified: "Signature verified",
+    packageFile: "Installer: {name}",
+    packagePath: "Saved at: {path}",
+    openFolder: "Open containing folder",
     autoDownloadedToast: "Update downloaded and signature verified — click \"Install now\" in the notice panel.",
   },
   versionNotes: {

@@ -74,8 +74,6 @@ export default {
     upToDate: "✓ У вас последняя версия",
     cooldown: "✓ Актуально (повтор через {s} с)",
     found: "Найдена новая версия v{version}",
-    foundBody:
-      "Доступна версия v{version}. Загрузите её в приложении и проверьте подпись; установку вы запускаете сами.",
     publishedAt: "Опубликовано {time}",
     openRelease: "Открыть релиз на GitHub",
     networkNote:
@@ -245,9 +243,13 @@ export default {
     autoProgressUnknown: "Загружено {received} (общий размер неизвестен, процент недоступен)",
     autoCancelRequested: "Запрошена отмена: загрузку нельзя прервать, поэтому установка будет пропущена.",
     autoReadyTitle: "Загрузка завершена — подпись проверена",
-    autoReadyDetail: "v{version} · {size}. Установка начнётся только после вашего подтверждения.",
+    autoReadyDetail: "v{version} · {size}. Установите сейчас или откройте папку и запустите установщик вручную.",
     autoInstallNow: "Установить сейчас",
-    autoInstallLater: "Установить позже",
+    downloadedTitle: "Загрузка завершена",
+    downloadedVerified: "Подпись проверена",
+    packageFile: "Установщик: {name}",
+    packagePath: "Сохранён: {path}",
+    openFolder: "Открыть папку с файлом",
     autoDownloadedToast: "Обновление загружено, подпись проверена — нажмите «Установить сейчас» на панели.",
   },
   versionNotes: {

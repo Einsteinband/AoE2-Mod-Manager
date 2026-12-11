@@ -87,8 +87,6 @@ export default {
     upToDate: "✓ Ya tienes la última versión",
     cooldown: "✓ Todo al día (reintentar en {s}s)",
     found: "Nueva versión v{version} disponible",
-    foundBody:
-      "La versión v{version} está disponible. Descárgala en la app y verifica la firma; tú decides cuándo instalar.",
     publishedAt: "Publicada el {time}",
     openRelease: "Abrir la release en GitHub",
     networkNote:
@@ -258,9 +256,13 @@ export default {
     autoProgressUnknown: "Descargado {received} (tamaño total desconocido, sin porcentaje)",
     autoCancelRequested: "Cancelación solicitada: la descarga no se puede interrumpir, así que se omitirá esta instalación.",
     autoReadyTitle: "Descarga completada: firma verificada",
-    autoReadyDetail: "v{version} · {size}. La instalación solo empieza cuando lo confirmes.",
+    autoReadyDetail: "v{version} · {size}. Instálala ahora o abre la carpeta y ejecuta el instalador.",
     autoInstallNow: "Instalar ahora",
-    autoInstallLater: "Instalar más tarde",
+    downloadedTitle: "Descarga completada",
+    downloadedVerified: "Firma verificada",
+    packageFile: "Instalador: {name}",
+    packagePath: "Guardado en: {path}",
+    openFolder: "Abrir carpeta contenedora",
     autoDownloadedToast: "Actualización descargada y firma verificada: pulsa «Instalar ahora» en el panel.",
   },
   versionNotes: {

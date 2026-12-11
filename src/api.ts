@@ -118,11 +118,21 @@ export function updateInstall(): Promise<"downloaded" | "cancelled"> {
 /**
  * 安装已下载并验签通过的更新包（R220：唯一会启动安装器的命令）。
  *
- * 安装包缺失 / 大小不符 / 清单版本已变 / 验签失败都会被 Rust 拒绝并清理；
+ * 安装包缺失 / 大小不符 / 清单版本已变 / 验签失败都会被 Rust 拒绝；
+ * 拒绝时**只清内存记录，不删除磁盘上的安装包**（R225）。
  * Windows 上安装器启动后进程直接退出，正常情况下不会收到解析值。
  */
 export function updateInstallPending(): Promise<"installed" | "cancelled"> {
   return invoke<"installed" | "cancelled">("update_install_pending");
+}
+
+/**
+ * 在文件管理器中定位本次下载的安装包（R225）。
+ *
+ * 返回后端真实保存路径；只对「本次运行下载完成」的包可用。
+ */
+export function updateRevealPending(): Promise<string> {
+  return invoke<string>("update_reveal_pending");
 }
 
 /**

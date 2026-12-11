@@ -74,8 +74,6 @@ export default {
     upToDate: "✓ Du hast die neueste Version",
     cooldown: "✓ Aktuell (erneut in {s}s)",
     found: "Neue Version v{version} gefunden",
-    foundBody:
-      "Version v{version} ist verfügbar. Lade sie in der App herunter und prüfe die Signatur; die Installation startest du selbst.",
     publishedAt: "Veröffentlicht am {time}",
     openRelease: "GitHub-Release öffnen",
     networkNote:
@@ -245,9 +243,13 @@ export default {
     autoProgressUnknown: "{received} heruntergeladen (Gesamtgröße unbekannt, kein Prozentwert)",
     autoCancelRequested: "Abbruch angefordert: Der Download lässt sich nicht unterbrechen, daher wird diese Installation übersprungen.",
     autoReadyTitle: "Download abgeschlossen – Signatur geprüft",
-    autoReadyDetail: "v{version} · {size}. Die Installation startet erst nach deiner Bestätigung.",
+    autoReadyDetail: "v{version} · {size}. Jetzt installieren oder den Ordner öffnen und das Setup selbst starten.",
     autoInstallNow: "Jetzt installieren",
-    autoInstallLater: "Später installieren",
+    downloadedTitle: "Download abgeschlossen",
+    downloadedVerified: "Signatur geprüft",
+    packageFile: "Installer: {name}",
+    packagePath: "Gespeichert unter: {path}",
+    openFolder: "Dateiordner öffnen",
     autoDownloadedToast: "Update heruntergeladen und Signatur geprüft – im Panel auf „Jetzt installieren“ klicken.",
   },
   versionNotes: {

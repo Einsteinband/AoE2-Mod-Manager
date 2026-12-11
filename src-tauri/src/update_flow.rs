@@ -11,7 +11,18 @@
 //! 命令里，用户就永远看不到下载过程，也永远没有机会说「先不装」。因此：
 //! - `update_download`：检查 → 下载 → 验签 → 落盘 → `readyToInstall`，**绝不调用 install()**；
 //! - `update_install_pending`：重新核对「包在盘上 + 大小一致 + 清单同版本 + 签名仍然有效」后才安装；
-//! - 安装包与记录写在数据目录 `update_pending/`，重启后 `restore_pending()` 只恢复「可核对」的那份。
+//! - `update_reveal_pending`：用资源管理器定位已下载的安装包（R225，只展示不安装）；
+//! - 安装包写在数据目录 `update_pending/`，运行时只在内存里记住本次下载的那一个。
+//!
+//! ## R225：取消「待安装包」的自动检测与恢复
+//! 用户明确要求的新流程：检查 → 下载 → 验签 → 展示「下载完成 + 安装包位置」→
+//! 由用户选择「立即安装」或自己手动运行安装包。因此：
+//! - **不再**在启动时扫描 `update_pending/` 并恢复 `readyToInstall`：应用不会因为
+//!   盘上有一份旧安装包就自动弹提示；
+//! - **不再**写 `pending.json`：只剩内存里的「本次运行刚下载完的那一个包」；
+//! - **绝不删除**已下载的安装包（包括旧版本遗留的 `pending-setup.exe`）：安装包是用户资产，
+//!   清理只能由用户自己做；
+//! - 安装仍走 `update_install_pending`：重新核对文件、大小、清单版本并对磁盘字节再验签。
 //!
 //! ## 为什么不在全局状态里保存 `Update`
 //! `Update` 不是普通数据：它持有 `reqwest::ClientBuilder` 闭包、`HeaderMap`、代理与超时配置，
@@ -206,10 +217,8 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateCheckOutcome, String> 
 
     // ② 重复操作保护：下载/安装进行中不允许再起一个检查
     //
-    // R223：检查前先记住「有没有待安装包」。检查只该刷新「清单里有什么」，
-    // 不该把「本地已有验签通过的包、等用户点安装」这个事实冲掉——否则一次检查
-    // 就会把 stage 从 readyToInstall 改成 available，两个界面随后都不再给安装入口。
-    let pending_before = app.state::<UpdateTaskState>().pending();
+    // R225：检查只刷新「清单里有什么」，不再关心盘上有没有旧安装包 ——
+    // 本地待安装包的自动优先级机制已按用户要求删除。
     {
         let state = app.state::<UpdateTaskState>();
         if !state.begin(UpdateStage::Checking, None) {
@@ -234,26 +243,13 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateCheckOutcome, String> 
                 notes: update.body.clone(),
                 published_at: update.date.map(|d| d.to_string()),
             };
-            match pending_before {
-                // 有包待装：阶段保持 readyToInstall（版本号用待安装版本），检查结论照常返回
-                Some(pending) => app
-                    .state::<UpdateTaskState>()
-                    .enter(UpdateStage::ReadyToInstall, Some(pending.version)),
-                None => app
-                    .state::<UpdateTaskState>()
-                    .enter(UpdateStage::Available, Some(version)),
-            }
+            app.state::<UpdateTaskState>()
+                .enter(UpdateStage::Available, Some(version));
             emit_state(&app);
             Ok(outcome)
         }
         Ok(None) => {
-            match pending_before {
-                // 清单说没有更新，但本地仍有待安装包：同样不能降级成 idle
-                Some(pending) => app
-                    .state::<UpdateTaskState>()
-                    .enter(UpdateStage::ReadyToInstall, Some(pending.version)),
-                None => app.state::<UpdateTaskState>().finish(UpdateStage::Idle),
-            }
+            app.state::<UpdateTaskState>().finish(UpdateStage::Idle);
             emit_state(&app);
             Ok(UpdateCheckOutcome {
                 available: false,
@@ -267,28 +263,12 @@ pub async fn update_check(app: AppHandle) -> Result<UpdateCheckOutcome, String> 
     }
 }
 
-// ---------------- 待安装包（R220） ----------------
+// ---------------- 下载产物（R220 落盘，R225 取消自动恢复） ----------------
 
-/// 待安装包目录（相对数据总目录）：用户迁移数据目录后自动跟着走
+/// 下载产物目录（相对数据总目录）。路径保持不变，免得移动用户已有文件。
 const PENDING_DIR: &str = "update_pending";
-/// 待安装包的记录文件（JSON）
-const PENDING_RECORD: &str = "pending.json";
-/// 待安装包的固定文件名（版本号写在记录里，不写进文件名，避免非法字符）
-const PENDING_PAYLOAD: &str = "pending-setup.exe";
-/// 写入过程中使用的临时文件名
-const PENDING_TMP: &str = "pending-setup.exe.tmp";
-
-/// 落盘记录：只存文件名不存绝对路径（数据总目录可迁移）
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-struct PendingRecord {
-    /// 结构版本：将来改字段时据此拒绝旧记录，而不是猜着读
-    schema: u32,
-    version: String,
-    file_name: String,
-    size_bytes: u64,
-    downloaded_at: u64,
-}
+/// 写入过程中使用的临时扩展名（只清理这个临时文件，绝不动已完成的安装包）
+const PENDING_TMP_SUFFIX: &str = ".tmp";
 
 fn pending_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(crate::data_dir::data_root(app)?.join(PENDING_DIR))
@@ -304,32 +284,44 @@ fn same_version(a: &str, b: &str) -> bool {
     !left.is_empty() && left == normalize_version(b)
 }
 
-/// 删除待安装包（记录 + 载荷 + 临时文件），并清空内存状态。
-/// 删除失败只记日志：留下孤立文件不影响正确性，启动恢复时会再校验一次。
-fn clear_pending(app: &AppHandle) {
-    app.state::<UpdateTaskState>().set_pending(None);
-    let Ok(dir) = pending_dir(app) else { return };
-    for name in [PENDING_RECORD, PENDING_PAYLOAD, PENDING_TMP] {
-        if let Err(e) = std::fs::remove_file(dir.join(name)) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!(target: "update", "清理待安装包失败（{name}）：{e}");
+/// 安装包文件名：带版本号。
+///
+/// 为什么不沿用固定的 `pending-setup.exe`：R225 允许用户随时重新下载，
+/// 固定文件名会让「下载另一个版本」直接覆盖掉上一个已验签的包。带上版本号后，
+/// 每个版本各占一个文件；旧文件（含 R220–R223 遗留的 `pending-setup.exe`）一律不动。
+fn package_file_name(version: &str) -> String {
+    let safe: String = normalize_version(version)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
             }
-        }
+        })
+        .collect();
+    let safe = safe.trim_matches('.').to_string();
+    if safe.is_empty() {
+        "aoe2mm-update-setup.exe".to_string()
+    } else {
+        format!("aoe2mm-update-{safe}-setup.exe")
     }
 }
 
-/// 把验签通过的字节写进待安装目录，并返回可跨会话恢复的记录。
+/// 把验签通过的字节写进下载目录，返回「本次运行」的产物描述（含绝对路径）。
 /// 先写 `.tmp` 再 `rename`：断在半路也不会让半个文件被当成有效安装包。
-fn save_pending(app: &AppHandle, bytes: &[u8], version: &str) -> Result<PendingUpdate, String> {
+fn save_package(app: &AppHandle, bytes: &[u8], version: &str) -> Result<PendingUpdate, String> {
     let dir = pending_dir(app)?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| user_err("update.pendingSaveFailed", json!({ "error": e.to_string() })))?;
 
-    let tmp = dir.join(PENDING_TMP);
-    let payload = dir.join(PENDING_PAYLOAD);
+    let file_name = package_file_name(version);
+    let path = dir.join(&file_name);
+    let tmp = dir.join(format!("{file_name}{PENDING_TMP_SUFFIX}"));
     std::fs::write(&tmp, bytes)
-        .and_then(|_| std::fs::rename(&tmp, &payload))
+        .and_then(|_| std::fs::rename(&tmp, &path))
         .map_err(|e| {
+            // 只清理自己写的临时文件；已完成的安装包不属于这里
             let _ = std::fs::remove_file(&tmp);
             user_err("update.pendingSaveFailed", json!({ "error": e.to_string() }))
         })?;
@@ -338,92 +330,23 @@ fn save_pending(app: &AppHandle, bytes: &[u8], version: &str) -> Result<PendingU
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let record = PendingRecord {
-        schema: 1,
-        version: normalize_version(version),
-        file_name: PENDING_PAYLOAD.to_string(),
-        size_bytes: bytes.len() as u64,
-        downloaded_at,
-    };
-    let record_json = serde_json::to_string_pretty(&record)
-        .map_err(|e| user_err("update.pendingSaveFailed", json!({ "error": e.to_string() })))?;
-    let record_tmp = dir.join(format!("{PENDING_RECORD}.tmp"));
-    std::fs::write(&record_tmp, record_json)
-        .and_then(|_| std::fs::rename(&record_tmp, dir.join(PENDING_RECORD)))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&record_tmp);
-            user_err("update.pendingSaveFailed", json!({ "error": e.to_string() }))
-        })?;
 
     Ok(PendingUpdate {
-        version: record.version,
-        file_name: record.file_name,
-        size_bytes: record.size_bytes,
-        downloaded_at: record.downloaded_at,
+        version: normalize_version(version),
+        file_name,
+        path: path.display().to_string(),
+        size_bytes: bytes.len() as u64,
+        downloaded_at,
     })
 }
 
-/// 启动时恢复待安装状态（R220，R223 加版本闸门）。
+/// 只忘掉内存里的「刚下载完」事实，**绝不删除磁盘文件**（R225）。
 ///
-/// 只信任「记录能解析 + 文件存在 + 字节数与记录一致 + 版本高于当前运行版本」的记录；
-/// 任何一项不成立就清掉记录与文件 —— 宁可让用户重新下载，也不拿半个包去装。
-///
-/// **签名验证的范围（不要误读）**：本函数**不做**磁盘字节的重新验签，只做上述结构核对。
-/// 记录只会在 `update_download` 里 `update.verify()` 通过之后才写入，所以「记录存在」
-/// 代表「下载当时用正式公钥验签通过」；真正的权威复核发生在
-/// `update_install_pending`（重新查清单 + 对磁盘字节再次验签）之后，才可能启动安装器。
-/// 因此恢复出来的包只用于「提示用户有包待装」，绝不等于「已经在本进程验证过」。
-pub fn restore_pending(app: &AppHandle) {
-    let Ok(dir) = pending_dir(app) else { return };
-    let record_path = dir.join(PENDING_RECORD);
-    let Ok(text) = std::fs::read_to_string(&record_path) else { return }; // 没有记录 = 没有待安装包
-    let record = match serde_json::from_str::<PendingRecord>(&text) {
-        Ok(record) if record.schema == 1 => record,
-        _ => {
-            log::warn!(target: "update", "待安装包记录无法解析，已清理");
-            clear_pending(app);
-            return;
-        }
-    };
-    let payload = dir.join(&record.file_name);
-    let usable = std::fs::metadata(&payload)
-        .map(|m| m.is_file() && m.len() == record.size_bytes)
-        .unwrap_or(false);
-    if !usable {
-        log::warn!(target: "update", "待安装包缺失或大小不一致，已清理");
-        clear_pending(app);
-        return;
-    }
-    // 版本闸门（R223）：只有「严格高于当前运行版本」才值得提示安装。
-    // 等于 = 这个包已经装上了（陈旧记录）；低于 = 旧包，绝不降级 —— 两种都清掉记录，
-    // 让「下载」入口重新可用，而不是把一个不能装的入口摆在那里。
-    let current = crate::update::current_version();
-    if !crate::update::is_newer(&record.version, &current) {
-        log::warn!(
-            target: "update",
-            "待安装包版本 {} 不高于当前版本 {}，已清理",
-            record.version,
-            current
-        );
-        clear_pending(app);
-        return;
-    }
-
-    let state = app.state::<UpdateTaskState>();
-    state.set_pending(Some(PendingUpdate {
-        version: record.version.clone(),
-        file_name: record.file_name,
-        size_bytes: record.size_bytes,
-        downloaded_at: record.downloaded_at,
-    }));
-    // 只把「有包待装」这一事实摆到 stage 上；这一步不启动任何安装程序
-    state.enter(UpdateStage::ReadyToInstall, Some(record.version));
-    log::info!(
-        target: "update",
-        "已恢复待安装更新包（{} 字节，仅做结构与版本核对；签名在下载时已验证，安装前会再次验签）",
-        record.size_bytes
-    );
+/// 取消自动恢复后，安装包是用户资产：关闭提示、退出应用、下次启动都不该让它消失。
+fn forget_pending(app: &AppHandle) {
+    app.state::<UpdateTaskState>().set_pending(None);
 }
+
 
 /// 下载阶段的结论：`Downloaded` = 已下载 + 验签通过，停在待安装；`Cancelled` = 用户取消。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,8 +375,8 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
         }
         state.clear_cancel();
     }
-    // 重新下载 = 旧包作废（避免两个版本同时躺在待安装目录里）
-    clear_pending(&app);
+    // 重新下载只让上一份「本次运行」的记录失效，**不删除**磁盘上的旧安装包（R225）
+    forget_pending(&app);
     emit_state(&app);
     // R221：C 级验收必须能在日志里区分「只下载」与「真安装」
     log::info!(target: "update", "download-only start（不会启动安装程序）");
@@ -516,19 +439,21 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
         return Err(fail(&app, map_download_error(&e)));
     }
 
-    // ⑦ 验签通过：落盘并停在待安装，等用户确认；这里绝不调用 install()
-    let pending = match save_pending(&app, &bytes, &version) {
+    // ⑦ 验签通过：落盘，并把真实保存路径交给界面；这里绝不调用 install()
+    let pending = match save_package(&app, &bytes, &version) {
         Ok(pending) => pending,
         Err(code) => return Err(fail(&app, code)),
     };
+    let saved_path = pending.path.clone();
     app.state::<UpdateTaskState>().set_pending(Some(pending));
     app.state::<UpdateTaskState>()
         .enter(UpdateStage::ReadyToInstall, Some(version));
     emit_state(&app);
     log::info!(
         target: "update",
-        "download-only done: {} bytes, signature ok, waiting for user confirmation",
-        bytes.len()
+        "download-only done: {} bytes, signature ok, saved at {}（不会自动安装）",
+        bytes.len(),
+        saved_path
     );
     Ok(UpdateDownloadOutcome::Downloaded)
 }
@@ -559,19 +484,17 @@ pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, 
     emit_state(&app);
 
     // ④ 文件事实：不存在 / 大小不符一律视为不可信
-    let dir = match pending_dir(&app) {
-        Ok(dir) => dir,
-        Err(code) => return Err(fail(&app, code)),
-    };
-    let bytes = match std::fs::read(dir.join(&pending.file_name)) {
+    //    路径来自下载时记录的绝对路径（R225），不再由前端拼装或猜测。
+    let bytes = match std::fs::read(&pending.path) {
         Ok(bytes) => bytes,
         Err(_) => {
-            clear_pending(&app);
+            // 只清内存事实，**不删除**用户目录里的任何文件
+            forget_pending(&app);
             return Err(fail(&app, user_err("update.pendingMissing", json!({}))));
         }
     };
     if bytes.len() as u64 != pending.size_bytes {
-        clear_pending(&app);
+        forget_pending(&app);
         return Err(fail(&app, user_err("update.pendingCorrupted", json!({}))));
     }
 
@@ -583,19 +506,19 @@ pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, 
     let update = match updater.check().await {
         Ok(Some(update)) => update,
         Ok(None) => {
-            clear_pending(&app);
+            forget_pending(&app);
             return Err(fail(&app, user_err("update.notAvailable", json!({}))));
         }
         Err(e) => return Err(fail(&app, map_check_error(&e))),
     };
     if !same_version(&update.version, &pending.version) {
-        // 清单已经指向另一个版本：待安装包过期，清掉并让用户重新下载
-        clear_pending(&app);
+        // 清单已经指向另一个版本：这份包不再是「最新版」，拒绝安装（文件保留，用户可自行处理）
+        forget_pending(&app);
         return Err(fail(&app, user_err("update.pendingStale", json!({}))));
     }
     if let Err(e) = update.verify(&bytes) {
-        // 文件被替换 / 签名不匹配：绝不放行，也不保留这个包
-        clear_pending(&app);
+        // 文件被替换 / 签名不匹配：绝不放行；文件仍保留在磁盘上，不替用户删除
+        forget_pending(&app);
         return Err(fail(&app, map_download_error(&e)));
     }
 
@@ -605,18 +528,50 @@ pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, 
     emit_state(&app);
     log::info!(
         target: "update",
-        "user confirmed install: launching installer for {}",
-        pending.version
+        "user confirmed install: launching installer for {}（{}）",
+        pending.version,
+        pending.path
     );
     match update.install(&bytes) {
         Ok(()) => {
             app.state::<UpdateTaskState>().finish(UpdateStage::Completed);
-            clear_pending(&app);
+            forget_pending(&app);
             emit_state(&app);
             Ok(UpdateRunOutcome::Installed)
         }
         // 安装失败保留待安装包：允许用户重试，不必重新下载
         Err(e) => Err(fail(&app, map_install_error(&e))),
+    }
+}
+
+/// 在文件管理器中定位本次下载的安装包（R225：下载完成后用户可以自己决定何时安装）。
+///
+/// 只对「本次运行刚下载完成」的包生效：取消自动恢复后，应用不再知道上一次运行留下的
+/// 安装包是哪一份，也就不冒充知道。返回真实绝对路径，供界面回显。
+#[tauri::command]
+pub async fn update_reveal_pending(app: AppHandle) -> Result<String, String> {
+    let Some(pending) = app.state::<UpdateTaskState>().pending() else {
+        return Err(user_err("update.pendingMissing", json!({})));
+    };
+    let path = std::path::PathBuf::from(&pending.path);
+    if !path.is_file() {
+        return Err(user_err("update.pendingMissing", json!({})));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer.exe 只认命令行原文：显式加引号，兼容含空格的路径
+        let arg = format!("/select,\"{}\"", path.display());
+        std::process::Command::new("explorer.exe")
+            .raw_arg(arg)
+            .spawn()
+            .map_err(|e| user_err("lib.explorerFailed", json!({ "error": e.to_string() })))?;
+        Ok(pending.path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &path;
+        Err(user_err("lib.windowsOnly", json!({})))
     }
 }
 

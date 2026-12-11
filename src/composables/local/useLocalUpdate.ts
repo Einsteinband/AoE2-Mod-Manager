@@ -44,8 +44,13 @@ import {
   type UpdateCheckOutcome,
   type UpdateSnapshot,
 } from "../../update/updateFlow";
+import {
+  deriveUpdateState,
+  type GithubFacts,
+  type ManifestFacts,
+} from "../../update/updateState";
 import { isLocalManifestAuthorityEnabled } from "../../update/updateChannel";
-import type { InstallStatus, ModEntry } from "../../types";
+import type { InstallStatus, ModEntry, UpdateInfo } from "../../types";
 
 /**
  * 测试构建（R210）里，通知面板的「打开 Release」指向 GitHub 发布列表。
@@ -137,13 +142,41 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /**
    * 当前通知是否来自 updater 清单（R210，只在测试构建可能出现）。
    *
-   * 用途：清单结论变化时要能把自己写进去的通知撤回，而不是误删 GitHub 通知；
-   * 用户手动关闭后也不再因为一次刷新又冒出来。
+   * 用途：清单结论变化时要能把自己写进去的通知撤回，而不是误删 GitHub 通知。
    */
   let noticeFromManifest = false;
 
-  /** 用户主动关掉的清单版本：同一版本不再弹回，更高版本仍然可以重新提示 */
-  let suppressedManifestVersion: string | null = null;
+  /** 用户本次会话内关闭过的版本：同一版本不再弹回；更高版本仍然可以重新提示 */
+  const dismissedVersion = ref<string | null>(null);
+
+  /**
+   * GitHub 检查的原始结论（R212）：启动检查与设置页「检查更新」共用同一份事实，
+   * 不再各查一份、各算一套结论。
+   */
+  const githubInfo = ref<UpdateInfo | null>(null);
+  const githubFacts = ref<GithubFacts>({
+    status: "idle",
+    hasUpdate: false,
+    version: null,
+    currentVersion: null,
+  });
+
+  /** updater 清单探测事实（R212）：只有一个来源，重复请求会被合并 */
+  const manifestFacts = ref<ManifestFacts>({
+    status: "idle",
+    version: null,
+    currentVersion: null,
+    available: false,
+  });
+
+  /** 最近一次清单探测的原始结论（保留 notes / publishedAt，供统一结论使用） */
+  const manifestOutcome = ref<UpdateCheckOutcome | null>(null);
+
+  /** 请求序号：旧请求晚返回时直接丢弃，不能覆盖新结论 */
+  let githubSeq = 0;
+  let manifestSeq = 0;
+  /** 清单探测单飞：并发调用共享同一次请求，避免重复打清单 */
+  let manifestRequest: Promise<void> | null = null;
 
   /**
    * 当前安装类型（R189）。安全默认 `unknown`：
@@ -201,6 +234,57 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
 
   /** 应用内更新探测是否已发起（每次运行只探一次，不重复请求清单） */
   let probed = false;
+
+  /**
+   * 统一更新状态（R212）：汇总安装类型、GitHub 结论、清单结论与安装进度，
+   * 只在这里判断「谁是权威 / 版本关系 / 是否允许安装 / 通知是否展示」。
+   *
+   * 通知面板（LocalBrowser）与设置页（AboutTab）都消费这一份状态，
+   * 不允许任何 UI 再自行比较版本或猜权威来源。
+   */
+  const updateState = computed(() =>
+    deriveUpdateState({
+      authority: manifestAuthority ? "manifest" : "github",
+      github: githubFacts.value,
+      manifest: manifestFacts.value,
+      install: {
+        kind: installStatus.value.kind,
+        autoUpdate: installStatus.value.autoUpdate,
+        stage: updateSnapshot.value.stage,
+        started: installStarted.value,
+      },
+      dismissedVersion: dismissedVersion.value,
+    }),
+  );
+
+  /**
+   * 统一结论的可展示内容（R212）：版本号 / 日志 / 链接由结论来源决定，
+   * 通知面板与设置页都从这里取，不再各自拼装。
+   */
+  const updateConclusion = computed<UpdateNotice | null>(() => {
+    const state = updateState.value;
+    if (!state.version) return null;
+    if (state.source === "manifest") {
+      const outcome = manifestOutcome.value;
+      return {
+        version: state.version,
+        currentVersion: state.currentVersion,
+        releaseUrl: MANIFEST_NOTICE_RELEASE_URL,
+        notes: outcome?.notes ?? null,
+        releaseName: `v${state.version}`,
+        publishedAt: outcome?.publishedAt ?? null,
+      };
+    }
+    const info = githubInfo.value;
+    return {
+      version: state.version,
+      currentVersion: state.currentVersion,
+      releaseUrl: info?.releaseUrl ?? MANIFEST_NOTICE_RELEASE_URL,
+      notes: info?.notes ?? null,
+      releaseName: info?.releaseName ?? `v${state.version}`,
+      publishedAt: info?.publishedAt ?? null,
+    };
+  });
 
   /** 是否显示「应用内更新」能力：只有 confirmed installed 才可能为 true */
   const inAppAvailable = computed<boolean>(
@@ -286,7 +370,73 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     });
 
   /**
-   * 把清单结论同步成通知面板的数据源（R210，仅测试构建）。
+   * 记录一次 GitHub 检查结论（R212：启动检查与设置页检查共用）。
+   *
+   * - 只更新事实与正式构建的通知，不自行判断「能不能装」——那是 `updateState` 的事；
+   * - 测试构建（清单权威）下不写通知：GitHub 无更新不能挡住清单给出的 0.6.5；
+   * - 检查失败不清空已确认的旧通知（一个来源失败不应抹掉另一个有效结论）。
+   */
+  function applyGithubCheck(info: UpdateInfo | null, failed = false): void {
+    githubInfo.value = info;
+    githubFacts.value = failed || !info
+      ? {
+          status: failed ? "failed" : "idle",
+          hasUpdate: false,
+          version: null,
+          currentVersion: githubFacts.value.currentVersion,
+        }
+      : {
+          status: "done",
+          hasUpdate: info.hasUpdate === true,
+          version: info.latestVersion ?? null,
+          currentVersion: info.currentVersion ?? null,
+        };
+
+    if (manifestAuthority || failed || !info) return;
+    if (!info.hasUpdate) {
+      // GitHub 明确说没有新版本：撤回 GitHub 来源的通知；清单来源的通知不动
+      if (!noticeFromManifest) updateNotice.value = null;
+      return;
+    }
+    if (!sameReleaseVersion(info.latestVersion, updateSnapshot.value.version)) {
+      // 换了新版本：上一轮安装尝试的进度 / 失败态不应带到新提示上
+      installStarted.value = false;
+    }
+    updateNotice.value = {
+      version: info.latestVersion,
+      currentVersion: info.currentVersion,
+      releaseUrl: info.releaseUrl,
+      notes: info.notes,
+      releaseName: info.releaseName,
+      publishedAt: info.publishedAt,
+    };
+    noticeFromManifest = false;
+  }
+
+  /**
+   * 手动「检查更新」（设置 → 关于）：与启动检查走同一条 GitHub 链路、同一份事实。
+   *
+   * 跳过节流（用户主动点了），失败照常抛出，由调用方展示错误文案；
+   * 事实是否可靠由这里统一记录，UI 不需要自己记状态。
+   */
+  async function checkUpdateNow(): Promise<UpdateInfo> {
+    const seq = (githubSeq += 1);
+    githubFacts.value = { ...githubFacts.value, status: "checking" };
+    try {
+      const info = await checkUpdate();
+      if (seq === githubSeq) {
+        writeLastCheckAt();
+        applyGithubCheck(info);
+      }
+      return info;
+    } catch (e) {
+      if (seq === githubSeq) applyGithubCheck(null, true);
+      throw e;
+    }
+  }
+
+  /**
+   * 把清单结论同步成通知面板的数据源（R210 / R212，仅测试构建）。
    *
    * - 正式构建直接返回：通知面板仍只由 GitHub 结论驱动，清单再新也不越过 GitHub 闸门；
    * - 展示条件：清单给出可安装版本，且该版本**严格高于**当前安装版本；
@@ -301,7 +451,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       clearManifestNotice();
       return;
     }
-    if (suppressedManifestVersion && !isNewerVersion(version, suppressedManifestVersion)) {
+    if (version === dismissedVersion.value) {
+      // 用户关闭过这个版本：保留状态（设置页入口仍在），只是不再弹通知
       clearManifestNotice();
       return;
     }
@@ -327,26 +478,58 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * 重新向 Updater 清单确认「可安装版本」（R207 起对设置页开放）。
    *
    * - 只在 confirmed `installed` 时发起：Portable / unknown 永远不请求清单；
-   * - 失败即清空 `installableVersion`：宁可只给手动入口，也不展示装不成的按钮；
-   * - 成功但清单说「没有更新」时同样清空，避免旧结论残留。
+   * - **单飞**：并发调用共享同一次请求，不重复打清单；
+   * - **序号保护**：更晚发起的请求会作废更早的返回，旧结论不得覆盖新结论；
+   * - 失败即清空 `installableVersion` 并标记 `failed`：宁可只给手动入口，
+   *   也不展示装不成的按钮，更不会伪造成「已是最新」。
    */
-  async function refreshInstallable(): Promise<void> {
-    const status = await loadInstallStatusOnce();
-    installStatus.value = status;
-    if (!(status.kind === "installed" && status.autoUpdate)) {
-      installableVersion.value = null;
-      clearManifestNotice();
-      return;
-    }
-    try {
-      const outcome = await updateCheck();
-      installableVersion.value = outcome.available && outcome.version ? outcome.version : null;
-      // R210：测试构建下清单同时是通知面板的数据源
-      syncManifestNotice(outcome);
-    } catch {
-      installableVersion.value = null;
-      clearManifestNotice();
-    }
+  function refreshInstallable(): Promise<void> {
+    if (manifestRequest) return manifestRequest;
+    const seq = (manifestSeq += 1);
+    manifestFacts.value = { ...manifestFacts.value, status: "checking" };
+    manifestRequest = (async () => {
+      const status = await loadInstallStatusOnce();
+      installStatus.value = status;
+      if (!(status.kind === "installed" && status.autoUpdate)) {
+        installableVersion.value = null;
+        manifestFacts.value = {
+          status: "done",
+          version: null,
+          currentVersion: null,
+          available: false,
+        };
+        clearManifestNotice();
+        return;
+      }
+      try {
+        const outcome = await updateCheck();
+        if (seq !== manifestSeq) return;
+        manifestOutcome.value = outcome;
+        installableVersion.value = outcome.available && outcome.version ? outcome.version : null;
+        manifestFacts.value = {
+          status: "done",
+          version: outcome.available ? outcome.version : null,
+          currentVersion: outcome.currentVersion ?? null,
+          available: outcome.available === true,
+        };
+        // R210：测试构建下清单同时是通知面板的数据源
+        syncManifestNotice(outcome);
+      } catch {
+        if (seq !== manifestSeq) return;
+        manifestOutcome.value = null;
+        installableVersion.value = null;
+        manifestFacts.value = {
+          status: "failed",
+          version: null,
+          currentVersion: null,
+          available: false,
+        };
+        clearManifestNotice();
+      }
+    })().finally(() => {
+      manifestRequest = null;
+    });
+    return manifestRequest;
   }
 
   /**
@@ -486,30 +669,16 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     ensureInstallStatus();
     // 应用内更新探测（R190）：只在 installed 时真正发请求，与下面的版本检查互不影响
     probeInstallableUpdate();
-    // R210：测试构建（本地清单权威）下，通知面板的数据源就是清单，
-    // 不再用 GitHub 结论覆盖（否则会出现「面板写 0.6.4、实际装 0.6.5」的错位）。
-    // 正式构建不走这条分支，保持 GitHub 通知为唯一来源。
+    // R210 / R212：测试构建（本地清单权威）下，清单就是唯一数据源，
+    // 不再发 GitHub 请求（既省一次网络，也不会出现「面板写 0.6.4、实际装 0.6.5」的错位）。
+    // 正式构建不走这条分支，GitHub 结论仍是通知的唯一来源。
     if (manifestAuthority) return;
     // 断网时不发请求：Rust 侧三个镜像会各等一次超时，白拖住后台线程十几秒
     if (window.navigator.onLine === false) return;
     const last = readLastCheckAt();
     if (last > 0 && Date.now() - last < STARTUP_CHECK_MIN_INTERVAL_MS) return;
     try {
-      const info = await checkUpdate();
-      writeLastCheckAt();
-      if (!info?.hasUpdate) return;
-      if (!sameReleaseVersion(info.latestVersion, updateSnapshot.value.version)) {
-        // 换了新版本：上一轮安装尝试的进度 / 失败态不应带到新提示上
-        installStarted.value = false;
-      }
-      updateNotice.value = {
-        version: info.latestVersion,
-        currentVersion: info.currentVersion,
-        releaseUrl: info.releaseUrl,
-        notes: info.notes,
-        releaseName: info.releaseName,
-        publishedAt: info.publishedAt,
-      };
+      await checkUpdateNow();
     } catch {
       /* 静默失败：没网 / 限流不该在界面上刷错误 */
     }
@@ -518,9 +687,12 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /** 点击右下角提示：拉系统浏览器到 Release 页面（不在 WebView 里跳转） */
   async function openUpdatePage(): Promise<void> {
     const url = updateNotice.value?.releaseUrl;
+    const version = updateNotice.value?.version;
     if (!url) return;
     try {
       await openExternalUrl(url);
+      // 用户已经去看 Release：本会话不再重复提示该版本（设置页安装入口不受影响）
+      if (version) dismissedVersion.value = version;
       updateNotice.value = null;
     } catch (e) {
       deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
@@ -529,8 +701,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
 
   /** 手动关闭提示（用户不想现在更新） */
   function dismissUpdateNotice(): void {
-    // 用户主动关掉清单通知后，同一版本在本会话内不再自动弹回
-    if (noticeFromManifest) suppressedManifestVersion = updateNotice.value?.version ?? "";
+    // 只关闭通知展示：真实更新状态与设置页入口都保留
+    const version = updateNotice.value?.version;
+    if (version) dismissedVersion.value = version;
     noticeFromManifest = false;
     updateNotice.value = null;
   }
@@ -556,8 +729,13 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       canStartAppUpdate,
       installableVersion,
       noticeMatchesInstallable,
-      /** R209：是否处于「本地清单版本权威」的测试构建（正式构建恒为 false） */
+      // R209：是否处于「本地清单版本权威」的测试构建（正式构建恒为 false）
       manifestAuthority,
+      // R212：统一状态层（通知面板与设置页共用同一结论）
+      updateState,
+      updateConclusion,
+      githubInfo,
+      checkUpdateNow,
       matchesInstallable,
       refreshInstallable,
       startAutoUpdate,

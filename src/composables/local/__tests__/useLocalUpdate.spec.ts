@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { flushPromises } from "@vue/test-utils";
 import { createUpdateController } from "../useLocalUpdate";
 import type { UpdateSnapshot } from "../../../update/updateFlow";
+import type { UpdateInfo } from "../../../types";
 
 /**
  * 应用内更新控制器定向测试（B 级）
@@ -467,3 +468,150 @@ describe("通知面板识别清单版本（R210）", () => {
     expect(controller.api.updateNotice.value).toBeNull();
   });
 });
+
+/**
+ * R212：统一状态层（控制器层）
+ *
+ * 关注的是「两个来源的事实如何汇总成一个结论」，以及并发 / 重复请求 / 关闭通知
+ * 这些容易出错的真实路径 —— 不是再测一遍纯函数。
+ */
+describe("统一更新状态（R212）", () => {
+  const RELEASE = {
+    currentVersion: "0.6.3",
+    latestVersion: "0.6.4",
+    hasUpdate: true,
+    releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases/tag/v0.6.4",
+    releaseName: "v0.6.4",
+    publishedAt: "2026-12-11T00:00:00Z",
+    notes: null,
+  };
+
+  it("正式构建：GitHub 与清单一致 → available，通知与设置页结论同源同版本", async () => {
+    const controller = await bootInstalled("installed");
+    checkUpdateMock.mockResolvedValue({ ...RELEASE });
+    await controller.api.checkUpdateNow();
+    await controller.api.refreshInstallable();
+
+    const state = controller.api.updateState.value;
+    expect(state.status).toBe("available");
+    expect(state.canInstall).toBe(true);
+    expect(controller.api.updateNotice.value?.version).toBe("0.6.4");
+    expect(controller.api.updateConclusion.value?.version).toBe("0.6.4");
+    expect(controller.api.updateNotice.value?.version).toBe(
+      controller.api.updateConclusion.value?.version,
+    );
+  });
+
+  it("正式构建：GitHub 检查失败是 failed，不是「已是最新」", async () => {
+    const controller = await bootInstalled("installed");
+    checkUpdateMock.mockRejectedValue(new Error("403 rate limited"));
+    await expect(controller.api.checkUpdateNow()).rejects.toThrow();
+
+    expect(controller.api.updateState.value.status).toBe("failed");
+    expect(controller.api.updateState.value.reason).toBe("github-failed");
+    expect(controller.api.updateNotice.value).toBeNull();
+  });
+
+  it("正式构建：清单探测失败只关掉安装入口，GitHub 结论保留（错误隔离）", async () => {
+    const controller = await bootInstalled("installed");
+    checkUpdateMock.mockResolvedValue({ ...RELEASE });
+    await controller.api.checkUpdateNow();
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+
+    const state = controller.api.updateState.value;
+    expect(state.status).toBe("available");
+    expect(state.version).toBe("0.6.4");
+    expect(state.canInstall).toBe(false);
+    expect(state.reason).toBe("manifest-failed");
+    // 结论仍可展示：面板不会因为清单挂了就消失
+    expect(controller.api.updateNotice.value?.version).toBe("0.6.4");
+  });
+
+  it("测试构建：清单版本低于当前安装版本 → failed，不降级也不给入口", async () => {
+    const controller = await bootInstalled("installed", { authority: true });
+    updateCheckMock.mockResolvedValueOnce({
+      available: true,
+      version: "0.6.2",
+      currentVersion: "0.6.3",
+      notes: null,
+      publishedAt: null,
+    });
+    await controller.api.refreshInstallable();
+
+    const state = controller.api.updateState.value;
+    expect(state.status).toBe("failed");
+    expect(state.reason).toBe("manifest-downgrade");
+    expect(state.canInstall).toBe(false);
+    expect(controller.api.updateNotice.value).toBeNull();
+  });
+
+  it("并发调用 refreshInstallable 只打一次清单（单飞）", async () => {
+    const controller = await bootInstalled("installed", { authority: true });
+    updateCheckMock.mockClear();
+    await Promise.all([controller.api.refreshInstallable(), controller.api.refreshInstallable()]);
+    expect(updateCheckMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("安装中触发检查：保留进度，不被 checking 覆盖", async () => {
+    const controller = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.5" });
+    await controller.api.refreshInstallable();
+    pushState?.({ stage: "downloading", receivedBytes: 10, totalBytes: 100, version: "0.6.5", message: null });
+
+    await controller.api.refreshInstallable();
+
+    expect(controller.api.updateState.value.status).toBe("installing");
+    expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
+  });
+
+  it("连续点击应用内更新只会启动一次安装", async () => {
+    const controller = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.5" });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    let release: (v: "installed" | "cancelled") => void = () => undefined;
+    updateInstallMock.mockImplementationOnce(
+      () => new Promise<"installed" | "cancelled">((resolve) => {
+        release = resolve;
+      }),
+    );
+    const first = controller.api.startAutoUpdate("0.6.5");
+    const second = controller.api.startAutoUpdate("0.6.5");
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+    release("installed");
+    await Promise.all([first, second]);
+  });
+
+  it("关闭通知：面板不再展示，但设置页入口与真实更新结论保留", async () => {
+    const controller = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.5" });
+    await controller.api.refreshInstallable();
+    expect(controller.api.updateNotice.value?.version).toBe("0.6.5");
+
+    controller.api.dismissUpdateNotice();
+
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.updateConclusion.value?.version).toBe("0.6.5");
+    expect(controller.api.updateState.value.canInstall).toBe(true);
+  });
+
+  it("旧请求晚返回不覆盖新请求（GitHub 序号保护）", async () => {
+    const controller = await bootInstalled("installed");
+    let releaseFirst: (v: UpdateInfo) => void = () => undefined;
+    checkUpdateMock.mockImplementationOnce(
+      () => new Promise<UpdateInfo>((resolve) => {
+        releaseFirst = resolve;
+      }),
+    );
+    const slow = controller.api.checkUpdateNow();
+
+    checkUpdateMock.mockResolvedValueOnce({ ...RELEASE, latestVersion: "0.6.5" });
+    await controller.api.checkUpdateNow();
+
+    releaseFirst({ ...RELEASE, latestVersion: "0.6.4" });
+    await slow;
+
+    expect(controller.api.githubInfo.value?.latestVersion).toBe("0.6.5");
+    expect(controller.api.updateState.value.version).toBe("0.6.5");
+  });
+});
+

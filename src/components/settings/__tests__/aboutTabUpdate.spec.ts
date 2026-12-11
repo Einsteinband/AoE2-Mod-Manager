@@ -93,17 +93,69 @@ async function mountAbout(state: AppState) {
             }
           : null,
     );
+    const authority = state.manifestAuthority === true;
+    /** 与真实控制器一致：GitHub 事实由 checkUpdateNow 写入，结论由状态层派生 */
+    const githubInfo = ref<null | Record<string, unknown>>(null);
+    const updateState = computed(() => {
+      const githubHasUpdate = githubInfo.value?.hasUpdate === true;
+      const manifestHas = authority && installableVersion.value !== null;
+      const available = githubHasUpdate || manifestHas;
+      const versionMatch =
+        !!installableVersion.value &&
+        String(githubInfo.value?.latestVersion ?? "").replace(/^v/, "") ===
+          String(installableVersion.value).replace(/^v/, "");
+      return {
+        status: available ? "available" : githubInfo.value ? "upToDate" : "idle",
+        canInstall:
+          available && state.kind === "installed" && (authority ? manifestHas : versionMatch),
+      };
+    });
+    const updateConclusion = computed(() => {
+      if (authority && installableVersion.value) {
+        return {
+          version: installableVersion.value,
+          currentVersion: "0.6.3",
+          releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases",
+          notes: null,
+          releaseName: `v${installableVersion.value}`,
+          publishedAt: null,
+        };
+      }
+      const info = githubInfo.value as
+        | { hasUpdate?: boolean; latestVersion?: string; releaseUrl?: string; publishedAt?: string | null }
+        | null;
+      if (info?.hasUpdate && info.latestVersion) {
+        return {
+          version: info.latestVersion,
+          currentVersion: "0.6.3",
+          releaseUrl: info.releaseUrl ?? "",
+          notes: null,
+          releaseName: `v${info.latestVersion}`,
+          publishedAt: info.publishedAt ?? null,
+        };
+      }
+      return null;
+    });
+    const checkUpdateNow = async () => {
+      const info = await apiMocks.checkUpdate();
+      githubInfo.value = info as unknown as Record<string, unknown>;
+      return info;
+    };
     return {
       useAppUpdate: () => ({
         installStatus,
         installableVersion,
-        manifestAuthority: state.manifestAuthority === true,
+        manifestAuthority: authority,
         appUpdateView,
         canStartAppUpdate: computed(() => state.canStart !== false),
         matchesInstallable: (v: string | null | undefined) =>
           !!v && v.replace(/^v/, "") === state.installable,
         refreshInstallable: refresh,
         startAutoUpdate: start,
+        updateState,
+        updateConclusion,
+        githubInfo,
+        checkUpdateNow,
       }),
       useLocalUpdate: () => {
         throw new Error("AboutTab 不应调用 useLocalUpdate");

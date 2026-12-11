@@ -1,3 +1,28 @@
+# v0.6.3 — 2026-12-11
+
+## v0.6.3 - What's New
+
+- **🖼️ Mod Image Galleries:** Browse all official screenshots directly from a mod's detail page, with easy previous / next navigation. Cover images are now shared across online, local and favorite mods, reducing unnecessary downloads.
+- **🌐 Built-In Site Viewer:** Open official mod pages in a separate window within the manager, or choose to use your system browser instead.
+- **🗂️ Better Mod Details:** Mod details load more intelligently, making better use of available cached information. A new Problem Mods list shows which mods failed to load and lets you retry them.
+- **📊 Indexing Progress:** Track detail updates directly from the status bar, including progress and failures.
+- **⬆️ In-App Updates:** NSIS installer users can now download and install updates directly in the manager, without manually downloading and running an installer. Portable users can continue updating manually.
+- **🌍 Five Languages:** Improved translations across the index dashboard, status bar and update panel in Simplified Chinese, English, Spanish, German and Russian.
+- **🔁 More Reliable Translations:** Improved translation service fallback, helping translations recover from temporary network problems and service rate limits.
+- **🐛 Bug Fixes:** Fixed an issue where quickly changing sort order or loading more mods could display outdated results. Improved login-state detection to reduce incorrect login status after network changes.
+
+## v0.6.3 - 更新内容
+
+- **🖼️ Mod 图片图集：** 现在可以直接在 Mod 详情页浏览官网发布的全部截图，并通过上一张 / 下一张轻松切换。在线、本地和收藏 Mod 共享封面缓存，减少重复下载。
+- **🌐 内置网页查看器：** 无需离开管理器即可在独立窗口中浏览 Mod 官网，也可以选择使用系统浏览器打开。
+- **🗂️ 更完善的 Mod 详情：** 优化详情加载方式，更合理地利用已有缓存。新增「问题 Mod」清单，显示加载失败的 Mod 及其原因，并支持重新尝试。
+- **📊 索引进度显示：** 可以直接在底栏查看 Mod 详情补齐进度和失败状态。
+- **⬆️ 应用内更新：** NSIS 安装版现在可以直接在管理器内下载并安装更新，无需手动下载和运行安装程序。Portable 版仍然支持手动更新。
+- **🌍 支持五种语言：** 完善索引面板、底栏状态和更新面板的简体中文、英语、西班牙语、德语及俄语翻译。
+- **🔁 翻译更加可靠：** 优化翻译服务的自动切换机制，遇到网络问题或服务限流时，更容易恢复翻译。
+- **🐛 问题修复：** 修复快速切换排序或加载更多 Mod 时，列表可能显示旧结果的问题；改进登录状态判断，减少网络切换后出现错误登录状态的情况。
+
+---
 # v0.6.2 — 2026-11-30
 
 ## v0.6.2 - What's New

@@ -9,7 +9,7 @@ export default {
     nameShort2: "帝国 II · 模组管理器",
     mediumName: "帝国 II · 模组",
     shortName: "帝国 II",
-    taglinePrefix: "v0.6.2 · by ",
+    taglinePrefix: "v0.6.3 · by ",
     author: "Einsteinband",
     authorTitle: "打开作者 GitHub 主页（系统浏览器）",
     windowTitle: "AoE2 Mod Manager",

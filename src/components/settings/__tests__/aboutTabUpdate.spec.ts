@@ -72,6 +72,8 @@ type AppState = {
 async function mountAbout(state: AppState) {
   vi.resetModules();
   const start = vi.fn(async () => undefined);
+  const install = vi.fn(async () => undefined);
+  const dismiss = vi.fn();
   const refresh = vi.fn(async () => undefined);
 
   vi.doMock("../../../composables/local/useLocalUpdate", async () => {
@@ -92,12 +94,14 @@ async function mountAbout(state: AppState) {
               totalBytes: null,
               version: state.installable,
               message: null,
+              pending: null,
             }
           : null,
     );
     const authority = state.manifestAuthority === true;
     /** 与真实控制器一致：GitHub 事实由 checkUpdateNow 写入，结论由状态层派生 */
     const githubInfo = ref<null | Record<string, unknown>>(state.github ?? null);
+    const stageOf = () => (appUpdateView.value as { stage?: string } | null)?.stage ?? "idle";
     const updateState = computed(() => {
       const githubHasUpdate = githubInfo.value?.hasUpdate === true;
       const manifestHas = authority && installableVersion.value !== null;
@@ -106,10 +110,13 @@ async function mountAbout(state: AppState) {
         !!installableVersion.value &&
         String(githubInfo.value?.latestVersion ?? "").replace(/^v/, "") ===
           String(installableVersion.value).replace(/^v/, "");
+      const ready = stageOf() === "readyToInstall";
       return {
-        status: available ? "available" : githubInfo.value ? "upToDate" : "idle",
+        status: ready ? "readyToInstall" : available ? "available" : githubInfo.value ? "upToDate" : "idle",
         canInstall:
-          available && state.kind === "installed" && (authority ? manifestHas : versionMatch),
+          (ready || available) &&
+          state.kind === "installed" &&
+          (authority ? manifestHas : ready || versionMatch),
       };
     });
     const updateConclusion = computed(() => {
@@ -150,14 +157,17 @@ async function mountAbout(state: AppState) {
         manifestAuthority: authority,
         appUpdateView,
         canStartAppUpdate: computed(() => state.canStart !== false),
+        canInstallPending: computed(() => stageOf() === "readyToInstall"),
         matchesInstallable: (v: string | null | undefined) =>
           !!v && v.replace(/^v/, "") === state.installable,
         refreshInstallable: refresh,
         startAutoUpdate: start,
+        installPendingUpdate: install,
         updateState,
         updateConclusion,
         githubInfo,
         checkUpdateNow,
+        dismissUpdateNotice: dismiss,
       }),
       useLocalUpdate: () => {
         throw new Error("AboutTab 不应调用 useLocalUpdate");
@@ -168,7 +178,7 @@ async function mountAbout(state: AppState) {
   const AboutTab = (await import("../AboutTab.vue")).default;
   const wrapper = mount(AboutTab, { attachTo: document.body });
   await flushPromises();
-  return { wrapper, start, refresh };
+  return { wrapper, start, install, dismiss, refresh };
 }
 
 function findByText(wrapper: ReturnType<typeof mount>, text: string) {
@@ -381,5 +391,125 @@ describe("验收入口检查路径（R216）", () => {
     expect(panel!.textContent ?? "").toContain("update.inspectLoadError");
     // 失败不写成功结论：设置页不会因此出现"发现新版本"区块
     expect(wrapper.find(".settings-update-note").exists()).toBe(false);
+  });
+});
+
+/**
+ * R221：设置页与应用内下载流程统一
+ *
+ * 用户实际观察到「点更新就关应用并弹 NSIS」，根因是运行的安装包仍是 R216 代码
+ * （已安装 exe 里只有 `update_install`，没有 `update_download` / `update_install_pending`）。
+ * 本组用例锁定前端侧的三件事：检查不开浏览器、下载按钮只走下载、安装只由「立即安装」触发。
+ */
+describe("设置页应用内下载（R221）", () => {
+  const PENDING = {
+    version: "0.6.4",
+    fileName: "pending-setup.exe",
+    sizeBytes: 3_695_212,
+    downloadedAt: 1_700_000_000_000,
+  };
+
+  it("检查更新全程留在应用内：不打开外链，也不出现「已为你打开浏览器」文案", async () => {
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMocks.openExternalUrl).not.toHaveBeenCalled();
+    const text = wrapper.text();
+    expect(text).toContain("settings.found");
+    // 旧文案写的是「已为你打开 GitHub Release 页面」，属于实际的误导信息
+    expect(text).not.toContain("settings.foundBody 已为你");
+  });
+
+  it("发现新版本后按钮是「下载更新」，只调用下载入口，不调用安装命令", async () => {
+    const { wrapper, start, install } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+    });
+    await findByText(wrapper, "settings.checkUpdate")!.trigger("click");
+    await flushPromises();
+
+    const download = findByText(wrapper, "update.autoStart");
+    expect(download).not.toBeNull();
+    await download!.trigger("click");
+
+    expect(start).toHaveBeenCalledWith("0.6.4");
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("下载中显示真实进度条与字节数（有 Content-Length）", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+      canStart: false,
+      manifestAuthority: true,
+      view: {
+        stage: "downloading",
+        receivedBytes: 1024,
+        totalBytes: 4096,
+        version: "0.6.4",
+        message: null,
+        pending: null,
+      },
+    });
+
+    const bar = wrapper.find(".about-app-bar");
+    expect(bar.exists()).toBe(true);
+    expect(bar.attributes("aria-valuenow")).toBe("25");
+    expect(wrapper.text()).toContain("update.autoProgress");
+  });
+
+  it("没有 Content-Length 时不显示假百分比，只报已下载字节", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+      canStart: false,
+      manifestAuthority: true,
+      view: {
+        stage: "downloading",
+        receivedBytes: 2048,
+        totalBytes: null,
+        version: "0.6.4",
+        message: null,
+        pending: null,
+      },
+    });
+
+    expect(wrapper.find(".about-app-bar").exists()).toBe(false);
+    expect(wrapper.text()).toContain("update.autoProgressUnknown");
+  });
+
+  it("下载完成停在等待安装：显示立即安装 / 稍后安装，且不自动调用安装", async () => {
+    const { wrapper, install, dismiss } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+      canStart: false,
+      manifestAuthority: true,
+      view: {
+        stage: "readyToInstall",
+        receivedBytes: PENDING.sizeBytes,
+        totalBytes: PENDING.sizeBytes,
+        version: "0.6.4",
+        message: null,
+        pending: PENDING,
+      },
+    });
+
+    // 仅渲染状态，不应自动触发安装
+    expect(install).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("update.autoReadyTitle");
+    expect(wrapper.text()).toContain("update.autoReadyDetail");
+
+    const installNow = findByText(wrapper, "update.autoInstallNow");
+    const installLater = findByText(wrapper, "update.autoInstallLater");
+    expect(installNow).not.toBeNull();
+    expect(installLater).not.toBeNull();
+
+    await installLater!.trigger("click");
+    expect(install).not.toHaveBeenCalled();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+
+    await installNow!.trigger("click");
+    expect(install).toHaveBeenCalledTimes(1);
   });
 });

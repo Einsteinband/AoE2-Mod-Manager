@@ -385,6 +385,56 @@ describe("UpdateNoticePanel 应用内更新（R190）", () => {
     expect(primaries).toHaveLength(1);
     expect((primaries[0] as HTMLButtonElement).disabled).toBe(true);
   });
+
+  /**
+   * R220 / R221：下载完成 + 验签通过后停在待安装，由用户决定何时装。
+   * 面板与设置页共用同一快照：同一 stage 必须给出同一组按钮。
+   */
+  describe("等待安装（R220）", () => {
+    const pending = {
+      version: "0.6.4",
+      fileName: "pending-setup.exe",
+      sizeBytes: 3_695_212,
+      downloadedAt: 1_700_000_000_000,
+    };
+
+    it("readyToInstall 显示完成状态与立即安装 / 稍后安装，不再提供再下载", async () => {
+      mountPanel({
+        appUpdate: snapshot({ stage: "readyToInstall", version: "0.6.4", pending }),
+        appUpdateReady: true,
+      });
+      const el = panelEl();
+      expect(el.querySelector(".vup-app-stage")!.textContent).toContain("update.autoReadyTitle");
+      expect(el.querySelector(".vup-app-bytes")!.textContent).toContain("update.autoReadyDetail");
+
+      const buttons = Array.from(el.querySelectorAll(".vup-app-actions button"));
+      const labels = buttons.map((b) => b.textContent ?? "");
+      expect(labels.some((l) => l.includes("update.autoInstallNow"))).toBe(true);
+      expect(labels.some((l) => l.includes("update.autoInstallLater"))).toBe(true);
+      // 主下载按钮不再出现，避免「再下一遍」打乱待安装包
+      expect(el.querySelector(".vup-actions")).toBeNull();
+    });
+
+    it("立即安装抛 appInstall，稍后安装只抛 later，都不直接触发下载", async () => {
+      const wrapper = mountPanel({
+        appUpdate: snapshot({ stage: "readyToInstall", version: "0.6.4", pending }),
+        appUpdateReady: true,
+      });
+      const buttons = Array.from(
+        panelEl().querySelectorAll(".vup-app-actions button"),
+      ) as HTMLButtonElement[];
+      const installNow = buttons.find((b) => b.textContent!.includes("update.autoInstallNow"))!;
+      const installLater = buttons.find((b) => b.textContent!.includes("update.autoInstallLater"))!;
+
+      await clickEl(installNow);
+      expect(wrapper.emitted("appInstall")).toHaveLength(1);
+      expect(wrapper.emitted("appUpdate")).toBeUndefined();
+
+      await clickEl(installLater);
+      expect(wrapper.emitted("later")).toHaveLength(1);
+      expect(wrapper.emitted("appInstall")).toHaveLength(1);
+    });
+  });
 });
 
 /**

@@ -66,7 +66,7 @@ export default {
     websiteOpenModeBrowser: "Default browser",
     update: "Software updates",
     currentVersion: "Current version v{version}",
-    checkIdle: "Click the button on the right to check GitHub for a newer release",
+    checkIdle: "Check for a newer release inside the app — no browser will be opened",
     checkUpdate: "Check for updates",
     previewUpdate: "Preview update notice",
     previewClose: "Close",
@@ -75,7 +75,7 @@ export default {
     cooldown: "✓ Up to date (retry in {s}s)",
     found: "New version v{version} found",
     foundBody:
-      "Version v{version} is available — the GitHub release page has been opened. If nothing happened, use the button below.",
+      "Version v{version} is available. Download it in the app and verify its signature — you decide when to install.",
     publishedAt: "Published {time}",
     openRelease: "Open GitHub release",
     networkNote:
@@ -227,7 +227,7 @@ export default {
     inspectNotice: "No newer version found; this entry shows the current release info.",
     inspectLoadError: "Failed to load GitHub Release info",
     inspectLoadErrorDetail: "Check your network or proxy and try again. No sample release notes are used.",
-    autoStart: "Update in app",
+    autoStart: "Download update",
     autoRetry: "Retry",
     autoCancel: "Cancel install",
     autoHint: "The package is verified after download; you decide when to install.",

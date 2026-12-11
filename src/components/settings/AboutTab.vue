@@ -127,6 +127,7 @@ const {
   updateConclusion,
   githubInfo,
   checkUpdateNow,
+  dismissUpdateNotice,
 } = appUpdate;
 
 /** 是否存在可展示的更新结论（与通知面板同源） */
@@ -208,6 +209,12 @@ const appProgressText = computed<string | null>(() => {
     });
   }
   return t("update.autoProgressUnknown", { received });
+});
+
+/** R221：真实百分比（总大小未知时为 null，绝不显示假进度条） */
+const appPercent = computed<number | null>(() => {
+  const snapshot = appUpdateView.value;
+  return snapshot ? progressPercent(snapshot) : null;
 });
 
 const appErrorText = computed<string | null>(() => {
@@ -482,16 +489,39 @@ onBeforeUnmount(() => {
           {{ appStageText }}
         </p>
         <p v-if="appReadyDetail" class="settings-status note">{{ appReadyDetail }}</p>
+        <!-- R221：真实进度条；总大小未知时 appPercent 为 null，只显示已下载字节 -->
+        <div
+          v-if="appPercent !== null"
+          class="about-app-bar"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="appPercent"
+          :aria-label="t('update.autoDownloading')"
+        >
+          <span class="about-app-bar-fill" :style="{ width: `${appPercent}%` }"></span>
+        </div>
         <p v-if="appProgressText" class="settings-status note">{{ appProgressText }}</p>
         <p v-if="appErrorText" class="settings-status bad">{{ appErrorText }}</p>
-        <button
-          type="button"
-          class="settings-check"
-          :disabled="appActionDisabled"
-          @click="runAppAction"
-        >
-          {{ appActionLabel }}
-        </button>
+        <div class="about-app-actions">
+          <button
+            type="button"
+            class="settings-check"
+            :disabled="appActionDisabled"
+            @click="runAppAction"
+          >
+            {{ appActionLabel }}
+          </button>
+          <!-- R220 / R221：等待安装时由用户决定何时装；「稍后安装」只收起提示，不删包、不退出 -->
+          <button
+            v-if="appReady"
+            type="button"
+            class="settings-release"
+            @click="dismissUpdateNotice"
+          >
+            {{ t("update.autoInstallLater") }}
+          </button>
+        </div>
       </div>
 
       <!-- 手动入口：只有用户主动点这里才打开 GitHub -->
@@ -629,6 +659,31 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   gap: 6px;
   margin: 8px 0;
+}
+
+/* R221：应用内下载进度条（宽度数据来自 update:state 的 receivedBytes / totalBytes） */
+.about-app-bar {
+  width: 100%;
+  max-width: 320px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(var(--shadow-rgb), 0.5);
+  overflow: hidden;
+}
+
+.about-app-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--gold), var(--gold-text));
+  transition: width 0.15s linear;
+}
+
+.about-app-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .about-line {

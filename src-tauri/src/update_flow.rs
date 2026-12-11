@@ -413,6 +413,8 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
     // 重新下载 = 旧包作废（避免两个版本同时躺在待安装目录里）
     clear_pending(&app);
     emit_state(&app);
+    // R221：C 级验收必须能在日志里区分「只下载」与「真安装」
+    log::info!(target: "update", "download-only start（不会启动安装程序）");
 
     // ③ 重新确认清单：不在全局状态里缓存 Update 对象（见模块文档）
     let updater = match build_updater(&app) {
@@ -481,6 +483,11 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
     app.state::<UpdateTaskState>()
         .enter(UpdateStage::ReadyToInstall, Some(version));
     emit_state(&app);
+    log::info!(
+        target: "update",
+        "download-only done: {} bytes, signature ok, waiting for user confirmation",
+        bytes.len()
+    );
     Ok(UpdateDownloadOutcome::Downloaded)
 }
 
@@ -552,8 +559,13 @@ pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, 
 
     // ⑥ 安装：插件负责启动 NSIS 安装器并在成功后退出进程
     app.state::<UpdateTaskState>()
-        .enter(UpdateStage::Installing, Some(pending.version));
+        .enter(UpdateStage::Installing, Some(pending.version.clone()));
     emit_state(&app);
+    log::info!(
+        target: "update",
+        "user confirmed install: launching installer for {}",
+        pending.version
+    );
     match update.install(&bytes) {
         Ok(()) => {
             app.state::<UpdateTaskState>().finish(UpdateStage::Completed);

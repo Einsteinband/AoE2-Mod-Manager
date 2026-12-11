@@ -79,7 +79,7 @@ export default {
     websiteOpenModeBrowser: "Navegador predeterminado",
     update: "Actualizaciones del programa",
     currentVersion: "Versión actual v{version}",
-    checkIdle: "Pulsa el botón de la derecha para buscar en GitHub una versión más reciente",
+    checkIdle: "Comprueba si hay una versión más reciente dentro de la app; no se abrirá el navegador",
     checkUpdate: "Buscar actualizaciones",
     previewUpdate: "Previsualizar aviso de actualización",
     previewClose: "Cerrar",
@@ -88,7 +88,7 @@ export default {
     cooldown: "✓ Todo al día (reintentar en {s}s)",
     found: "Nueva versión v{version} disponible",
     foundBody:
-      "La versión v{version} está disponible: se ha abierto la página de la release en GitHub. Si no pasó nada, usa el botón de abajo.",
+      "La versión v{version} está disponible. Descárgala en la app y verifica la firma; tú decides cuándo instalar.",
     publishedAt: "Publicada el {time}",
     openRelease: "Abrir la release en GitHub",
     networkNote:
@@ -240,7 +240,7 @@ export default {
     inspectNotice: "No hay una versión más reciente; esta entrada muestra la información de la versión actual.",
     inspectLoadError: "No se pudo obtener la información del Release de GitHub",
     inspectLoadErrorDetail: "Comprueba la red o el proxy e inténtalo de nuevo. No se utilizan notas de ejemplo.",
-    autoStart: "Actualizar en la app",
+    autoStart: "Descargar actualización",
     autoRetry: "Reintentar",
     autoCancel: "Cancelar instalación",
     autoHint: "El paquete se verifica tras la descarga; tú decides cuándo instalar.",

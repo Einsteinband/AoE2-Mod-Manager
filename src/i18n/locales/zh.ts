@@ -65,7 +65,7 @@ export default {
     websiteOpenModeBrowser: "系统默认浏览器",
     update: "软件更新",
     currentVersion: "当前版本 v{version}",
-    checkIdle: "点击右侧按钮检查 GitHub 上是否有新版本",
+    checkIdle: "点击右侧按钮检查是否有新版本（应用内完成，不会打开浏览器）",
     checkUpdate: "检查更新",
     previewUpdate: "预览更新通知",
     previewClose: "关闭",
@@ -74,7 +74,7 @@ export default {
     cooldown: "✓ 已是最新（{s}s 后可再次检查）",
     found: "发现新版本 v{version}",
     foundBody:
-      "发现新版本 v{version}，已为你打开 GitHub Release 页面；若浏览器没有反应，点下方按钮重试。",
+      "发现新版本 v{version}，可在应用内下载并校验签名；下载完成后由你决定何时安装。",
     publishedAt: "发布于 {time}",
     openRelease: "前往 GitHub 下载",
     networkNote:
@@ -226,7 +226,7 @@ export default {
     inspectNotice: "未发现新版本，当前显示本版本信息",
     inspectLoadError: "GitHub Release 信息获取失败",
     inspectLoadErrorDetail: "请检查网络或代理后重试；当前未使用任何示例更新日志。",
-    autoStart: "应用内更新",
+    autoStart: "下载更新",
     autoRetry: "重试",
     autoCancel: "取消安装",
     autoHint: "更新包下载后会先校验签名，再由你决定何时安装。",

@@ -153,9 +153,11 @@ describe("源码契约：关于页不再自己拉 Releases", () => {
     expect(about).not.toContain("historyError");
   });
 
-  it("历史来自内置模块 releaseHistory", () => {
+  it("历史来自内置模块 releaseHistory，渲染交给共享列表组件（R205）", () => {
     expect(about).toContain("releaseHistory");
-    expect(about).toContain("renderReleaseMarkdown");
+    // R205：关于页不再自己逐条渲染 Markdown，改为与安装后弹窗共用 ReleaseHistoryList
+    expect(about).toContain("ReleaseHistoryList");
+    expect(about).not.toContain("renderReleaseMarkdown");
   });
 
   it("在线检查更新与外部链接没有被拆掉", () => {

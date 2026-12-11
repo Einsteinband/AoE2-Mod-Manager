@@ -17,11 +17,11 @@ import {
   diagnosticsInfo,
   openExternalUrl,
   openLogsDir,
-  renderReleaseMarkdown,
 } from "../../api";
 import { msgText, normalizeBackendError, type Msg } from "../../format";
 import { releaseHistory, type ReleaseHistoryEntry } from "../../releaseHistory";
 import type { UpdateInfo } from "../../types";
+import ReleaseHistoryList from "../ReleaseHistoryList.vue";
 import UpdateNoticePanel from "../UpdateNoticePanel.vue";
 
 const { t } = useI18n();
@@ -199,18 +199,6 @@ const history: ReleaseHistoryEntry[] = releaseHistory;
 
 function toggleHistory(): void {
   historyOpen.value = !historyOpen.value;
-}
-
-/** 内置记录里的日期已经是 YYYY-MM-DD；只有旧数据是 ISO 时间时才换算成本地日期 */
-function formatReleaseDate(value: string): string {
-  const raw = String(value ?? "").trim();
-  if (!raw) return "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
-  const ts = Date.parse(raw);
-  if (Number.isNaN(ts)) return raw.slice(0, 10);
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 // ---------------- 诊断与日志 ----------------
@@ -425,22 +413,8 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="historyOpen" class="about-history">
-      <template v-if="history.length">
-        <article v-for="release in history" :key="release.tagName" class="about-history-item">
-          <header class="about-history-item-head">
-            <span class="about-history-version">v{{ release.version || release.tagName }}</span>
-            <span class="about-history-name">{{ release.name }}</span>
-            <span class="about-history-date">{{ formatReleaseDate(release.publishedAt) }}</span>
-          </header>
-          <div
-            v-if="release.body"
-            class="release-notes"
-            v-html="renderReleaseMarkdown(release.body)"
-          ></div>
-          <p v-else class="about-history-note">{{ t("settings.changelogEmptyBody") }}</p>
-        </article>
-      </template>
-      <p v-else class="about-history-note">{{ t("settings.changelogEmpty") }}</p>
+      <!-- R205：与安装后弹窗共用同一份完整历史、同一套解析、同一份语言偏好 -->
+      <ReleaseHistoryList :entries="history" />
     </div>
 
     <!-- 验收入口：与正式通知共用同一 UpdateNoticePanel；展示真实 GitHub Release 信息，不触发下载 / 安装 / 重启 -->
@@ -560,41 +534,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 300px;
-  overflow-y: auto;
-}
-.about-history-note {
-  margin: 0;
-  font-size: calc(11.5px * var(--global-scale));
-  color: var(--muted);
-}
-.about-history-item {
-  padding: 10px;
-  border: 1px solid var(--line-soft);
-  border-radius: 4px;
-}
-.about-history-item-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.about-history-version {
-  font-weight: var(--ui-font-weight-strong);
-  color: var(--gold-text);
-}
-.about-history-name {
-  flex: 1;
-  font-size: calc(12px * var(--global-scale));
-}
-.about-history-date {
-  font-size: calc(11px * var(--global-scale));
-  color: var(--muted);
-}
-.release-notes {
-  font-size: calc(11.5px * var(--global-scale));
-  line-height: 1.6;
-  color: var(--parch-dim);
 }
 .spinner {
   display: inline-block;

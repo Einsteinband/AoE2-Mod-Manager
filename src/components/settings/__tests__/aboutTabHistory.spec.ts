@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { checkUpdate, fetchGithubReleases, openExternalUrl } from "../../../api";
 import { releaseHistory } from "../../../releaseHistory";
+import { releaseHistoryLang } from "../../../releaseHistoryLang";
 import AboutTab from "../AboutTab.vue";
 
 /**
@@ -15,7 +16,7 @@ vi.mock("vue-i18n", async (importOriginal) => {
   const actual = await importOriginal<typeof import("vue-i18n")>();
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({ t: (key: string) => key, locale: { value: "zh" } }),
   };
 });
 
@@ -50,6 +51,9 @@ describe("关于页更新历史（内置数据）", () => {
   beforeEach(() => {
     vi.mocked(fetchGithubReleases).mockClear();
     vi.mocked(openExternalUrl).mockClear();
+    // R205：语言偏好是模块级共享状态，用例之间必须还原，否则会串味
+    releaseHistoryLang.value = null;
+    window.localStorage.clear();
   });
 
   it("展开即显示随包构建的归档，不请求 GitHub", async () => {
@@ -57,7 +61,7 @@ describe("关于页更新历史（内置数据）", () => {
 
     expect(fetchGithubReleases).not.toHaveBeenCalled();
 
-    const items = wrapper.findAll(".about-history-item");
+    const items = wrapper.findAll(".release-history-item");
     expect(items.length).toBe(releaseHistory.length);
     expect(items[0].text()).toContain(releaseHistory[0].tagName);
     expect(items[0].text()).toContain(releaseHistory[0].publishedAt);
@@ -68,13 +72,13 @@ describe("关于页更新历史（内置数据）", () => {
 
   it("多个版本按从新到旧排列，版本号/日期/正文都在", async () => {
     const wrapper = await mountWithHistoryOpen();
-    const items = wrapper.findAll(".about-history-item");
+    const items = wrapper.findAll(".release-history-item");
 
-    const shownVersions = items.map((item) => item.find(".about-history-version").text());
+    const shownVersions = items.map((item) => item.find(".release-history-version").text());
     expect(shownVersions).toEqual(releaseHistory.map((entry) => `v${entry.version}`));
 
     items.forEach((item, index) => {
-      expect(item.find(".about-history-date").text()).toBe(releaseHistory[index].publishedAt);
+      expect(item.find(".release-history-date").text()).toBe(releaseHistory[index].publishedAt);
       expect(item.find(".release-notes").exists()).toBe(true);
     });
 
@@ -83,12 +87,32 @@ describe("关于页更新历史（内置数据）", () => {
     expect(shownVersions.length).toBeGreaterThanOrEqual(20);
   });
 
+  it("语言可切换：同一时间只显示一种语言，两个方向的正文都来自同一份归档", async () => {
+    const wrapper = await mountWithHistoryOpen();
+    expect(wrapper.find(".release-history").attributes("data-lang")).toBe("zh");
+    const zhHtml = wrapper.findAll(".release-history-item")[0].find(".release-notes").html();
+
+    const enButton = wrapper
+      .findAll(".release-history-lang-btn")
+      .find((b) => b.text().includes("update.langEn"));
+    if (!enButton) throw new Error("english button not found");
+    await enButton.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".release-history").attributes("data-lang")).toBe("en");
+    const enHtml = wrapper.findAll(".release-history-item")[0].find(".release-notes").html();
+    // 语言切换换的是同一段内容的不同语言版本，不是换版本
+    expect(enHtml).not.toBe(zhHtml);
+    expect(enHtml.length).toBeGreaterThan(0);
+    expect(wrapper.findAll(".release-history-item").length).toBe(releaseHistory.length);
+  });
+
   it("断网状态下仍然完整显示（展开不依赖网络）", async () => {
     Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => false });
     try {
       const wrapper = await mountWithHistoryOpen();
       expect(fetchGithubReleases).not.toHaveBeenCalled();
-      expect(wrapper.findAll(".about-history-item").length).toBeGreaterThanOrEqual(20);
+      expect(wrapper.findAll(".release-history-item").length).toBeGreaterThanOrEqual(20);
     } finally {
       Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => true });
     }
@@ -103,7 +127,7 @@ describe("关于页更新历史（内置数据）", () => {
     await toggle.trigger("click");
     await flushPromises();
     expect(wrapper.find(".about-history").exists()).toBe(false);
-    expect(wrapper.findAll(".about-history-item")).toHaveLength(0);
+    expect(wrapper.findAll(".release-history-item")).toHaveLength(0);
   });
 
   it("仓库与 Issues 等外部链接仍然走 openExternalUrl", async () => {

@@ -247,6 +247,12 @@ export default {
     fallback: "已更新到 v{version}，请前往设置查看详情",
     confirm: "我知道了",
   },
+  releaseHistory: {
+    subtitle: "完整更新历史：已定位到本次安装的版本，向下可继续浏览所有旧版本。",
+    count: "共 {count} 个版本",
+    current: "本次安装",
+    missingVersion: "内置更新日志里没有 v{version} 的记录，已定位到最新版本。",
+  },
   nav: {
     local: "本地模组",
     online: "在线模组",

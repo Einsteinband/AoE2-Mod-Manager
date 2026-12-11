@@ -3013,6 +3013,26 @@ body.sort-dragging * {
   overflow-y: auto;
   padding: 14px 20px 18px;
 }
+
+/* R205：安装后的完整更新历史 —— 由 ReleaseHistoryList 自己滚动，外层只负责占位 */
+.version-notes--history {
+  width: min(760px, 100%);
+}
+
+.version-notes-body.is-history {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+.version-notes-body.is-history > .release-history {
+  padding: 12px 20px 18px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
 .version-notes-fallback {
   margin: 0;
   font-size: calc(12px * var(--global-scale));

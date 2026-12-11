@@ -248,6 +248,12 @@ export default {
     fallback: "Updated to v{version} — open Settings for details",
     confirm: "Got it",
   },
+  releaseHistory: {
+    subtitle: "Full release history: jumped to the version you just installed — scroll down for older releases.",
+    count: "{count} versions",
+    current: "Just installed",
+    missingVersion: "v{version} is not in the bundled release history; showing the newest release instead.",
+  },
   nav: {
     local: "Local mods",
     online: "Online mods",

@@ -248,6 +248,12 @@ export default {
     fallback: "Auf v{version} aktualisiert — Details in den Einstellungen",
     confirm: "Alles klar",
   },
+  releaseHistory: {
+    subtitle: "Vollständiger Verlauf: bereits bei der gerade installierten Version – nach unten scrollen für ältere.",
+    count: "{count} Versionen",
+    current: "Gerade installiert",
+    missingVersion: "v{version} fehlt im mitgelieferten Verlauf; es wird die neueste Version angezeigt.",
+  },
   nav: {
     local: "Lokale Mods",
     online: "Online-Mods",

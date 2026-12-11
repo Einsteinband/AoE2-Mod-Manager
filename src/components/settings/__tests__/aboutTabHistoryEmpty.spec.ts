@@ -11,11 +11,15 @@ vi.mock("vue-i18n", async (importOriginal) => {
   const actual = await importOriginal<typeof import("vue-i18n")>();
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({ t: (key: string) => key, locale: { value: "zh" } }),
   };
 });
 
-vi.mock("../../../releaseHistory", () => ({ releaseHistory: [] }));
+// R205：列表组件还用到同一模块的解析函数，这里只替换数据源，其余导出保留真实实现
+vi.mock("../../../releaseHistory", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../releaseHistory")>();
+  return { ...actual, releaseHistory: [] };
+});
 
 vi.mock("../../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../api")>();
@@ -41,7 +45,7 @@ describe("关于页更新历史：空归档", () => {
     await toggle.trigger("click");
     await flushPromises();
 
-    expect(wrapper.findAll(".about-history-item")).toHaveLength(0);
+    expect(wrapper.findAll(".release-history-item")).toHaveLength(0);
     expect(wrapper.text()).toContain("settings.changelogEmpty");
     expect(wrapper.text()).not.toContain("settings.changelogLoading");
   });

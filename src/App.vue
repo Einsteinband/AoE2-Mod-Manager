@@ -8,19 +8,17 @@ import FavoritesBrowser from "./components/favorites/FavoritesBrowser.vue";
 import FavoritesNav from "./components/favorites/FavoritesNav.vue";
 import SettingsModal from "./components/SettingsModal.vue";
 import DownloadManager from "./components/DownloadManager.vue";
+import ReleaseHistoryList from "./components/ReleaseHistoryList.vue";
 import LocalBrowser from "./components/local/LocalBrowser.vue";
 import {
   FONT_FAMILY_VARS,
   INSTALLED_CARD_DECOR_DEFAULTS,
   TYPOGRAPHY_DEFAULTS,
   appVersion,
-  fetchGithubReleases,
   getSettings,
   normalizeInstalledCardDecor,
   normalizeTypography,
-  normalizeVersion,
   openExternalUrl,
-  renderReleaseMarkdown,
   saveInstalledCardDecorPrefs,
   saveTypographyPrefs,
   setAccent,
@@ -31,6 +29,12 @@ import {
   type UiAccent,
   type UiFontFamily,
 } from "./api";
+import { releaseHistory } from "./releaseHistory";
+import {
+  markReleaseHistorySeen,
+  readReleaseHistorySeen,
+  shouldShowReleaseHistory,
+} from "./releaseHistoryTrigger";
 import type { ScanReport } from "./types";
 import {
   ACCENT_CSS_VARS,
@@ -603,54 +607,45 @@ async function openAuthorPage() {
   try { await openExternalUrl(AUTHOR_URL); } catch (e) { showToast(normalizeBackendError(e), "error"); }
 }
 
-// ---------------- 版本更新说明（每版本只弹一次） ----------------
-const LAST_SEEN_VERSION_KEY = "aoe2.lastSeenVersion";
-interface VersionNotes { version: string; title: string; html: string; }
-const versionNotes = ref<VersionNotes | null>(null);
-let versionNotesChecked = false;
-const VERSION_NOTES_FETCH_TIMEOUT_MS = 10000;
+// ---------------- 安装后更新日志弹窗（R205：完整历史 + 中英切换 + 定位本次安装版本） ----------------
+/**
+ * 弹窗打开时记录「本次刚安装的版本」；null = 不显示。
+ * 内容来自随包构建的完整历史（src/releaseHistory.ts），不触网、不读 GitHub Release 正文。
+ * 是否该弹、标记怎么读写由 releaseHistoryTrigger.ts 负责（纯函数，可单测）。
+ */
+const installedVersion = ref<string | null>(null);
+let versionHistoryChecked = false;
 
-function readLastSeenVersion(): string {
-  try { return window.localStorage.getItem(LAST_SEEN_VERSION_KEY) ?? ""; } catch { return ""; }
-}
-function writeLastSeenVersion(version: string) {
-  try { window.localStorage.setItem(LAST_SEEN_VERSION_KEY, version); } catch { /* 忽略 */ }
-}
-function sameVersion(a: string, b: string): boolean {
-  return normalizeVersion(a) === normalizeVersion(b);
-}
-function withTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error("timeout")), ms);
-    task.then(
-      (v) => { window.clearTimeout(timer); resolve(v); },
-      (e) => { window.clearTimeout(timer); reject(e); },
-    );
-  });
-}
-
-async function showVersionNotesIfNeeded() {
-  if (versionNotesChecked) return;
-  versionNotesChecked = true;
+/**
+ * 只有「当前运行版本 ≠ 上次已展示过的版本」才弹：
+ * 正常启动（版本没变）、检查更新、下载但未安装都不会触发。
+ * 读不到版本时不写标记，下次启动重试，绝不静默漏掉。
+ */
+async function showVersionHistoryIfNeeded() {
+  if (versionHistoryChecked) return;
+  versionHistoryChecked = true;
   let current = "";
-  try { current = await appVersion(); } catch { return; }
-  if (!current) { versionNotesChecked = false; return; }
-  if (sameVersion(readLastSeenVersion(), current)) return;
-  let title = `v${current}`;
-  let html = "";
   try {
-    const releases = await withTimeout(fetchGithubReleases(), VERSION_NOTES_FETCH_TIMEOUT_MS);
-    const hit = releases.find((r) => sameVersion(r.version || r.tagName, current));
-    if (hit?.name?.trim()) title = hit.name.trim();
-    html = hit ? renderReleaseMarkdown(hit.body ?? "") : "";
-  } catch { /* 静默 */ }
-  versionNotes.value = { version: current, title, html };
+    current = await appVersion();
+  } catch (e) {
+    console.warn("[release-history] failed to read the current version", e);
+    versionHistoryChecked = false;
+    return;
+  }
+  if (!current) {
+    // 版本号读成空串：不写标记，放行本次会话内的重试
+    versionHistoryChecked = false;
+    return;
+  }
+  if (!shouldShowReleaseHistory(readReleaseHistorySeen(), current)) return;
+  installedVersion.value = current;
 }
 
-function dismissVersionNotes() {
-  const v = versionNotes.value?.version;
-  if (v) writeLastSeenVersion(v);
-  versionNotes.value = null;
+/** 关闭即视为已读：同一版本不会在下次普通启动时重复弹出 */
+function dismissVersionHistory() {
+  const v = installedVersion.value;
+  if (v) markReleaseHistorySeen(v);
+  installedVersion.value = null;
 }
 
 // ---------------- 下载队列完成 → 通知本地页重扫 ----------------
@@ -765,8 +760,8 @@ onMounted(async () => {
     modRoot.value = null;
   }
 
-  // 版本更新说明（等 FirstRunWizard 关闭后再弹）
-  const checkVersionNotes = () => { void showVersionNotesIfNeeded(); };
+  // 安装后更新日志（首次启动向导优先，这里等一会儿再弹，避免两个浮层叠在一起）
+  const checkVersionNotes = () => { void showVersionHistoryIfNeeded(); };
   // LocalBrowser 的 showWizard 状态由它自己管理，这里简单延迟弹出版本说明
   setTimeout(checkVersionNotes, 500);
 });
@@ -1020,23 +1015,30 @@ onBeforeUnmount(() => {
         @root-changed="onModRootChanged"
       />
 
-      <!-- 版本更新说明 -->
-      <div v-if="versionNotes" class="version-notes-backdrop">
-        <div class="version-notes" role="dialog" aria-modal="true">
+      <!-- 安装后更新日志：完整历史，默认定位到本次安装的版本 -->
+      <div v-if="installedVersion" class="version-notes-backdrop">
+        <div
+          class="version-notes version-notes--history"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="release-history-title"
+        >
           <header class="version-notes-head">
-            <h2>{{ t("versionNotes.title", { version: versionNotes.version }) }}</h2>
-            <span v-if="versionNotes.title !== `v${versionNotes.version}`" class="version-notes-sub">
-              {{ versionNotes.title }}
-            </span>
+            <h2 id="release-history-title">
+              {{ t("versionNotes.title", { version: installedVersion }) }}
+            </h2>
+            <span class="version-notes-sub">{{ t("releaseHistory.subtitle") }}</span>
           </header>
-          <div class="version-notes-body">
-            <div v-if="versionNotes.html" class="release-notes" v-html="versionNotes.html"></div>
-            <p v-else class="version-notes-fallback">
-              {{ t("versionNotes.fallback", { version: versionNotes.version }) }}
-            </p>
+          <div class="version-notes-body is-history">
+            <ReleaseHistoryList
+              :entries="releaseHistory"
+              :focus-version="installedVersion"
+              scrollable
+              show-focus-fallback
+            />
           </div>
           <footer class="version-notes-foot">
-            <button type="button" class="primary" @click="dismissVersionNotes">
+            <button type="button" class="primary" @click="dismissVersionHistory">
               {{ t("versionNotes.confirm") }}
             </button>
           </footer>

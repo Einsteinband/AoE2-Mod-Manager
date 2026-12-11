@@ -22,6 +22,7 @@
  * `--notes-file`，正文会在创建后用 `gh release edit` 收窄为当前版本（见 DECISIONS D067）。
  */
 import releaseNotesRaw from "../RELEASE_NOTES.md?raw";
+import { parseReleaseNotes, pickReleaseSection, type ReleaseLang } from "./updateNotes";
 
 export interface ReleaseHistoryEntry {
   /** 原始 tag，如 v0.5.2 */
@@ -89,3 +90,63 @@ export function parseReleaseHistory(raw: string): ReleaseHistoryEntry[] {
 
 /** 随软件构建、安装的更新历史；「关于」页直接读它，不触网 */
 export const releaseHistory: ReleaseHistoryEntry[] = parseReleaseHistory(releaseNotesRaw);
+
+/**
+ * R205：单个版本的正文按语言拆开。
+ *
+ * 复用 `updateNotes.ts` 的 `parseReleaseNotes`（按 `##` 切节 + 脚本占比判定），
+ * 因此 `## v0.6.3 - What's New` / `## v0.6.3 - 更新内容` 这类二级标题只作为语言分隔，
+ * 不会被当成历史版本；旧的自由标题（`## v0.3.4 — UI & UX Revolution` 等）同样按正文
+ * 脚本占比归类，不需要针对某个版本写特例。
+ */
+const localizedBodyCache = new Map<string, ReturnType<typeof parseReleaseNotes>>();
+
+function localizedBody(entry: ReleaseHistoryEntry) {
+  const key = entry.body;
+  const cached = localizedBodyCache.get(key);
+  if (cached) return cached;
+  const parsed = parseReleaseNotes(key);
+  localizedBodyCache.set(key, parsed);
+  return parsed;
+}
+
+export interface ReleaseHistoryBody {
+  /** 该版本在所选语言下的 Markdown；该语言缺内容时为 null */
+  text: string | null;
+  /** 实际显示的语言（首选语言缺失时会回退） */
+  lang: ReleaseLang;
+  /** true = 首选语言没有内容，这里显示的是另一种语言 */
+  fallback: boolean;
+}
+
+/** 取某个版本在指定语言下的正文；没有该语言的段落时回退到另一种语言 */
+export function releaseBodyFor(entry: ReleaseHistoryEntry, lang: ReleaseLang): ReleaseHistoryBody {
+  const parsed = localizedBody(entry);
+  if (parsed.empty) return { text: null, lang, fallback: false };
+  const picked = pickReleaseSection(parsed, lang);
+  return { text: picked.text, lang: picked.lang, fallback: picked.fallback };
+}
+
+/** 版本号归一化：去掉 v 前缀与首尾空白，用于「当前运行版本 ↔ 历史条目」匹配 */
+export function normalizeReleaseVersion(value: string | null | undefined): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/^v/i, "")
+    .trim();
+}
+
+/**
+ * 在历史里定位「本次刚安装的版本」。
+ * 找不到（例如开发版比更新日志新）时回退到最新一条，并给出 diagnosing 用的 fallback 标记。
+ */
+export function resolveReleaseHistoryFocus(
+  entries: ReleaseHistoryEntry[],
+  version: string | null | undefined,
+): { index: number; version: string; fallback: boolean } {
+  const wanted = normalizeReleaseVersion(version);
+  if (wanted) {
+    const hit = entries.findIndex((entry) => normalizeReleaseVersion(entry.version) === wanted);
+    if (hit >= 0) return { index: hit, version: entries[hit].version, fallback: false };
+  }
+  return { index: entries.length ? 0 : -1, version: entries[0]?.version ?? "", fallback: Boolean(wanted) };
+}

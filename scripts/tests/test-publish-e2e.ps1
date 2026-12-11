@@ -119,23 +119,23 @@ Remove-Item -LiteralPath (Join-Path $tmp "src/feature/new.ts") -Force
 Remove-Item -LiteralPath (Join-Path $tmp "docs/notes.md") -Force
 Check "现场已恢复干净" (((G $tmp @("-c", "core.quotepath=false", "status", "--porcelain", "-uall")).Text).Trim() -eq "")
 
-# ===== 场景 B2 / B3：已知遗留文件 =ro 的精确豁免与属性阻断 =====
+# ===== 场景 B2 / B3：零字节未跟踪文件不再有任何按名字豁免 =====
 Write-File $tmp "=ro" ""
 $b2 = Invoke-Dry -Dir $tmp
 Write-Host ""
-Write-Host "[B2] 已知零字节遗留文件 =ro"
-Check "明确记录已识别并豁免" ($b2.Text -match '已识别并豁免已知遗留文件：=ro')
-Check "DryRun 汇总列出已豁免遗留" ($b2.Text -match '已豁免遗留\s+：=ro')
-Check "豁免后不因此阻断发布" (-not ($b2.Text -match '正式发布会在此中止'))
-Check "本地前置条件通过" ($b2.Text -match '结论：本地前置条件通过')
+Write-Host "[B2] 零字节未跟踪文件 =ro（不得按名字豁免）"
+Check "被当作普通未知文件阻断" (($b2.Text -match '正式发布会在此中止') -and ($b2.Text -match '=ro'))
+Check "不再输出「已识别并豁免」文案" (-not ($b2.Text -match '已识别并豁免'))
+Check "DryRun 汇总不再列出已豁免遗留" (-not ($b2.Text -match '已豁免遗留'))
+Check "阻断时不声称通过" (-not ($b2.Text -match '结论：本地前置条件通过'))
 Check "=ro 保持零字节未被脚本改写" ((Get-Item -LiteralPath (Join-Path $tmp "=ro")).Length -eq 0)
 Check "=ro 未被暂存" (((G $tmp @("diff", "--cached", "--name-only")).Text).Trim() -eq "")
 
 Write-File $tmp "=ro" "x"
 $b3 = Invoke-Dry -Dir $tmp
 Write-Host ""
-Write-Host "[B3] =ro 非零字节"
-Check "非零字节的 =ro 被阻断" (($b3.Text -match '正式发布会在此中止') -and ($b3.Text -match '不满足豁免条件'))
+Write-Host "[B3] 非零字节的 =ro"
+Check "非零字节的同名文件同样阻断" (($b3.Text -match '正式发布会在此中止') -and ($b3.Text -match '=ro'))
 Check "阻断时不声称通过" (-not ($b3.Text -match '结论：本地前置条件通过'))
 Remove-Item -LiteralPath (Join-Path $tmp "=ro") -Force
 

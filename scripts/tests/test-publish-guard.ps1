@@ -40,7 +40,7 @@ if (-not (Test-Path -LiteralPath $gitHelperPath -PathType Leaf)) {
   Write-Host "找不到 scripts\publish-git.ps1，测试中止。" -ForegroundColor Red
   exit 2
 }
-# 真实仓库用例需要只读的「遗留文件事实采集」，与 publish.ps1 使用同一实现。
+# 真实仓库与临时夹具用例需要只读的 git status 采集，与 publish.ps1 使用同一实现。
 . $gitHelperPath
 
 $bytes = [IO.File]::ReadAllBytes($guardPath)
@@ -75,10 +75,11 @@ Check "混合状态：未跟踪 1 项（c）" ($ws.Untracked.Count -eq 1)
 $ws = Get-WorkspaceState -PorcelainLines @("!! build/", "D  old.txt")
 Check "忽略项不计入，删除项计入暂存" ((-not $ws.IsClean) -and $ws.HasStaged -and ($ws.Total -eq 1))
 
-# 真实仓库当前状态：必须被判为不干净（用于确认守卫在真实脏工作区上真的会拦）
+# 真实仓库当前状态：只校验「解析结果与 git status 行数一致」，不假设工作区一定干净或一定脏
 $realLines = @(& git -C $root status --porcelain)
 $realWs = Get-WorkspaceState -PorcelainLines $realLines
-Check "真实仓库当前被判为脏工作区（禁止发布）" (-not $realWs.IsClean) "Total=$($realWs.Total)"
+$realLineCount = @($realLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+Check "真实仓库：状态解析结果与 git status 行数一致" ($realWs.Total -eq $realLineCount) "Total=$($realWs.Total) / lines=$realLineCount"
 
 # ===== 2. 标签决策 =====
 Write-Host ""
@@ -165,7 +166,7 @@ $cases = @(
   @{ Line = "?? dist-portable/x.zip";               Expect = 'exclude'; Note = "便携包产物" },
   @{ Line = "?? src-tauri/target/release/a.exe";    Expect = 'exclude'; Note = "构建产物" },
   @{ Line = "?? src/debug.log";                     Expect = 'exclude'; Note = "日志" },
-  @{ Line = "?? =ro";                               Expect = 'blocked'; Note = "已知遗留路径在路径规划层仍为阻断（豁免只发生在专门校验层）" },
+  @{ Line = "?? =ro";                               Expect = 'blocked'; Note = "根目录零字节未知文件：没有任何按名字放行的特例" },
   @{ Line = "?? unknown.bin";                       Expect = 'blocked'; Note = "根目录其他未知文件" },
   @{ Line = "?? src-tauri/keys/aoe2mm.key";         Expect = 'blocked'; Note = "私钥文件" },
   @{ Line = "?? .env.local";                        Expect = 'blocked'; Note = "环境变量文件" },
@@ -198,89 +199,72 @@ Check "空工作区：三份清单都为空" (($p.Total -eq 0) -and $p.CanPublis
 $realPlan = Get-ReleaseFilePlan -StatusLines $realLines
 Check "真实仓库：识别出待纳入的文件（>0）" ($realPlan.Include.Count -gt 0) "实际 $($realPlan.Include.Count)"
 
-# 真实仓库的已知遗留文件：必须被识别为「零字节、未跟踪的普通文件」并由专门层豁免；
-# 文件不存在时（例如已被清理）不得凭空造出豁免，也不得出现阻断。
-$realFacts = Get-KnownLeftoverFacts -Root $root -Paths (Get-KnownLeftoverPaths) -StagedPaths $realWs.Staged
-$realLeftover = Resolve-KnownLeftoverPlan -Facts $realFacts
-$realBlockedAfterExempt = @($realPlan.Blocked | Where-Object { $realLeftover.ExemptPaths -notcontains ([string]$_.Path).Replace('\', '/').Trim() })
-$roPresent = Test-Path -LiteralPath (Join-Path $root "=ro")
+# 真实仓库的未跟踪内容没有任何按名字放行的特例：凡是无法归类的，一律进入阻断清单。
+$realExcludePaths = @($realPlan.Exclude | ForEach-Object { $_.Path })
+$realUntrackedUnknown = @($realWs.Untracked | Where-Object { ($realPlan.IncludePaths -notcontains $_) -and ($realExcludePaths -notcontains $_) })
+$realUntrackedNotBlocked = @($realUntrackedUnknown | Where-Object { $realPlan.BlockedPaths -notcontains $_ })
+Check "真实仓库：未跟踪且无法归类的文件全部进入阻断清单" ($realUntrackedNotBlocked.Count -eq 0) ("漏拦：" + ($realUntrackedNotBlocked -join ",") + "；未跟踪合计：" + $realWs.Untracked.Count)
+Check "真实仓库：不存在任何被豁免的未跟踪路径" ($realPlan.Blocked.Count -eq @($realPlan.Blocked | Where-Object { $realExcludePaths -notcontains $_.Path }).Count)
+Check "真实仓库：未跟踪内容不会进入可纳入清单" (@($realPlan.IncludePaths | Where-Object { $realWs.Untracked -contains $_ }).Count -eq 0)
 
-if ($roPresent) {
-  Check "真实仓库：\`=ro 被识别为已知零字节遗留文件" (($realLeftover.ExemptPaths -contains "=ro") -and ($realLeftover.Violations.Count -eq 0)) (($realLeftover.Violations | ForEach-Object { $_.Path + ":" + $_.Reason }) -join "; ")
-  Check "真实仓库：\`=ro 被明确豁免，不再出现在阻断清单" (-not (@($realBlockedAfterExempt | ForEach-Object { $_.Path }) -contains "=ro")) ((@($realBlockedAfterExempt | ForEach-Object { $_.Path })) -join ",")
-} else {
-  Check "真实仓库：\`=ro 不存在时不产生豁免" (($realLeftover.ExemptPaths.Count -eq 0) -and ($realLeftover.Violations.Count -eq 0))
-}
-
-Check "真实仓库：\`=ro 不进入可纳入清单" (-not ($realPlan.IncludePaths -contains "=ro"))
-Check "真实仓库：\`=ro 不进入发布专属白名单" (-not ((Resolve-ReleaseCommitPolicy -Entries $realPlan.Include).AllowedPaths -contains "=ro"))
-
-# ===== 4b. 已知遗留文件精确豁免（属性校验）=====
+# ===== 4b. 未跟踪遗留场景（临时 Git 仓库夹具，不触碰主仓库）=====
 Write-Host ""
-Write-Host "[4b] 已知遗留文件精确豁免"
+Write-Host "[4b] 未跟踪遗留文件一律阻断（临时夹具）"
 
-function New-LeftoverFact {
-  param(
-    [string]$Path = "=ro",
-    [string]$Kind = "file",
-    [int64]$Length = 0,
-    [bool]$Staged = $false,
-    [bool]$Tracked = $false
-  )
-  return [pscustomobject]@{ Path = $Path; Kind = $Kind; Length = $Length; Staged = $Staged; Tracked = $Tracked }
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ("aoe2mm-guard-leftover-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+try {
+  $null = & git -C $fixtureRoot init --quiet
+  Set-Content -LiteralPath (Join-Path $fixtureRoot "tracked.txt") -Value "base" -NoNewline
+  $null = & git -C $fixtureRoot add -- "tracked.txt"
+  $null = & git -C $fixtureRoot -c user.name=test -c user.email=test@example.com commit --quiet -m "base"
+
+  # 与历史遗留同形的文件：根目录、零字节、普通文件、未跟踪
+  $null = New-Item -ItemType File -Path (Join-Path $fixtureRoot "=ro")
+  $null = New-Item -ItemType File -Path (Join-Path $fixtureRoot "unknown.bin")
+
+  $fLines = Get-GitStatusLines -Root $fixtureRoot
+  $fWs = Get-WorkspaceState -PorcelainLines $fLines
+  $fPlan = Get-ReleaseFilePlan -StatusLines $fLines
+  Check "夹具：零字节未跟踪文件被识别为未跟踪" ($fWs.Untracked -contains "=ro") ($fWs.Untracked -join ",")
+  Check "夹具：零字节未跟踪文件不再被豁免，进入阻断清单" ($fPlan.BlockedPaths -contains "=ro") ($fPlan.BlockedPaths -join ",")
+  Check "夹具：同批未知未跟踪文件一并阻断" ($fPlan.BlockedPaths -contains "unknown.bin")
+  Check "夹具：工作区不可发布" (-not $fPlan.CanPublish)
+  Check "夹具：阻断项不进入可纳入清单" (-not ($fPlan.IncludePaths -contains "=ro"))
+  Check "夹具：阻断项不进入发布专属白名单" (-not ((Resolve-ReleaseCommitPolicy -Entries $fPlan.Include).AllowedPaths -contains "=ro"))
+
+  # 文件大小与类型不再影响判定：非零字节同名文件、未跟踪目录内的文件同样阻断
+  Set-Content -LiteralPath (Join-Path $fixtureRoot "=ro") -Value "x" -NoNewline
+  New-Item -ItemType Directory -Path (Join-Path $fixtureRoot "leftover-dir") -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $fixtureRoot "leftover-dir\a.bin") -Value "y" -NoNewline
+  $fPlan2 = Get-ReleaseFilePlan -StatusLines (Get-GitStatusLines -Root $fixtureRoot)
+  Check "夹具：非零字节的同名文件仍阻断" ($fPlan2.BlockedPaths -contains "=ro")
+  Check "夹具：未跟踪目录内的文件逐个列为阻断" ($fPlan2.BlockedPaths -contains "leftover-dir/a.bin") ($fPlan2.BlockedPaths -join ",")
+
+  # 已暂存的非白名单文件：暂存区非空 → 预检必须中止
+  $null = & git -C $fixtureRoot add -- "unknown.bin"
+  $fWs3 = Get-WorkspaceState -PorcelainLines (Get-GitStatusLines -Root $fixtureRoot)
+  Check "夹具：已暂存的非白名单文件被判为 HasStaged" ($fWs3.HasStaged -and ($fWs3.Staged -contains "unknown.bin")) ($fWs3.Staged -join ",")
+
+  # 干净工作区：允许通过
+  $cleanRoot = Join-Path ([IO.Path]::GetTempPath()) ("aoe2mm-guard-clean-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $cleanRoot -Force | Out-Null
+  try {
+    $null = & git -C $cleanRoot init --quiet
+    Set-Content -LiteralPath (Join-Path $cleanRoot "tracked.txt") -Value "base" -NoNewline
+    $null = & git -C $cleanRoot add -- "tracked.txt"
+    $null = & git -C $cleanRoot -c user.name=test -c user.email=test@example.com commit --quiet -m "base"
+    $cLines = Get-GitStatusLines -Root $cleanRoot
+    $cWs = Get-WorkspaceState -PorcelainLines $cLines
+    $cPlan = Get-ReleaseFilePlan -StatusLines $cLines
+    Check "夹具：干净工作区判为干净" ($cWs.IsClean -and $cWs.Total -eq 0) ("Total=" + $cWs.Total)
+    Check "夹具：干净工作区允许通过门禁" ($cPlan.CanPublish -and $cPlan.Total -eq 0)
+  } finally {
+    Remove-Item -LiteralPath $cleanRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
+} finally {
+  Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact)
-Check "根目录零字节普通未跟踪文件 → 豁免" (($l.ExemptPaths -contains "=ro") -and ($l.Violations.Count -eq 0)) ($l.ViolationPaths -join ",")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Length 12)
-Check "非零字节 → 阻断" (($l.ViolationPaths -contains "=ro") -and ($l.ExemptPaths.Count -eq 0)) ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Kind "directory")
-Check "是目录 → 阻断" (($l.ViolationPaths -contains "=ro") -and ($l.ExemptPaths.Count -eq 0)) ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Kind "link")
-Check "是符号链接 / 重解析点 → 阻断" (($l.ViolationPaths -contains "=ro") -and ($l.ExemptPaths.Count -eq 0)) ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Staged $true)
-Check "已进入暂存区 → 阻断" (($l.ViolationPaths -contains "=ro") -and ($l.ExemptPaths.Count -eq 0)) ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Tracked $true)
-Check "已被 Git 跟踪 → 阻断" (($l.ViolationPaths -contains "=ro") -and ($l.ExemptPaths.Count -eq 0)) ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Kind "missing")
-Check "不存在 → 既不豁免也不阻断" (($l.Absent -contains "=ro") -and ($l.Exempt.Count -eq 0) -and ($l.Violations.Count -eq 0))
-
-$l = Resolve-KnownLeftoverPlan -Facts @()
-Check "缺少事实 → 阻断（不默认放行）" ($l.ViolationPaths -contains "=ro") ((@($l.Violations | ForEach-Object { $_.Reason })) -join "; ")
-
-$l = Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact -Path "=ro2")
-Check "白名单之外的路径不被豁免（精确匹配）" (-not ($l.ExemptPaths -contains "=ro2"))
-
-# 豁免不影响路径规划层：未知文件仍阻断，=ro 仍留在 Blocked 由专门层扣除
-$p = Get-ReleaseFilePlan -StatusLines @("?? =ro", "?? unknown.bin", " M src/api.ts")
-Check "=ro 之外的未知文件仍被阻断" ($p.BlockedPaths -contains "unknown.bin")
-Check "路径规划结果不被豁免改变：=ro 仍在 Blocked" ($p.BlockedPaths -contains "=ro")
-$restBlocked = @($p.Blocked | Where-Object { (Resolve-KnownLeftoverPlan -Facts @(New-LeftoverFact)).ExemptPaths -notcontains $_.Path })
-Check "扣除豁免后仍保留真正阻断项" (($restBlocked.Count -eq 1) -and ($restBlocked[0].Path -eq "unknown.bin")) ((@($restBlocked | ForEach-Object { $_.Path })) -join ",")
-
-# 残留计算：豁免只作用于未跟踪一类
-$ws = Get-WorkspaceState -PorcelainLines @("?? =ro")
-$res = Get-WorkspaceResidual -State $ws -ExemptPaths @("=ro")
-Check "残留：仅 =ro 时视为干净" ($res.IsClean) "Total=$($res.Total)"
-Check "残留：=ro 记入 Exempted" ($res.Exempted -contains "=ro")
-
-$ws = Get-WorkspaceState -PorcelainLines @("?? =ro", " M src/api.ts")
-$res = Get-WorkspaceResidual -State $ws -ExemptPaths @("=ro")
-Check "残留：其他未暂存修改仍计入" ((-not $res.IsClean) -and ($res.Unstaged -contains "src/api.ts"))
-
-$ws = Get-WorkspaceState -PorcelainLines @("A  =ro")
-$res = Get-WorkspaceResidual -State $ws -ExemptPaths @("=ro")
-Check "残留：=ro 若被暂存仍计入残留" ((-not $res.IsClean) -and ($res.Staged -contains "=ro"))
-
-$ws = Get-WorkspaceState -PorcelainLines @("?? other.bin")
-$res = Get-WorkspaceResidual -State $ws -ExemptPaths @("=ro")
-Check "残留：未豁免的未跟踪文件仍计入" ((-not $res.IsClean) -and ($res.Untracked -contains "other.bin"))
 
 # ===== 5. 分支推送决策 =====
 Write-Host ""
@@ -369,7 +353,7 @@ Check "重命名到发布专属路径 → 按新路径允许" (($p.Action -eq 'c
 $p = Resolve-ReleaseCommitPolicy -Entries @("package.json.bak")
 Check "重命名离开发布专属路径（目标名）→ abort" ($p.Action -eq 'abort') "$($p.Action)"
 
-$p = Resolve-ReleaseCommitPolicy -Entries @("=ro")
+$p = Resolve-ReleaseCommitPolicy -Entries @("mystery.bin")
 Check "未知路径（字符串直接传入）→ abort" ($p.Action -eq 'abort') $p.Action
 
 $p = Resolve-ReleaseCommitPolicy -Entries @(" M package.json", " docs/x.md")

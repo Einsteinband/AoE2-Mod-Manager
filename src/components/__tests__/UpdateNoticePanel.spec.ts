@@ -386,3 +386,55 @@ describe("UpdateNoticePanel 应用内更新（R190）", () => {
     expect((primaries[0] as HTMLButtonElement).disabled).toBe(true);
   });
 });
+
+/**
+ * R210：测试构建里通知的版本 / 日志来自 updater 清单（0.6.3 → 0.6.5）。
+ * 面板本身不判断数据源，这里确认它如实显示清单版本，并且主按钮把点击交回控制器。
+ */
+describe("UpdateNoticePanel 清单来源的更新（R210）", () => {
+  beforeEach(() => {
+    mocks.renderReleaseMarkdown.mockClear();
+    mocks.locale.value = "zh";
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("标题显示清单版本 0.6.5，已安装版本仍是 0.6.3", () => {
+    mountPanel({
+      version: "0.6.5",
+      currentVersion: "0.6.3",
+      releaseName: "v0.6.5",
+      notes: "## v0.6.5 - 本地测试通道\n\n- 验证更新链路。\n",
+      releaseUrl: "https://github.com/Einsteinband/AoE2-Mod-Manager/releases",
+    });
+    const el = panelEl();
+    expect(el.querySelector(".vup-version")!.textContent).toContain("0.6.5");
+    expect(el.textContent).toContain("update.currentVersion");
+    // 清单日志原样交给渲染层，不被 GitHub 通知覆盖
+    expect(mocks.renderReleaseMarkdown).toHaveBeenCalledWith(
+      expect.stringContaining("验证更新链路"),
+    );
+  });
+
+  it("清单版本可安装时，点击应用内更新抛 appUpdate 交由控制器去下载", async () => {
+    const wrapper = mountPanel({
+      version: "0.6.5",
+      currentVersion: "0.6.3",
+      appUpdate: {
+        stage: "available",
+        receivedBytes: 0,
+        totalBytes: null,
+        version: "0.6.5",
+        message: null,
+      },
+      appUpdateReady: true,
+    });
+    const actions = panelEl().querySelectorAll(".vup-actions button");
+    expect(actions).toHaveLength(3);
+    expect((actions[1] as HTMLButtonElement).disabled).toBe(false);
+    await clickEl(actions[1]);
+    expect(wrapper.emitted("appUpdate")).toHaveLength(1);
+  });
+});

@@ -154,3 +154,39 @@ export function sameReleaseVersion(
   const left = normalizeVersionLabel(a);
   return left !== "" && left === normalizeVersionLabel(b);
 }
+
+/**
+ * 把版本号拆成数字段；非法（空 / 非数字 / 负数）一律返回 null。
+ * 只取 `-` 之前的正式段与 `+` 之前的构建段，预发布后缀不参与比较。
+ */
+function versionSegments(value: string | null | undefined): number[] | null {
+  const base = normalizeVersionLabel(value).split("+")[0].split("-")[0].trim();
+  if (!base) return null;
+  const segments = base.split(".").map((part) => Number(part));
+  if (segments.length === 0) return null;
+  if (segments.some((n) => !Number.isFinite(n) || n < 0 || !Number.isInteger(n))) return null;
+  return segments;
+}
+
+/**
+ * `candidate` 是否**严格高于** `current`（R210）。
+ *
+ * 用途：测试构建把 updater 清单当作通知面板的数据源时，必须自己确认
+ * 「清单版本确实比当前安装版本新」，不能仅凭 `available` 标记就展示更新入口。
+ * 任一版本无法解析、或两者相等，一律返回 false（宁可不展示，也不误报有更新）。
+ */
+export function isNewerVersion(
+  candidate: string | null | undefined,
+  current: string | null | undefined,
+): boolean {
+  const a = versionSegments(candidate);
+  const b = versionSegments(current);
+  if (!a || !b) return false;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const left = a[i] ?? 0;
+    const right = b[i] ?? 0;
+    if (left !== right) return left > right;
+  }
+  return false;
+}

@@ -3,6 +3,7 @@ import {
   IDLE_UPDATE_SNAPSHOT,
   canStartUpdate,
   isBusyStage,
+  isNewerVersion,
   normalizeUpdateSnapshot,
   normalizeVersionLabel,
   progressPercent,
@@ -145,5 +146,34 @@ describe("版本号双源一致性（R207）", () => {
     expect(sameReleaseVersion(null, "0.6.4")).toBe(false);
     expect(sameReleaseVersion("0.6.4", null)).toBe(false);
     expect(sameReleaseVersion(null, null)).toBe(false);
+  });
+});
+
+describe("清单版本是否真的更高（R210）", () => {
+  it("按数字段比较，不是字符串比较", () => {
+    expect(isNewerVersion("0.6.5", "0.6.3")).toBe(true);
+    expect(isNewerVersion("0.6.10", "0.6.9")).toBe(true);
+    expect(isNewerVersion("0.7.0", "0.6.99")).toBe(true);
+    expect(isNewerVersion("v0.6.5", "0.6.3")).toBe(true);
+  });
+
+  it("相等或更低一律不算更新", () => {
+    expect(isNewerVersion("0.6.5", "0.6.5")).toBe(false);
+    expect(isNewerVersion("0.6.3", "0.6.5")).toBe(false);
+    expect(isNewerVersion("0.6.9", "0.6.10")).toBe(false);
+  });
+
+  it("预发布 / 构建后缀不参与比较，但缺段按 0 处理", () => {
+    expect(isNewerVersion("0.6.5-beta.1", "0.6.3")).toBe(true);
+    expect(isNewerVersion("0.6.5+local", "0.6.5")).toBe(false);
+    expect(isNewerVersion("0.7", "0.6.9")).toBe(true);
+  });
+
+  it("无法解析的版本号一律不认为更新", () => {
+    expect(isNewerVersion(null, "0.6.3")).toBe(false);
+    expect(isNewerVersion("0.6.5", null)).toBe(false);
+    expect(isNewerVersion("", "0.6.3")).toBe(false);
+    expect(isNewerVersion("abc", "0.6.3")).toBe(false);
+    expect(isNewerVersion("0.6.x", "0.6.3")).toBe(false);
   });
 });

@@ -39,11 +39,21 @@ import { UNKNOWN_INSTALL_STATUS } from "../../update/installKind";
 import {
   IDLE_UPDATE_SNAPSHOT,
   canStartUpdate,
+  isNewerVersion,
   sameReleaseVersion,
+  type UpdateCheckOutcome,
   type UpdateSnapshot,
 } from "../../update/updateFlow";
 import { isLocalManifestAuthorityEnabled } from "../../update/updateChannel";
 import type { InstallStatus, ModEntry } from "../../types";
+
+/**
+ * 测试构建（R210）里，通知面板的「打开 Release」指向 GitHub 发布列表。
+ * 本地清单没有对应的 Release 页面，这里只保证按钮不是死链；
+ * 0.6.5 并未发布，点开看到的是线上既有版本，属预期。
+ */
+const MANIFEST_NOTICE_RELEASE_URL =
+  "https://github.com/Einsteinband/AoE2-Mod-Manager/releases";
 
 /**
  * 启动检查到的版本更新提示（右下角常驻，可点击跳转、可手动关闭）。
@@ -123,6 +133,17 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
 
   /** 启动时检查到的版本更新提示（右下角常驻，可点击跳转、可手动关闭） */
   const updateNotice = ref<UpdateNotice | null>(null);
+
+  /**
+   * 当前通知是否来自 updater 清单（R210，只在测试构建可能出现）。
+   *
+   * 用途：清单结论变化时要能把自己写进去的通知撤回，而不是误删 GitHub 通知；
+   * 用户手动关闭后也不再因为一次刷新又冒出来。
+   */
+  let noticeFromManifest = false;
+
+  /** 用户主动关掉的清单版本：同一版本不再弹回，更高版本仍然可以重新提示 */
+  let suppressedManifestVersion: string | null = null;
 
   /**
    * 当前安装类型（R189）。安全默认 `unknown`：
@@ -265,6 +286,44 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     });
 
   /**
+   * 把清单结论同步成通知面板的数据源（R210，仅测试构建）。
+   *
+   * - 正式构建直接返回：通知面板仍只由 GitHub 结论驱动，清单再新也不越过 GitHub 闸门；
+   * - 展示条件：清单给出可安装版本，且该版本**严格高于**当前安装版本；
+   * - 版本号、更新日志一律取清单，不掺 GitHub 通知里的版本；
+   * - 清单没有结论 / 不高于当前版本 / 安装类型不允许（`refreshInstallable` 提前返回）时，
+   *   撤回本函数写进去的通知，不留陈旧入口。
+   */
+  function syncManifestNotice(outcome: UpdateCheckOutcome): void {
+    if (!manifestAuthority) return;
+    const version = outcome.version;
+    if (!outcome.available || !version || !isNewerVersion(version, outcome.currentVersion)) {
+      clearManifestNotice();
+      return;
+    }
+    if (suppressedManifestVersion && !isNewerVersion(version, suppressedManifestVersion)) {
+      clearManifestNotice();
+      return;
+    }
+    updateNotice.value = {
+      version,
+      currentVersion: outcome.currentVersion,
+      releaseUrl: MANIFEST_NOTICE_RELEASE_URL,
+      notes: outcome.notes,
+      releaseName: `v${version}`,
+      publishedAt: outcome.publishedAt,
+    };
+    noticeFromManifest = true;
+  }
+
+  /** 撤回「清单来源」的通知；GitHub 来源的通知不受影响 */
+  function clearManifestNotice(): void {
+    if (!noticeFromManifest) return;
+    noticeFromManifest = false;
+    updateNotice.value = null;
+  }
+
+  /**
    * 重新向 Updater 清单确认「可安装版本」（R207 起对设置页开放）。
    *
    * - 只在 confirmed `installed` 时发起：Portable / unknown 永远不请求清单；
@@ -276,13 +335,17 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     installStatus.value = status;
     if (!(status.kind === "installed" && status.autoUpdate)) {
       installableVersion.value = null;
+      clearManifestNotice();
       return;
     }
     try {
       const outcome = await updateCheck();
       installableVersion.value = outcome.available && outcome.version ? outcome.version : null;
+      // R210：测试构建下清单同时是通知面板的数据源
+      syncManifestNotice(outcome);
     } catch {
       installableVersion.value = null;
+      clearManifestNotice();
     }
   }
 
@@ -423,6 +486,10 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     ensureInstallStatus();
     // 应用内更新探测（R190）：只在 installed 时真正发请求，与下面的版本检查互不影响
     probeInstallableUpdate();
+    // R210：测试构建（本地清单权威）下，通知面板的数据源就是清单，
+    // 不再用 GitHub 结论覆盖（否则会出现「面板写 0.6.4、实际装 0.6.5」的错位）。
+    // 正式构建不走这条分支，保持 GitHub 通知为唯一来源。
+    if (manifestAuthority) return;
     // 断网时不发请求：Rust 侧三个镜像会各等一次超时，白拖住后台线程十几秒
     if (window.navigator.onLine === false) return;
     const last = readLastCheckAt();
@@ -462,6 +529,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
 
   /** 手动关闭提示（用户不想现在更新） */
   function dismissUpdateNotice(): void {
+    // 用户主动关掉清单通知后，同一版本在本会话内不再自动弹回
+    if (noticeFromManifest) suppressedManifestVersion = updateNotice.value?.version ?? "";
+    noticeFromManifest = false;
     updateNotice.value = null;
   }
 

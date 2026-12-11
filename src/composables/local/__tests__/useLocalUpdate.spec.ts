@@ -249,7 +249,8 @@ describe("测试构建：本地清单权威模式（R209）", () => {
     pushState?.(snapshot("available", "0.6.5"));
 
     expect(controller.api.manifestAuthority).toBe(true);
-    expect(controller.api.updateNotice.value).toBeNull();
+    // R210：测试构建的通知由清单派生，版本号必须是清单里的 0.6.5
+    expect(controller.api.updateNotice.value?.version).toBe("0.6.5");
     expect(controller.api.installableVersion.value).toBe("0.6.5");
     expect(controller.api.appUpdateView.value?.stage).toBe("available");
     expect(controller.api.canStartAppUpdate.value).toBe(true);
@@ -312,5 +313,157 @@ describe("测试构建：本地清单权威模式（R209）", () => {
     // 正式构建的双源闸门仍然生效：目标版本与清单不一致一律拒绝
     await controller.api.startAutoUpdate("0.6.4");
     expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * R210：通知面板的「有更新」区块改为识别 updater 清单版本（仅测试构建）。
+ *
+ * 面板本身只是把 `updateNotice` 透传给 UpdateNoticePanel，
+ * 所以这里的断言就是面板真实可见内容的前提：版本号、当前版本、日志、入口状态。
+ */
+describe("通知面板识别清单版本（R210）", () => {
+  async function bootTestChannel(manifest: {
+    available: boolean;
+    version: string | null;
+    currentVersion?: string;
+    notes?: string | null;
+    publishedAt?: string | null;
+  }) {
+    const controller = await bootInstalled("installed", { authority: true });
+    updateCheckMock.mockResolvedValue({
+      available: manifest.available,
+      version: manifest.version,
+      currentVersion: manifest.currentVersion ?? "0.6.3",
+      notes: manifest.notes ?? null,
+      publishedAt: manifest.publishedAt ?? null,
+    });
+    await controller.api.refreshInstallable();
+    return controller;
+  }
+
+  it("清单版本高于当前版本：通知版本、当前版本、日志全部来自清单", async () => {
+    const controller = await bootTestChannel({
+      available: true,
+      version: "0.6.5",
+      notes: "## v0.6.5 - 本地测试通道\n\n- 验证更新链路。\n",
+      publishedAt: "2026-12-11T12:34:03Z",
+    });
+    pushState?.(snapshot("available", "0.6.5"));
+
+    const notice = controller.api.updateNotice.value;
+    expect(notice).not.toBeNull();
+    expect(notice?.version).toBe("0.6.5");
+    expect(notice?.currentVersion).toBe("0.6.3");
+    expect(notice?.notes).toContain("本地测试通道");
+    expect(notice?.releaseName).toBe("v0.6.5");
+    expect(notice?.publishedAt).toBe("2026-12-11T12:34:03Z");
+    expect(notice?.releaseUrl).toMatch(/^https:\/\/github\.com\//);
+    expect(controller.api.appUpdateView.value?.stage).toBe("available");
+  });
+
+  it("点击应用内更新时把清单版本传入控制器并可启动", async () => {
+    const controller = await bootTestChannel({ available: true, version: "0.6.5" });
+    pushState?.(snapshot("available", "0.6.5"));
+
+    await controller.api.startAutoUpdate(controller.api.updateNotice.value?.version);
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("清单说没有更新（available=false）时没有通知、没有入口", async () => {
+    const controller = await bootTestChannel({ available: false, version: null });
+
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("清单版本等于当前版本：即使 Rust 误报 available 也不展示", async () => {
+    const controller = await bootTestChannel({
+      available: true,
+      version: "0.6.3",
+      currentVersion: "0.6.3",
+    });
+
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("清单版本低于当前版本：同样不展示", async () => {
+    const controller = await bootTestChannel({
+      available: true,
+      version: "0.6.2",
+      currentVersion: "0.6.3",
+    });
+
+    expect(controller.api.updateNotice.value).toBeNull();
+  });
+
+  it("Portable 不请求清单，也不会产出通知", async () => {
+    const controller = await bootInstalled("portable", { authority: true });
+    updateCheckMock.mockClear();
+    await controller.api.refreshInstallable();
+
+    expect(updateCheckMock).not.toHaveBeenCalled();
+    expect(controller.api.updateNotice.value).toBeNull();
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("下载 / 验签 / 安装运行态照常展示进度", async () => {
+    const controller = await bootTestChannel({ available: true, version: "0.6.5" });
+    pushState?.(snapshot("available", "0.6.5"));
+    pushState?.({
+      stage: "downloading",
+      receivedBytes: 2048,
+      totalBytes: 4096,
+      version: "0.6.5",
+      message: null,
+    });
+
+    expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+  });
+
+  it("失败后保留失败态与重试入口（不清空可安装版本）", async () => {
+    const controller = await bootTestChannel({ available: true, version: "0.6.5" });
+    pushState?.(snapshot("available", "0.6.5"));
+    await controller.api.startAutoUpdate("0.6.5");
+    pushState?.({
+      stage: "failed",
+      receivedBytes: 0,
+      totalBytes: null,
+      version: "0.6.5",
+      message: "aoe2mm:err:update.verifyFailed",
+    });
+
+    expect(controller.api.appUpdateView.value?.stage).toBe("failed");
+    expect(controller.api.installableVersion.value).toBe("0.6.5");
+    expect(controller.api.canStartAppUpdate.value).toBe(true);
+  });
+
+  it("用户关闭通知后，同一次会话内刷新清单不会把通知弹回来", async () => {
+    const controller = await bootTestChannel({ available: true, version: "0.6.5" });
+    expect(controller.api.updateNotice.value).not.toBeNull();
+
+    controller.api.dismissUpdateNotice();
+    expect(controller.api.updateNotice.value).toBeNull();
+
+    await controller.api.refreshInstallable();
+    expect(controller.api.updateNotice.value).toBeNull();
+    // 关闭的只是通知卡片，可安装状态仍然保留（设置页入口不受影响）
+    expect(controller.api.installableVersion.value).toBe("0.6.5");
+  });
+
+  it("正式构建：清单更高也不产出通知", async () => {
+    const controller = await bootInstalled("installed", { authority: false });
+    updateCheckMock.mockResolvedValueOnce({
+      available: true,
+      version: "0.6.5",
+      currentVersion: "0.6.3",
+      notes: null,
+      publishedAt: null,
+    });
+    await controller.api.refreshInstallable();
+
+    expect(controller.api.updateNotice.value).toBeNull();
   });
 });

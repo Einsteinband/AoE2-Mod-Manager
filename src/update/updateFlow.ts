@@ -25,6 +25,18 @@ export type UpdateStage =
   | "cancelled"
   | "failed";
 
+/** 已下载并验签通过、等待用户确认安装的更新包（R220，与 Rust `PendingUpdate` 对应） */
+export interface PendingUpdate {
+  /** 待安装版本（已去 v 前缀） */
+  version: string;
+  /** 安装包文件名（位于数据目录 update_pending 下） */
+  fileName: string;
+  /** 安装包字节数 */
+  sizeBytes: number;
+  /** 下载完成时间（unix 毫秒） */
+  downloadedAt: number;
+}
+
 /** `update_state` 命令 / `update:state` 事件的载荷 */
 export interface UpdateSnapshot {
   stage: UpdateStage;
@@ -36,6 +48,8 @@ export interface UpdateSnapshot {
   version: string | null;
   /** 失败原因（`aoe2mm:err:` 结构化串，交给 translateBackendMessage） */
   message: string | null;
+  /** 已下载并验签通过、等待用户确认的更新包；不存在为 null */
+  pending: PendingUpdate | null;
 }
 
 /** 一次「是否有可安装的新版本」的结论，与 Rust `UpdateCheckOutcome` 对应 */
@@ -54,6 +68,7 @@ export const IDLE_UPDATE_SNAPSHOT: UpdateSnapshot = {
   totalBytes: null,
   version: null,
   message: null,
+  pending: null,
 };
 
 const KNOWN_STAGES: readonly UpdateStage[] = [
@@ -79,11 +94,29 @@ function nonNegative(value: unknown): number {
     : 0;
 }
 
+function pendingUpdateOf(value: unknown): PendingUpdate | null {
+  if (!value || typeof value !== "object") return null;
+  const source = value as Record<string, unknown>;
+  const version = normalizeVersionLabel(
+    typeof source.version === "string" ? source.version : "",
+  );
+  const fileName = typeof source.fileName === "string" ? source.fileName.trim() : "";
+  const sizeBytes = nonNegative(source.sizeBytes);
+  if (!version || !fileName || sizeBytes <= 0) return null;
+  return {
+    version,
+    fileName,
+    sizeBytes,
+    downloadedAt: nonNegative(source.downloadedAt),
+  };
+}
+
 /**
  * 把事件 / 命令返回的快照收敛成安全结构：
  * - 非对象或缺 stage、stage 不在枚举内 → `idle`（不显示任何进度）；
  * - `receivedBytes` 非法 → 0；`totalBytes` 非法 / ≤0 → `null`（表示「未知」，不是 0）；
- * - `version` / `message` 非字符串 → `null`。
+ * - `version` / `message` 非字符串 → `null`；
+ * - `pending` 字段不完整（缺版本 / 文件名 / 大小）→ `null`（不把残缺记录当成可安装）。
  */
 export function normalizeUpdateSnapshot(raw: unknown): UpdateSnapshot {
   if (!raw || typeof raw !== "object") return { ...IDLE_UPDATE_SNAPSHOT };
@@ -101,6 +134,7 @@ export function normalizeUpdateSnapshot(raw: unknown): UpdateSnapshot {
     totalBytes: total,
     version: version ? version : null,
     message: message ? message : null,
+    pending: pendingUpdateOf(source.pending),
   };
 }
 

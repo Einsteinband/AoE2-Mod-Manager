@@ -25,6 +25,7 @@ import {
   updateCancel,
   updateCheck,
   updateInstall,
+  updateInstallPending,
   updateState as fetchUpdateState,
 } from "../../api";
 import {
@@ -259,6 +260,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
         autoUpdate: installStatus.value.autoUpdate,
         stage: updateSnapshot.value.stage,
         started: installStarted.value,
+        pending: updateSnapshot.value.pending,
       },
       dismissedVersion: dismissedVersion.value,
     }),
@@ -271,7 +273,11 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   const updateConclusion = computed<UpdateNotice | null>(() => {
     const state = updateState.value;
     if (!state.version) return null;
-    if (state.source === "manifest") {
+    // R220：待安装包一定来自 updater 清单；此时即便 GitHub 侧没给出结论（source=null），
+    // 版本与日志仍应挂在清单上，否则「关于」页会拿不到待安装版本号。
+    const source =
+      state.source ?? (state.status === "readyToInstall" ? "manifest" : null);
+    if (source === "manifest") {
       const outcome = manifestOutcome.value;
       return {
         version: state.version,
@@ -325,7 +331,18 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       updateState.value.canInstall &&
       !appUpdateRequesting.value &&
       updateSnapshot.value.stage !== "installing" &&
+      // R220：已有待安装包时不再「下载」，改为「安装」入口，故这里不再放行下载
+      updateState.value.status !== "readyToInstall" &&
       canStartUpdate(updateSnapshot.value.stage),
+  );
+
+  /** 是否允许点击「立即安装」：只由待安装包 + 安装类型决定，与「要不要下载」互斥 */
+  const canInstallPending = computed<boolean>(
+    () =>
+      updateState.value.status === "readyToInstall" &&
+      updateState.value.canInstall &&
+      !appUpdateRequesting.value &&
+      updateSnapshot.value.stage !== "installing",
   );
 
   /**
@@ -350,6 +367,11 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       snapshot.stage === "verifying" ||
       snapshot.stage === "installing";
     if (running) return snapshot;
+    // R220：下载 + 验签完成，停在这里等用户点「立即安装」。
+    // 只有统一状态仍认可这个待安装包时才展示（版本陈旧 / 已装好 / 非安装版一律不展示）。
+    if (snapshot.stage === "readyToInstall" || updateState.value.status === "readyToInstall") {
+      return updateState.value.status === "readyToInstall" && snapshot.pending ? snapshot : null;
+    }
     const canInstall = updateState.value.canInstall;
     if (canInstall && (installStarted.value || snapshot.stage === "available")) {
       return snapshot;
@@ -366,8 +388,12 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    */
   void onUpdateState((snapshot) => {
     updateSnapshot.value = snapshot;
-    if (snapshot.stage === "downloading" || snapshot.stage === "installing") {
-      // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度展示
+    if (
+      snapshot.stage === "downloading" ||
+      snapshot.stage === "installing" ||
+      snapshot.stage === "readyToInstall"
+    ) {
+      // 后端已经在跑任务（例如窗口重载后接管状态）：恢复进度 / 待安装展示
       installStarted.value = true;
     }
   }).catch(() => {
@@ -565,18 +591,20 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   }
 
   /**
-   * 启动应用内更新（检查 → 下载 → 验签 → 安装全部由 Rust 完成）。
+   * 启动应用内更新：只做「检查 → 下载 → 验签」，**不安装**（R220）。
    *
-   * R214：这是安装的**唯一入口**，准入与设置页、面板共用 `updateState.canInstall`。
-   * 即使有调用方绕过按钮直接调用本函数，也拿不到安装许可：
+   * R214：这是下载的**唯一入口**，准入与设置页、面板共用 `updateState.canInstall`。
+   * 即使有调用方绕过按钮直接调用本函数，也拿不到启动许可：
    * - `updateState` 进入 failed / upToDate / 检查未完成时一律拒绝；
    * - 保留 `canStartAppUpdate`（防重复点击、防并行下载、安装中拒绝）；
    * - `expectedVersion` 是调用方看到的版本（面板来自统一结论，设置页来自本次检查结果）：
    *   与 Updater 清单确认的可安装版本不一致时仍然**拒绝启动**，这是最后一道版本一致性保护。
-   * Windows 上安装器启动后进程会直接退出，正常情况下这个 Promise 不会解析。
+   *
+   * 下载与验签完成后，Rust 侧停在 `readyToInstall` 并返回 `downloaded`；
+   * 安装必须由用户点「立即安装」→ `installPendingUpdate()`。
    */
   async function startAutoUpdate(expectedVersion?: string | null): Promise<void> {
-    // 统一准入：与设置页、通知面板同一结论，旧通知不再能单独放开安装
+    // 统一准入：与设置页、通知面板同一结论，旧通知不再能单独放开下载
     if (!updateState.value.canInstall) return;
     if (!canStartAppUpdate.value) return;
     const target =
@@ -591,6 +619,26 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     appUpdateRequesting.value = true;
     try {
       const result = await updateInstall();
+      if (result === "cancelled") deps.showToast(tr("update.autoCancelled"));
+      else deps.showToast(tr("update.autoDownloadedToast"));
+    } catch (e) {
+      deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
+    } finally {
+      appUpdateRequesting.value = false;
+    }
+  }
+
+  /**
+   * 安装已经下载并验签通过的更新包（R220：**唯一**会启动安装器的入口）。
+   *
+   * 只在 `readyToInstall` + `canInstall` 时放行；重复点击由 `appUpdateRequesting` 与
+   * Rust 侧 `begin()` 双重拦截。Windows 上安装器启动后进程会退出，Promise 通常不会解析。
+   */
+  async function installPendingUpdate(): Promise<void> {
+    if (!canInstallPending.value) return;
+    appUpdateRequesting.value = true;
+    try {
+      const result = await updateInstallPending();
       if (result === "cancelled") deps.showToast(tr("update.autoCancelled"));
     } catch (e) {
       deps.showToast(translateBackendMessage(deps.normalizeError(e)), "error");
@@ -746,6 +794,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       appUpdateView,
       inAppAvailable,
       canStartAppUpdate,
+      canInstallPending,
       installableVersion,
       noticeMatchesInstallable,
       // R209：是否处于「本地清单版本权威」的测试构建（正式构建恒为 false）
@@ -758,6 +807,7 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       matchesInstallable,
       refreshInstallable,
       startAutoUpdate,
+      installPendingUpdate,
       cancelAutoUpdate,
       updatingEntryId,
       handleUpdateMod,

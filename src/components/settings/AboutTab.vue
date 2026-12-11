@@ -118,9 +118,11 @@ const appUpdate = useAppUpdate();
 const {
   appUpdateView,
   canStartAppUpdate,
+  canInstallPending,
   manifestAuthority,
   refreshInstallable,
   startAutoUpdate,
+  installPendingUpdate,
   updateState,
   updateConclusion,
   githubInfo,
@@ -133,12 +135,17 @@ const updateAvailable = computed<boolean>(() => updateConclusion.value !== null)
 /** 目标版本：来自统一结论，不再区分 GitHub / 清单两套取值顺序 */
 const displayVersion = computed<string>(() => updateConclusion.value?.version ?? "");
 
-const hasUpdate = computed<boolean>(() => updateState.value.status === "available");
+const hasUpdate = computed<boolean>(
+  () => updateState.value.status === "available" || updateState.value.status === "readyToInstall",
+);
 
 /** 是否显示「应用内更新」按钮：安装类型 + 版本一致性 + 当前没有别的动作在跑，全由状态层给出 */
 const canOfferInApp = computed<boolean>(() => updateState.value.canInstall);
 
 const appStage = computed(() => appUpdateView.value?.stage ?? "idle");
+
+/** R220：已下载 + 验签通过，按钮改为「立即安装」，绝不显示成「正在安装」 */
+const appReady = computed(() => appStage.value === "readyToInstall");
 
 const appRunning = computed(
   () =>
@@ -147,12 +154,20 @@ const appRunning = computed(
     appStage.value === "installing",
 );
 
-/** 失败 / 取消后按钮变成「重试」，其余是「应用内更新」 */
-const appActionLabel = computed(() =>
-  appStage.value === "failed" || appStage.value === "cancelled"
-    ? t("update.autoRetry")
-    : t("update.autoStart"),
+/** 按钮能否点击：待安装看安装准入，其余看下载准入 */
+const appActionDisabled = computed(() =>
+  appReady.value
+    ? !canInstallPending.value || appRunning.value
+    : !canStartAppUpdate.value || appRunning.value,
 );
+
+/** 失败 / 取消后按钮变成「重试」，待安装是「立即安装」，其余是「应用内更新」 */
+const appActionLabel = computed(() => {
+  if (appReady.value) return t("update.autoInstallNow");
+  return appStage.value === "failed" || appStage.value === "cancelled"
+    ? t("update.autoRetry")
+    : t("update.autoStart");
+});
 
 const appStageText = computed<string | null>(() => {
   switch (appStage.value) {
@@ -162,6 +177,8 @@ const appStageText = computed<string | null>(() => {
       return t("update.autoDownloading");
     case "verifying":
       return t("update.autoVerifying");
+    case "readyToInstall":
+      return t("update.autoReadyTitle");
     case "installing":
       return t("update.autoInstalling");
     case "completed":
@@ -198,9 +215,28 @@ const appErrorText = computed<string | null>(() => {
   return message ? translateBackendMessage(message) : null;
 });
 
+/** R220：待安装包的版本与大小（验签已通过才可能出现） */
+const appReadyDetail = computed<string | null>(() => {
+  const pending = appUpdateView.value?.pending;
+  if (!pending) return null;
+  return t("update.autoReadyDetail", {
+    version: pending.version,
+    size: formatBytes(pending.sizeBytes),
+  });
+});
+
 /** 用户点「应用内更新」：目标版本来自统一结论，由控制器再做一次安全闸门后才真正启动 */
 async function startInApp(): Promise<void> {
   await startAutoUpdate(updateConclusion.value?.version ?? null);
+}
+
+/** R220：待安装状态下按钮变成「立即安装」，只有这里会启动安装程序 */
+async function runAppAction(): Promise<void> {
+  if (appReady.value) {
+    await installPendingUpdate();
+    return;
+  }
+  await startInApp();
 }
 
 /** 冷却倒计时：250ms 一跳，归零后自动清掉定时器 */
@@ -445,13 +481,14 @@ onBeforeUnmount(() => {
         <p v-if="appStageText" class="settings-status" :class="{ bad: appStage === 'failed' }">
           {{ appStageText }}
         </p>
+        <p v-if="appReadyDetail" class="settings-status note">{{ appReadyDetail }}</p>
         <p v-if="appProgressText" class="settings-status note">{{ appProgressText }}</p>
         <p v-if="appErrorText" class="settings-status bad">{{ appErrorText }}</p>
         <button
           type="button"
           class="settings-check"
-          :disabled="!canStartAppUpdate || appRunning"
-          @click="startInApp"
+          :disabled="appActionDisabled"
+          @click="runAppAction"
         >
           {{ appActionLabel }}
         </button>

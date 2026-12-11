@@ -25,7 +25,8 @@ vi.mock("../../../api", async (importOriginal) => {
     openExternalUrl: vi.fn(async () => undefined),
     updateCancel: vi.fn(async () => false),
     updateCheck: vi.fn(),
-    updateInstall: vi.fn(async () => "installed"),
+    updateInstall: vi.fn(async () => "downloaded"),
+    updateInstallPending: vi.fn(async () => "installed"),
     updateState: vi.fn(),
   };
 });
@@ -56,12 +57,14 @@ import {
   onUpdateState,
   updateCheck,
   updateInstall,
+  updateInstallPending,
   updateState,
 } from "../../../api";
 
 const installStatusMock = vi.mocked(installStatus);
 const updateCheckMock = vi.mocked(updateCheck);
 const updateInstallMock = vi.mocked(updateInstall);
+const updateInstallPendingMock = vi.mocked(updateInstallPending);
 const updateStateMock = vi.mocked(updateState);
 const onUpdateStateMock = vi.mocked(onUpdateState);
 const checkUpdateMock = vi.mocked(checkUpdate);
@@ -70,7 +73,7 @@ const checkUpdateMock = vi.mocked(checkUpdate);
 let pushState: ((snapshot: UpdateSnapshot) => void) | null = null;
 
 function snapshot(stage: UpdateSnapshot["stage"], version: string | null = "0.6.4"): UpdateSnapshot {
-  return { stage, receivedBytes: 0, totalBytes: null, version, message: null };
+  return { stage, receivedBytes: 0, totalBytes: null, version, message: null, pending: null };
 }
 
 function makeController(localManifestAuthority?: boolean) {
@@ -212,7 +215,7 @@ describe("应用内更新入口（R207 修复）", () => {
 
   it("下载 / 验签运行态：即使未标记 installStarted 也展示进度", async () => {
     const controller = await bootInstalled("installed");
-    pushState?.({ stage: "downloading", receivedBytes: 1024, totalBytes: 4096, version: "0.6.4", message: null });
+    pushState?.({ stage: "downloading", receivedBytes: 1024, totalBytes: 4096, version: "0.6.4", message: null, pending: null });
 
     expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
   });
@@ -446,6 +449,7 @@ describe("通知面板识别清单版本（R210）", () => {
       totalBytes: 4096,
       version: "0.6.5",
       message: null,
+      pending: null,
     });
 
     expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
@@ -462,6 +466,7 @@ describe("通知面板识别清单版本（R210）", () => {
       totalBytes: null,
       version: "0.6.5",
       message: "aoe2mm:err:update.verifyFailed",
+      pending: null,
     });
 
     expect(controller.api.appUpdateView.value?.stage).toBe("failed");
@@ -576,7 +581,7 @@ describe("统一更新状态（R212）", () => {
   it("安装中触发检查：保留进度，不被 checking 覆盖", async () => {
     const controller = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.5" });
     await controller.api.refreshInstallable();
-    pushState?.({ stage: "downloading", receivedBytes: 10, totalBytes: 100, version: "0.6.5", message: null });
+    pushState?.({ stage: "downloading", receivedBytes: 10, totalBytes: 100, version: "0.6.5", message: null, pending: null });
 
     await controller.api.refreshInstallable();
 
@@ -589,16 +594,16 @@ describe("统一更新状态（R212）", () => {
     await controller.api.refreshInstallable();
     pushState?.(snapshot("available", "0.6.5"));
 
-    let release: (v: "installed" | "cancelled") => void = () => undefined;
+    let release: (v: "downloaded" | "cancelled") => void = () => undefined;
     updateInstallMock.mockImplementationOnce(
-      () => new Promise<"installed" | "cancelled">((resolve) => {
+      () => new Promise<"downloaded" | "cancelled">((resolve) => {
         release = resolve;
       }),
     );
     const first = controller.api.startAutoUpdate("0.6.5");
     const second = controller.api.startAutoUpdate("0.6.5");
     expect(updateInstallMock).toHaveBeenCalledTimes(1);
-    release("installed");
+    release("downloaded");
     await Promise.all([first, second]);
   });
 
@@ -773,6 +778,7 @@ describe("面板展示一致性（R216）", () => {
       totalBytes: 4096,
       version: "0.6.4",
       message: null,
+      pending: null,
     });
     checkUpdateMock.mockRejectedValueOnce(new Error("403 rate limited"));
     await expect(controller.api.checkUpdateNow()).rejects.toThrow();
@@ -813,6 +819,7 @@ describe("面板展示一致性（R216）", () => {
       totalBytes: null,
       version: "0.6.4",
       message: "aoe2mm:err:update.verifyFailed",
+      pending: null,
     });
 
     expect(controller.api.updateState.value.status).toBe("installFailed");
@@ -828,6 +835,143 @@ describe("面板展示一致性（R216）", () => {
 
     expect(controller.api.appUpdateView.value?.stage).toBe("available");
     expect(controller.api.canStartAppUpdate.value).toBe(true);
+  });
+});
+
+/**
+ * R220：下载 / 验签与安装拆开，安装必须由用户点「立即安装」触发。
+ * 这些用例是「下载完成后绝不自动安装 / 退出」的自动化证据。
+ */
+describe("待安装包与手动确认（R220）", () => {
+  const PENDING_SIZE = 3_695_212;
+
+  function readySnapshot(version = "0.6.5"): UpdateSnapshot {
+    return {
+      ...snapshot("readyToInstall", version),
+      pending: {
+        version,
+        fileName: "pending-setup.exe",
+        sizeBytes: PENDING_SIZE,
+        downloadedAt: 1_700_000_000_000,
+      },
+    };
+  }
+
+  async function bootReady(version = "0.6.5") {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: version,
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot(version));
+    return controller;
+  }
+
+  it("下载 + 验签完成进入 readyToInstall，但不会调用安装命令", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available", "0.6.5"));
+
+    await controller.api.startAutoUpdate("0.6.5");
+
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+    // 关键：下载命令返回后没有任何自动安装
+    expect(updateInstallPendingMock).not.toHaveBeenCalled();
+
+    pushState?.(readySnapshot());
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.updateState.value.canInstall).toBe(true);
+    expect(updateInstallPendingMock).not.toHaveBeenCalled();
+  });
+
+  it("readyToInstall：下载入口关闭，安装入口打开", async () => {
+    const controller = await bootReady();
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.canInstallPending.value).toBe(true);
+    // 已有待安装包时不再重复下载
+    expect(controller.api.canStartAppUpdate.value).toBe(false);
+    expect(controller.api.appUpdateView.value?.stage).toBe("readyToInstall");
+
+    await controller.api.startAutoUpdate("0.6.5");
+    expect(updateInstallMock).not.toHaveBeenCalled();
+  });
+
+  it("点「立即安装」才调用 update_install_pending，且重复点击只发一次", async () => {
+    const controller = await bootReady();
+
+    let release: (v: "installed" | "cancelled") => void = () => undefined;
+    updateInstallPendingMock.mockImplementationOnce(
+      () => new Promise<"installed" | "cancelled">((resolve) => {
+        release = resolve;
+      }),
+    );
+
+    const first = controller.api.installPendingUpdate();
+    const second = controller.api.installPendingUpdate();
+    expect(updateInstallPendingMock).toHaveBeenCalledTimes(1);
+    release("installed");
+    await Promise.all([first, second]);
+  });
+
+  it("普通检查请求不会覆盖 readyToInstall", async () => {
+    const controller = await bootReady();
+    await feedGithub(controller);
+
+    expect(controller.api.updateState.value.status).toBe("readyToInstall");
+    expect(controller.api.canInstallPending.value).toBe(true);
+  });
+
+  it("待安装包版本不高于当前版本时不构成可安装", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.2",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot("0.6.2"));
+
+    expect(controller.api.updateState.value.status).not.toBe("readyToInstall");
+    expect(controller.api.canInstallPending.value).toBe(false);
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("只有 readyToInstall 阶段却没有待安装包：不展示安装入口", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("readyToInstall", "0.6.5"));
+
+    expect(controller.api.canInstallPending.value).toBe(false);
+    expect(controller.api.appUpdateView.value).toBeNull();
+  });
+
+  it("portable：即使存在待安装包也不允许安装", async () => {
+    const controller = await bootInstalled("portable", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot());
+
+    expect(controller.api.updateState.value.canInstall).toBe(false);
+    expect(controller.api.canInstallPending.value).toBe(false);
+  });
+
+  it("about 页检查更新不会自动打开浏览器", async () => {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: "0.6.5",
+    });
+    checkUpdateMock.mockResolvedValueOnce({ ...GITHUB_RELEASE });
+    await controller.api.checkUpdateNow();
+    // 控制器只负责取结论；打开外链必须由用户点「前往下载」单独触发
+    const { openExternalUrl } = await import("../../../api");
+    expect(vi.mocked(openExternalUrl)).not.toHaveBeenCalled();
   });
 });
 

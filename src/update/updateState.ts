@@ -15,7 +15,7 @@
  * 无法解析的版本既不算更新，也不算最新，更不允许降级。
  */
 import type { InstallKind } from "../types";
-import { sameReleaseVersion, type UpdateStage } from "./updateFlow";
+import { sameReleaseVersion, type PendingUpdate, type UpdateStage } from "./updateFlow";
 import { compareVersions } from "./version";
 
 /** 统一状态：检查、结论与安装三类信息合并后的单一视图 */
@@ -26,7 +26,8 @@ export type UpdateStatus =
   | "upToDate"
   | "failed"
   | "installing"
-  | "installFailed";
+  | "installFailed"
+  | "readyToInstall";
 
 /** 结论来源：正式构建来自 GitHub，测试构建来自 updater 清单 */
 export type UpdateAuthority = "github" | "manifest";
@@ -46,6 +47,7 @@ export type UpdateReason =
   | "not-installed"
   | "installing"
   | "install-failed"
+  | "ready"
   | "dismissed";
 
 /** GitHub 侧事实（`check_update` 的结论，缺失即 unknown） */
@@ -76,6 +78,8 @@ export interface InstallFacts {
   stage: UpdateStage;
   /** 用户已经启动过本次安装（失败态只在此后展示） */
   started: boolean;
+  /** 已下载并验签通过、等待用户确认的更新包（R220）；没有 / 未提供都视为 null */
+  pending?: PendingUpdate | null;
 }
 
 export interface DeriveUpdateStateInput {
@@ -174,6 +178,25 @@ export function deriveUpdateState(input: DeriveUpdateStateInput): DerivedUpdateS
     };
   }
 
+  // R220：已下载 + 验签通过 = 等待用户确认安装。
+  // 这个分支必须**压过**检查结论：普通检查请求不得把 readyToInstall 覆盖成 available/upToDate，
+  // 否则面板上的「立即安装」会在用户点「检查更新」后凭空消失。
+  const pending = readyPending(input, currentVersion, conclusion);
+  if (pending) {
+    const installed = install.kind === "installed" && install.autoUpdate === true;
+    const dismissed = pending.version === dismissedVersion;
+    return {
+      ...base,
+      status: "readyToInstall",
+      source: conclusion.source,
+      version: pending.version,
+      canInstall: installed,
+      // 关掉通知面板只影响展示：待安装包与结论都保留，「关于」页仍可安装
+      noticeVisible: !dismissed,
+      reason: dismissed ? "dismissed" : "ready",
+    };
+  }
+
   return {
     ...base,
     status: conclusion.status,
@@ -185,6 +208,29 @@ export function deriveUpdateState(input: DeriveUpdateStateInput): DerivedUpdateS
       ? "dismissed"
       : conclusion.reason,
   };
+}
+
+/**
+ * 待安装包是否构成「可以安装」的结论。
+ *
+ * 三重限制，任一不满足就不进 `readyToInstall`：
+ * 1. 待安装版本必须**高于**当前版本（等于 = 已经装好了；低于 = 陈旧记录，绝不降级）；
+ * 2. 若检查结论给出了明确版本，必须与待安装版本一致（否则包和结论对不上）；
+ * 3. 只信任结构完整的 pending（缺字段已在 `normalizeUpdateSnapshot` 归零）。
+ */
+function readyPending(
+  input: DeriveUpdateStateInput,
+  currentVersion: string,
+  conclusion: ResolvedConclusion,
+): PendingUpdate | null {
+  const pending = input.install.pending;
+  if (!pending || !pending.version) return null;
+  if (conclusion.version !== null && !sameReleaseVersion(conclusion.version, pending.version)) {
+    return null;
+  }
+  if (!currentVersion) return null;
+  const order = compareVersions(pending.version, currentVersion);
+  return order !== null && order > 0 ? pending : null;
 }
 
 interface ResolvedConclusion {

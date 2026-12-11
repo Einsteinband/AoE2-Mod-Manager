@@ -4185,6 +4185,9 @@ pub fn run() {
         // 否则前端 asset: URL 读本地 jpg 会被拒绝。
         .setup(|app| {
             images::allow_scope(app.handle());
+            // R220：恢复「已下载并验签通过、等待用户确认」的更新包。
+            // 只读记录 + 校验文件大小，绝不会在这一步启动安装程序。
+            update_flow::restore_pending(app.handle());
             // 启动时清理上次崩溃/取消遗留的 import-* 暂存目录（>1 小时）
             if let Ok(root) = mod_root(app.handle()) {
                 import::cleanup_stale_staging(&root);
@@ -4256,7 +4259,8 @@ pub fn run() {
             app_version,
             install_status,
             update_flow::update_check,
-            update_flow::update_install,
+            update_flow::update_download,
+            update_flow::update_install_pending,
             update_flow::update_cancel,
             update_flow::update_state,
             check_update,

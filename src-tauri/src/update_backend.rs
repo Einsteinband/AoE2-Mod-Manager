@@ -70,6 +70,24 @@ impl UpdateStage {
     }
 }
 
+/// 已下载并验签通过、等待用户确认安装的更新包（R220）。
+///
+/// 落盘位置：`<data_root>\update_pending\pending.json` + 同目录的安装包文件。
+/// 只保存「文件名 + 大小 + 版本」，不保存绝对路径：数据总目录可以被用户迁移，
+/// 存绝对路径会在迁移后指向不存在的旧位置。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpdate {
+    /// 待安装版本（已去 v 前缀）
+    pub version: String,
+    /// 安装包在 pending 目录内的文件名
+    pub file_name: String,
+    /// 安装包字节数（恢复时必须与磁盘实际大小一致，否则视为不可信）
+    pub size_bytes: u64,
+    /// 下载完成时间（unix 毫秒，仅用于展示 / 排查）
+    pub downloaded_at: u64,
+}
+
 /// 更新任务快照（一次性读出整份状态，前端不会读到中间态）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +101,8 @@ pub struct UpdateSnapshot {
     pub version: Option<String>,
     /// 失败原因（结构化错误字符串，前端复用同一套翻译）；正常阶段为 None
     pub message: Option<String>,
+    /// 已下载并验签通过、等待用户确认的更新包；没有待安装包时为 None
+    pub pending: Option<PendingUpdate>,
 }
 
 impl Default for UpdateSnapshot {
@@ -93,6 +113,7 @@ impl Default for UpdateSnapshot {
             total_bytes: None,
             version: None,
             message: None,
+            pending: None,
         }
     }
 }
@@ -105,9 +126,14 @@ impl UpdateSnapshot {
     }
 }
 
-/// Tauri 托管的更新任务状态（进程内单例，不落盘）
+/// Tauri 托管的更新任务状态（进程内单例）
 pub struct UpdateTaskState {
     snapshot: Mutex<UpdateSnapshot>,
+    /// 待安装包（R220）：唯一「下载已完成」的事实来源，与 stage 分开存放。
+    ///
+    /// 为什么不塞进 snapshot：普通检查会把 stage 改成 checking / available，
+    /// 若待安装包只存在于 stage 里，一次检查就会把「已下载待确认」冲掉。
+    pending: Mutex<Option<PendingUpdate>>,
     /// 取消请求：协作式，由流程在阶段边界检查
     cancel: AtomicBool,
 }
@@ -116,6 +142,7 @@ impl Default for UpdateTaskState {
     fn default() -> Self {
         Self {
             snapshot: Mutex::new(UpdateSnapshot::default()),
+            pending: Mutex::new(None),
             cancel: AtomicBool::new(false),
         }
     }
@@ -128,8 +155,25 @@ impl UpdateTaskState {
         self.snapshot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn pending_lock(&self) -> std::sync::MutexGuard<'_, Option<PendingUpdate>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 读出快照：`pending` 始终取自独立存储，避免 stage 推进时丢失待安装包
     pub fn snapshot(&self) -> UpdateSnapshot {
-        self.lock().clone()
+        let mut snapshot = self.lock().clone();
+        snapshot.pending = self.pending_lock().clone();
+        snapshot
+    }
+
+    /// 当前待安装包（存在即表示「下载 + 验签已完成」）
+    pub fn pending(&self) -> Option<PendingUpdate> {
+        self.pending_lock().clone()
+    }
+
+    /// 记录 / 清除待安装包
+    pub fn set_pending(&self, pending: Option<PendingUpdate>) {
+        *self.pending_lock() = pending;
     }
 
     /// 是否正在执行检查 / 下载 / 验签 / 安装
@@ -295,6 +339,31 @@ mod tests {
         assert_eq!(snapshot.stage, UpdateStage::Available);
         assert_eq!(snapshot.version.as_deref(), Some("0.6.3"));
         assert_eq!(snapshot.received_bytes, 0);
+    }
+
+    #[test]
+    fn pending_survives_an_ordinary_check_and_does_not_block_progress() {
+        // R220：普通检查会把 stage 改成 checking，但「已有待安装包」这一事实必须保留，
+        // 否则用户点一次「检查更新」就会丢掉刚下载好的包。
+        let state = UpdateTaskState::default();
+        state.set_pending(Some(PendingUpdate {
+            version: "0.6.5".into(),
+            file_name: "pending-setup.exe".into(),
+            size_bytes: 32,
+            downloaded_at: 1,
+        }));
+        state.enter(UpdateStage::ReadyToInstall, Some("0.6.5".into()));
+        // readyToInstall 不是「忙」：允许用户随时下单安装，也允许重新检查
+        assert!(!state.is_busy());
+
+        assert!(state.begin(UpdateStage::Checking, None));
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.stage, UpdateStage::Checking);
+        assert_eq!(snapshot.pending.map(|p| p.version), Some("0.6.5".to_string()));
+
+        // 收尾（成功 / 失败 / 取消）不清 pending：包在盘上，必须能重试
+        state.finish(UpdateStage::Failed);
+        assert!(state.pending().is_some());
     }
 
     #[test]

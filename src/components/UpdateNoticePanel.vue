@@ -58,6 +58,7 @@ const emit = defineEmits<{
   (e: "openLanzou"): void;
   (e: "close"): void;
   (e: "appUpdate"): void;
+  (e: "appInstall"): void;
   (e: "appCancel"): void;
 }>();
 
@@ -112,7 +113,7 @@ const appStage = computed(() => props.appUpdate?.stage ?? "idle");
 /** 是否展示应用内更新区域（Portable / unknown 上层不传 appUpdate，这里自然不渲染） */
 const appVisible = computed(() => props.appUpdate !== null && props.appUpdate !== undefined);
 
-/** 是否还能发起 / 重试：任务不在跑、也没停在 installing */
+/** 是否还能发起 / 重试下载：任务不在跑、也没停在 installing / 待安装 */
 const appUpdateActionable = computed(() => {
   const stage = appStage.value;
   return (
@@ -120,9 +121,14 @@ const appUpdateActionable = computed(() => {
     stage !== "checking" &&
     stage !== "downloading" &&
     stage !== "verifying" &&
-    stage !== "installing"
+    stage !== "installing" &&
+    // R220：已下载待安装时，这里不再提供「再下载一次」，交给「立即安装」
+    stage !== "readyToInstall"
   );
 });
+
+/** R220：下载 + 验签完成，等待用户确认安装 */
+const appReady = computed(() => appVisible.value && appStage.value === "readyToInstall");
 
 /** 是否可以取消（只在下载 / 验签阶段有意义：下载本身不可中断，取消仅拦下这次安装） */
 const appCancellable = computed(
@@ -145,6 +151,8 @@ const appStageText = computed<string | null>(() => {
       return t("update.autoDownloading");
     case "verifying":
       return t("update.autoVerifying");
+    case "readyToInstall":
+      return t("update.autoReadyTitle");
     case "installing":
       return t("update.autoInstalling");
     case "cancelled":
@@ -156,6 +164,16 @@ const appStageText = computed<string | null>(() => {
     default:
       return null;
   }
+});
+
+/** 待安装包说明：版本 + 实际字节数（验签已在 Rust 侧通过才可能进入该状态） */
+const appReadyDetail = computed<string | null>(() => {
+  const pending = props.appUpdate?.pending;
+  if (!appReady.value || !pending) return null;
+  return t("update.autoReadyDetail", {
+    version: pending.version,
+    size: formatBytes(pending.sizeBytes),
+  });
 });
 
 /** 百分比：总大小未知时为 null（**绝不**显示成 0%） */
@@ -293,6 +311,7 @@ const appErrorText = computed<string | null>(() => {
       <div v-if="appVisible" class="vup-app">
         <p v-if="appStageText" class="vup-app-stage">{{ appStageText }}</p>
         <p v-else class="vup-app-hint">{{ t("update.autoHint") }}</p>
+        <p v-if="appReadyDetail" class="vup-app-bytes">{{ appReadyDetail }}</p>
         <div
           v-if="appPercent !== null"
           class="vup-bar"
@@ -311,8 +330,25 @@ const appErrorText = computed<string | null>(() => {
             {{ t("update.autoCancel") }}
           </button>
         </div>
+        <!-- R220：下载完成 + 验签通过后停在「等用户确认」，绝不自动安装 / 退出 -->
+        <div v-if="appReady" class="vup-app-actions">
+          <button
+            type="button"
+            class="primary"
+            :disabled="!appUpdateReady"
+            @click="emit('appInstall')"
+          >
+            {{ t("update.autoInstallNow") }}
+          </button>
+          <button type="button" class="vup-secondary" @click="emit('later')">
+            {{ t("update.autoInstallLater") }}
+          </button>
+          <button type="button" class="vup-secondary" @click="emit('updateNow')">
+            {{ t("update.autoManual") }}
+          </button>
+        </div>
       </div>
-      <div class="vup-actions">
+      <div v-if="!appReady" class="vup-actions">
         <button type="button" class="vup-secondary" @click="emit('later')">
           {{ t("update.later") }}
         </button>

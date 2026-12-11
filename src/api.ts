@@ -105,12 +105,24 @@ export function updateCheck(): Promise<UpdateCheckOutcome> {
 }
 
 /**
- * 执行一次完整的应用内更新（检查 → 下载 → 验签 → 安装）。
- * Windows 上安装器启动后进程直接退出，因此正常情况下不会收到解析值；
- * 返回 `cancelled` 表示用户取消，抛错表示任一阶段失败。
+ * 下载并验签一次应用内更新（R220：**不安装**）。
+ *
+ * 完成后 Rust 侧停在 `readyToInstall` 并保留安装包，返回 `downloaded`；
+ * `cancelled` 表示用户取消（取消的语义是「不再进入待安装」，下载本身不可中断）。
+ * 真正的安装必须由用户点「立即安装」→ `updateInstallPending()`。
  */
-export function updateInstall(): Promise<"installed" | "cancelled"> {
-  return invoke<"installed" | "cancelled">("update_install");
+export function updateInstall(): Promise<"downloaded" | "cancelled"> {
+  return invoke<"downloaded" | "cancelled">("update_download");
+}
+
+/**
+ * 安装已下载并验签通过的更新包（R220：唯一会启动安装器的命令）。
+ *
+ * 安装包缺失 / 大小不符 / 清单版本已变 / 验签失败都会被 Rust 拒绝并清理；
+ * Windows 上安装器启动后进程直接退出，正常情况下不会收到解析值。
+ */
+export function updateInstallPending(): Promise<"installed" | "cancelled"> {
+  return invoke<"installed" | "cancelled">("update_install_pending");
 }
 
 /**

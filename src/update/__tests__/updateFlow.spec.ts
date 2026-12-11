@@ -9,6 +9,7 @@ import {
   progressPercent,
   sameReleaseVersion,
 } from "../updateFlow";
+import { compareVersions } from "../version";
 
 /**
  * R190：应用内更新状态的收敛层。
@@ -175,5 +176,21 @@ describe("清单版本是否真的更高（R210）", () => {
     expect(isNewerVersion("", "0.6.3")).toBe(false);
     expect(isNewerVersion("abc", "0.6.3")).toBe(false);
     expect(isNewerVersion("0.6.x", "0.6.3")).toBe(false);
+  });
+
+  it("R211：兼容包装与 compareVersions 结果严格一致", () => {
+    const pairs: Array<[string, string]> = [
+      ["0.6.5", "0.6.3"],
+      ["0.6.3", "0.6.5"],
+      ["0.6.5", "0.6.5"],
+      ["1.10.0", "1.9.9"],
+      ["1.2", "1.2.0"],
+      ["0.6.5-beta.1", "0.6.5"],
+      ["0.6.5+local", "0.6.5"],
+      ["bad", "0.6.3"],
+    ];
+    for (const [a, b] of pairs) {
+      expect(isNewerVersion(a, b)).toBe(compareVersions(a, b) === 1);
+    }
   });
 });

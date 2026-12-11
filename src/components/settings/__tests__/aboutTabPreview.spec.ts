@@ -121,20 +121,27 @@ describe("设置页验收入口", () => {
     expect(openExternalUrl).toHaveBeenCalledWith(LANZOU_URL);
   });
 
-  it("获取失败时显示失败兜底，不渲染示例更新日志，也不打开外链", async () => {
-    vi.mocked(checkUpdate).mockRejectedValue(new Error("network down"));
+  it("首次检查就失败时显示失败兜底，不渲染示例更新日志，也不打开外链", async () => {
+    // R216：验收入口改为复用统一 GitHub 事实。前面用例已经写入过成功结论，
+    // 这里重置模块、拿一份全新的控制器，才等价于"会话内第一次检查就失败"。
+    vi.resetModules();
+    const freshApi = await import("../../../api");
+    vi.mocked(freshApi.checkUpdate).mockRejectedValue(new Error("network down"));
+    vi.mocked(freshApi.openExternalUrl).mockReset();
 
-    const wrapper = mount(AboutTab);
+    const { default: FreshAboutTab } = await import("../AboutTab.vue");
+    const wrapper = mount(FreshAboutTab);
     await flushPromises();
     await previewButton(wrapper).trigger("click");
     await flushPromises();
 
+    expect(freshApi.checkUpdate).toHaveBeenCalledTimes(1);
     const panel = panelEl();
     expect(panel.querySelector(".vup-unavailable-title")!.textContent).toContain(
       "update.inspectLoadError",
     );
     expect(panel.querySelector(".release-notes")).toBeNull();
-    expect(openExternalUrl).not.toHaveBeenCalled();
+    expect(freshApi.openExternalUrl).not.toHaveBeenCalled();
   });
 
   it("点击 × 关闭验收入口面板；不触发更新检查以外的下载 / 安装链路", async () => {

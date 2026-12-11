@@ -65,6 +65,8 @@ type AppState = {
   canStart?: boolean;
   /** R209：本次构建是否为「本地清单版本权威」的测试构建 */
   manifestAuthority?: boolean;
+  /** R216：控制器里已经存在的 GitHub 事实（模拟"本次会话已检查过"） */
+  github?: Record<string, unknown> | null;
 };
 
 async function mountAbout(state: AppState) {
@@ -95,7 +97,7 @@ async function mountAbout(state: AppState) {
     );
     const authority = state.manifestAuthority === true;
     /** 与真实控制器一致：GitHub 事实由 checkUpdateNow 写入，结论由状态层派生 */
-    const githubInfo = ref<null | Record<string, unknown>>(null);
+    const githubInfo = ref<null | Record<string, unknown>>(state.github ?? null);
     const updateState = computed(() => {
       const githubHasUpdate = githubInfo.value?.hasUpdate === true;
       const manifestHas = authority && installableVersion.value !== null;
@@ -332,5 +334,52 @@ describe("测试构建：设置页清单权威入口（R209）", () => {
     await flushPromises();
 
     expect(findByText(wrapper, "update.autoStart")).toBeNull();
+  });
+});
+
+/**
+ * R216：验收入口必须与统一检查流程同源
+ *
+ * 旧实现直接调原始 `checkUpdate()`，既不受 `githubSeq` 保护，也不写 `githubFacts`，
+ * 可能出现"预览里的版本和统一结论不是一个版本"的第二套结论。
+ */
+describe("验收入口检查路径（R216）", () => {
+  it("已有 GitHub 事实时复用，不再发起检查", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: "0.6.4",
+      github: { ...RELEASE },
+    });
+    await findByText(wrapper, "settings.previewUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMocks.checkUpdate).not.toHaveBeenCalled();
+    const panel = document.body.querySelector(".version-update-panel");
+    expect(panel?.textContent ?? "").toContain("0.6.4");
+  });
+
+  it("没有事实时走统一检查（checkUpdateNow），预览版本与检查结果一致", async () => {
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.previewUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMocks.checkUpdate).toHaveBeenCalledTimes(1);
+    const panel = document.body.querySelector(".version-update-panel");
+    expect(panel?.textContent ?? "").toContain("0.6.4");
+    expect(panel!.querySelector(".vup-unavailable")).toBeNull();
+  });
+
+  it("检查失败时预览显示失败块，不生成成功结论", async () => {
+    apiMocks.checkUpdate.mockRejectedValueOnce(new Error("403 rate limited"));
+    const { wrapper } = await mountAbout({ kind: "installed", installable: "0.6.4" });
+    await findByText(wrapper, "settings.previewUpdate")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMocks.checkUpdate).toHaveBeenCalledTimes(1);
+    const panel = document.body.querySelector(".version-update-panel");
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent ?? "").toContain("update.inspectLoadError");
+    // 失败不写成功结论：设置页不会因此出现"发现新版本"区块
+    expect(wrapper.find(".settings-update-note").exists()).toBe(false);
   });
 });

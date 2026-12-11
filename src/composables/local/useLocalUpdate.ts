@@ -336,9 +336,12 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
    * 面板按钮触发 —— 面板按钮又以本快照非空为前提，形成死锁，首次永远看不到入口。
    * R214：可安装入口只在统一状态允许安装时暴露（`updateState.canInstall`），
    * 不再凭「旧通知 + 清单版本一致」单独放行。
-   * - Portable / unknown：`canInstall=false`，仍为 null（手动入口不变）；
-   * - 探测失败 / 检查失败：状态不可安装，仍为 null（不刷错误、留着手动入口）；
-   * - 已在下载 / 验签 / 安装：照常展示进度（用户已经启动了这次安装）。
+   * R216：区分「安装真的在跑」与「旧的安装标记」——
+   * - 下载 / 验签 / 安装中：无条件展示真实进度，与当前是否还可安装无关
+   *   （结论在这一刻失效也不能把正在进行的安装藏起来）；
+   * - 非运行阶段（available / failed / cancelled / idle）且带旧的 `installStarted`：
+   *   只有统一状态仍允许安装时才展示（保留失败重试），否则视为过期入口直接不渲染；
+   * - Portable / unknown 或检查失败：`canInstall=false`，仍为 null（手动入口不变）。
    */
   const appUpdateView = computed<UpdateSnapshot | null>(() => {
     const snapshot = updateSnapshot.value;
@@ -346,8 +349,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       snapshot.stage === "downloading" ||
       snapshot.stage === "verifying" ||
       snapshot.stage === "installing";
-    if (running || installStarted.value) return snapshot;
-    if (snapshot.stage === "available" && updateState.value.canInstall) {
+    if (running) return snapshot;
+    const canInstall = updateState.value.canInstall;
+    if (canInstall && (installStarted.value || snapshot.stage === "available")) {
       return snapshot;
     }
     return null;

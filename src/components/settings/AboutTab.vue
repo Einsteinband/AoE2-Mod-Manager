@@ -13,7 +13,6 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   appVersion,
-  checkUpdate,
   diagnosticsInfo,
   openExternalUrl,
   openLogsDir,
@@ -43,14 +42,19 @@ const inspectBusy = ref(false);
 const inspectError = ref(false);
 const inspectData = ref<UpdateInfo | null>(null);
 
-/** 点击验收入口：拉取真实 GitHub Release 信息（复用既有 checkUpdate 只读命令），再用同一通知面板展示 */
+/**
+ * 点击验收入口：展示真实 GitHub Release 信息，再用同一通知面板预览。
+ *
+ * R216：不再直接调用原始 `checkUpdate()`。预览数据必须与统一结论同源：
+ * 已有 `githubInfo` 就复用，没有就走 `checkUpdateNow()`（同一个序号保护、同一份 facts），
+ * 避免验收预览拿到一份既不受序号保护、也不写进统一状态的"第二套结论"。
+ */
 async function openInspectPanel(): Promise<void> {
   inspectBusy.value = true;
   inspectError.value = false;
   inspectData.value = null;
   try {
-    // 已经检查过就直接复用统一状态里的 GitHub 事实，避免重复请求
-    const info = githubInfo.value ?? (await checkUpdate());
+    const info = githubInfo.value ?? (await checkUpdateNow());
     inspectData.value = info;
   } catch {
     inspectError.value = true;

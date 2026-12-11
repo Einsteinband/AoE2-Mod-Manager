@@ -752,3 +752,82 @@ describe("统一安装准入（R214）", () => {
   });
 });
 
+/**
+ * R216：面板展示与安装状态分离
+ *
+ * R215 发现：`installStarted` 一旦为真就无条件暴露快照，导致统一结论已失效时面板仍显示
+ * 应用内更新区（按钮被禁用），而设置页整块隐藏。这里锁住三条边界：
+ * 真实安装进度必须继续显示；只剩旧标记的过期入口必须消失；安装失败仍保留重试。
+ */
+describe("面板展示一致性（R216）", () => {
+  it("安装运行中即使后台结论失效，也继续显示真实进度", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+    await controller.api.startAutoUpdate("0.6.4");
+
+    pushState?.({
+      stage: "downloading",
+      receivedBytes: 1024,
+      totalBytes: 4096,
+      version: "0.6.4",
+      message: null,
+    });
+    checkUpdateMock.mockRejectedValueOnce(new Error("403 rate limited"));
+    await expect(controller.api.checkUpdateNow()).rejects.toThrow();
+
+    expect(controller.api.updateState.value.status).toBe("installing");
+    expect(controller.api.updateState.value.canInstall).toBe(false);
+    // 结论失效不能把正在下载的进度藏起来
+    expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
+  });
+
+  it("只剩旧 installStarted 标记且结论不可安装时，不展示过期入口", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+    await controller.api.startAutoUpdate("0.6.4");
+    // 安装没有真正进入运行阶段，前端标记仍在
+    pushState?.(snapshot("available"));
+
+    checkUpdateMock.mockRejectedValueOnce(new Error("403 rate limited"));
+    await expect(controller.api.checkUpdateNow()).rejects.toThrow();
+
+    expect(controller.api.updateState.value.canInstall).toBe(false);
+    expect(controller.api.appUpdateView.value).toBeNull();
+    await controller.api.startAutoUpdate("0.6.4");
+    expect(updateInstallMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("安装失败但结论仍可安装时，保留失败态与重试入口", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+    await controller.api.startAutoUpdate("0.6.4");
+    pushState?.({
+      stage: "failed",
+      receivedBytes: 0,
+      totalBytes: null,
+      version: "0.6.4",
+      message: "aoe2mm:err:update.verifyFailed",
+    });
+
+    expect(controller.api.updateState.value.status).toBe("installFailed");
+    expect(controller.api.appUpdateView.value?.stage).toBe("failed");
+    expect(controller.api.canStartAppUpdate.value).toBe(true);
+  });
+
+  it("available + 可安装时面板行为不变", async () => {
+    const controller = await bootInstalled("installed");
+    await feedGithub(controller);
+    await controller.api.refreshInstallable();
+    pushState?.(snapshot("available"));
+
+    expect(controller.api.appUpdateView.value?.stage).toBe("available");
+    expect(controller.api.canStartAppUpdate.value).toBe(true);
+  });
+});
+

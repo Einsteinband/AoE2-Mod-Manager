@@ -50,6 +50,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# R200：远端资产命名（含空格 -> 点号的历史映射）只在 scripts\publish-assets.ps1 里定义，
+# 这里 dot-source 复用，避免清单 URL 与实际上传资产名再次漂移。
+. (Join-Path $PSScriptRoot "publish-assets.ps1")
+
 function Write-Step {
   param([string]$Text)
   Write-Host "==> $Text" -ForegroundColor Cyan
@@ -213,17 +217,20 @@ function Assert-SignatureBinding {
 function Get-EffectivePaths {
   param([string]$RootDir, [string]$Ver, [string]$Nsis, [string]$Sig, [string]$Out, [string]$Notes, [string]$TagOverride)
 
-  $assetName = "AoE2 Mod Manager_${Ver}_x64-setup.exe"
+  # 远端资产名（GitHub 上传后的实际名字）：AoE2.Mod.Manager_<ver>_x64-setup.exe
+  $assetName = Get-RemoteNsisAssetName -Version $Ver
+  $sigName = Get-RemoteNsisSigAssetName -Version $Ver
   if ([string]::IsNullOrWhiteSpace($Nsis)) {
-    $Nsis = Join-Path $RootDir ("src-tauri\target\release\bundle\nsis\" + $assetName)
+    $Nsis = Join-Path $RootDir ("src-tauri\target\release\bundle\nsis\release-assets\" + $assetName)
   }
-  if ([string]::IsNullOrWhiteSpace($Sig)) { $Sig = "$Nsis.sig" }
+  if ([string]::IsNullOrWhiteSpace($Sig)) { $Sig = Join-Path $RootDir ("src-tauri\target\release\bundle\nsis\release-assets\" + $sigName) }
   if ([string]::IsNullOrWhiteSpace($Out)) { $Out = Join-Path $RootDir "latest.json" }
   if ([string]::IsNullOrWhiteSpace($Notes)) { $Notes = Join-Path $RootDir "RELEASE_NOTES.md" }
   if ([string]::IsNullOrWhiteSpace($TagOverride)) { $TagOverride = "v$Ver" }
 
   return [pscustomobject]@{
     AssetName = $assetName
+    SigName   = $sigName
     Nsis      = $Nsis
     Sig       = $Sig
     Out       = $Out
@@ -234,9 +241,12 @@ function Get-EffectivePaths {
 
 function Build-ExpectedUrl {
   param([string]$RepoSlug, [string]$TagName, [string]$AssetName)
-  if ($RepoSlug -notmatch '^[^/]+/[^/]+$') { Fail "E_REPO" "仓库标识必须是 owner/repo：$RepoSlug" }
-  $escaped = [Uri]::EscapeDataString($AssetName)
-  return "https://github.com/$RepoSlug/releases/download/$TagName/$escaped"
+  # URL 必须与 GitHub 上真实存在的资产名逐字符对应（命名规则见 publish-assets.ps1）
+  try {
+    return (Build-RemoteAssetUrl -Repo $RepoSlug -Tag $TagName -AssetName $AssetName)
+  } catch {
+    Fail "E_REPO" $_.Exception.Message
+  }
 }
 
 function Get-NotesText {
@@ -361,6 +371,10 @@ $expectedUrl = Build-ExpectedUrl -RepoSlug $Repo -TagName $paths.Tag -AssetName 
 $actualName = Split-Path -Leaf $paths.Nsis
 if ($actualName -ne $paths.AssetName) {
   Fail "E_EXE_NAME" "NSIS 安装包名与版本不匹配：期望 $($paths.AssetName)，实际 $actualName"
+}
+$actualSigName = Split-Path -Leaf $paths.Sig
+if ($actualSigName -ne $paths.SigName) {
+  Fail "E_SIG_NAME" "签名文件名与版本不匹配：期望 $($paths.SigName)，实际 $actualSigName"
 }
 
 Assert-File -Path $paths.Nsis -Code "E_EXE_MISSING" -What "NSIS 安装包"

@@ -18,6 +18,7 @@ $publishPath = Join-Path $root "publish.ps1"
 $gitignorePath = Join-Path $root ".gitignore"
 $guardPath = Join-Path $root "scripts\publish-guard.ps1"
 $gitPath = Join-Path $root "scripts\publish-git.ps1"
+$assetsPath = Join-Path $root "scripts\publish-assets.ps1"
 
 $passed = 0
 $failed = 0
@@ -36,7 +37,7 @@ function Check {
 
 Write-Host "== R194 publish.ps1 结构性测试 =="
 
-foreach ($f in @($publishPath, $guardPath, $gitPath)) {
+foreach ($f in @($publishPath, $guardPath, $gitPath, $assetsPath)) {
   if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
     Write-Host "缺少 $f，测试中止。" -ForegroundColor Red
     exit 2
@@ -187,7 +188,9 @@ Check "推送失败可重跑" ($text -match '重跑会识别已有提交|重跑�
 Check "构建失败说明不重复创建 Release Commit" ($text -match '不会重复创建 Release Commit')
 Check "资产清单包含 4 类" (($text -match 'What = "NSIS 安装包"') -and ($text -match 'What = "更新签名"') -and `
   ($text -match 'Name = "latest.json"') -and ($text -match 'What = "Portable ZIP"'))
-Check ".sig 由 NSIS 路径派生" ($text -match '\$sigPath = "\$nsisPath\.sig"')
+Check ".sig 与 NSIS 同目录且由命名函数派生（R200）" `
+  (($text -match '\$sigPath = Join-Path \$releaseAssetDir \$sigAssetName') -and `
+   ($text -match '\$sigAssetName = Get-RemoteNsisSigAssetName -Version \$version'))
 Check "产物存在性在 Tag 之前校验" ($text -match '发布产物缺失')
 
 # ===== 7. DryRun 零副作用与按计划输出 =====
@@ -273,6 +276,22 @@ Check "暂存封装拒绝空清单" ($gitHelper -match '暂存路径清单为空
 Check "封装提供 Get-GitCurrentBranch" ($gitHelper -match 'function Get-GitCurrentBranch')
 Check "封装提供 Sync-RemoteMain" ($gitHelper -match 'function Sync-RemoteMain')
 Check "封装提供 Get-GitCommitsAhead" ($gitHelper -match 'function Get-GitCommitsAhead')
+
+# ===== 10. 远端资产命名（R200 P0-1）=====
+Write-Host ""
+Write-Host "[10] 远端资产命名"
+
+$assetsText = [IO.File]::ReadAllText($assetsPath, [Text.UTF8Encoding]::new($false))
+$manifestText = [IO.File]::ReadAllText((Join-Path $root "scripts\update-manifest.ps1"), [Text.UTF8Encoding]::new($false))
+Check "publish.ps1 dot-source publish-assets.ps1" ($text -match '\. \(Join-Path \$root "scripts\\publish-assets\.ps1"\)')
+Check "update-manifest.ps1 dot-source publish-assets.ps1" ($manifestText -match 'Join-Path \$PSScriptRoot "publish-assets\.ps1"')
+Check "publish-assets.ps1 提供 Get-RemoteNsisAssetName" ($assetsText -match 'function Get-RemoteNsisAssetName')
+Check "publish.ps1 的远端资产名来自命名函数" `
+  (($text -match '\$nsisAssetName = Get-RemoteNsisAssetName -Version \$version') -and `
+   ($text -match '\$sigAssetName = Get-RemoteNsisSigAssetName -Version \$version'))
+Check "publish.ps1 保留本地带空格构建名作为中间产物" ($text -match '\$localNsisName = "\$product" \+ "_')
+Check "publish.ps1 按远端名生成上传用副本" (($text -match 'New-ReleaseAssetCopy') -and ($text -match 'Test-ReleaseAssetPair'))
+Check "publish.ps1 不再用 productName 直接拼远端资产名" (-not ($text -match '\$nsisAssetName\s*=\s*"\$product"'))
 
 Write-Host ""
 if ($failed -eq 0) {

@@ -58,7 +58,7 @@ Write-File $tmp "publish.ps1" "# local publish stub"
 Write-File $tmp "src/app.ts" "export const v = 1;"
 
 New-Item -ItemType Directory -Path (Join-Path $tmp "scripts") -Force | Out-Null
-foreach ($f in @("publish-guard.ps1", "publish-git.ps1", "update-manifest.ps1")) {
+foreach ($f in @("publish-guard.ps1", "publish-git.ps1", "publish-assets.ps1", "update-manifest.ps1")) {
   Copy-Item -LiteralPath (Join-Path $repo "scripts\$f") -Destination (Join-Path $tmp "scripts\$f") -Force
 }
 Copy-Item -LiteralPath (Join-Path $repo "publish.ps1") -Destination (Join-Path $tmp "publish.ps1") -Force

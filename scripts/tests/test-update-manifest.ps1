@@ -4,7 +4,7 @@
 
   做法：为每个用例在临时目录造一套「假项目」：
     package.json / src-tauri/tauri.conf.json / src-tauri/Cargo.toml
-    src-tauri/target/release/bundle/nsis/AoE2 Mod Manager_<ver>_x64-setup.exe + .sig
+    src-tauri/target/release/bundle/nsis/AoE2.Mod.Manager_<ver>_x64-setup.exe + .sig
   公钥与 .sig 都是**合成的**（算法标识 + 同一个 keyId + 全零签名），只验证结构、绑定与版本判定，
   不验证密码学真实性（那是应用内 R190 verifier 的职责）。
 
@@ -119,7 +119,7 @@ function New-Fixture {
   if ($NotesText) { Write-Utf8 -Path (Join-Path $dir "RELEASE_NOTES.md") -Text $NotesText }
 
   $exeVersion = if ($ExeVersionOverride) { $ExeVersionOverride } else { $Version }
-  $assetName = "AoE2 Mod Manager_${exeVersion}_x64-setup.exe"
+  $assetName = "AoE2.Mod.Manager_${exeVersion}_x64-setup.exe"
   $nsisDir = Join-Path $dir "src-tauri\target\release\bundle\nsis"
   $exePath = Join-Path $nsisDir $assetName
   $sigPath = "$exePath.sig"

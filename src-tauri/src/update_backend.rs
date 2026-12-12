@@ -137,6 +137,12 @@ pub struct UpdateTaskState {
     /// 为什么不塞进 snapshot：普通检查会把 stage 改成 checking / available，
     /// 若待安装包只存在于 stage 里，一次检查就会把「已下载待确认」冲掉。
     pending: Mutex<Option<PendingUpdate>>,
+    /// 下载时那份清单的原始 JSON（`Update::raw_json`）。
+    ///
+    /// R227：安装不再重新请求 `latest.json`，而是用这份副本 `Updater::restore_update()`
+    /// 离线还原 `Update`（版本、下载地址、签名都来自下载时的那一版清单），
+    /// 再对磁盘字节重新验签。它只活在本次运行，进程退出即消失。
+    pending_manifest: Mutex<Option<serde_json::Value>>,
     /// 取消请求：协作式，由流程在阶段边界检查
     cancel: AtomicBool,
 }
@@ -146,6 +152,7 @@ impl Default for UpdateTaskState {
         Self {
             snapshot: Mutex::new(UpdateSnapshot::default()),
             pending: Mutex::new(None),
+            pending_manifest: Mutex::new(None),
             cancel: AtomicBool::new(false),
         }
     }
@@ -162,6 +169,10 @@ impl UpdateTaskState {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn manifest_lock(&self) -> std::sync::MutexGuard<'_, Option<serde_json::Value>> {
+        self.pending_manifest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 读出快照：`pending` 始终取自独立存储，避免 stage 推进时丢失「刚下载完」的事实
     pub fn snapshot(&self) -> UpdateSnapshot {
         let mut snapshot = self.lock().clone();
@@ -174,9 +185,22 @@ impl UpdateTaskState {
         self.pending_lock().clone()
     }
 
-    /// 记录 / 清除待安装包
+    /// 记录 / 清除待安装包（清除时同时丢弃它的清单副本，避免和下一次下载串味）
     pub fn set_pending(&self, pending: Option<PendingUpdate>) {
+        if pending.is_none() {
+            *self.manifest_lock() = None;
+        }
         *self.pending_lock() = pending;
+    }
+
+    /// 记录下载时那份清单的原始 JSON（与 `set_pending` 成对写入）
+    pub fn set_pending_manifest(&self, raw: Option<serde_json::Value>) {
+        *self.manifest_lock() = raw;
+    }
+
+    /// 待安装包对应的清单副本；安装时用它离线还原 `Update`，不再请求清单
+    pub fn pending_manifest(&self) -> Option<serde_json::Value> {
+        self.manifest_lock().clone()
     }
 
     /// 是否正在执行检查 / 下载 / 验签 / 安装
@@ -368,6 +392,37 @@ mod tests {
         // 收尾（成功 / 失败 / 取消）不清 pending：包在盘上，必须能重试
         state.finish(UpdateStage::Failed);
         assert!(state.pending().is_some());
+    }
+
+    /// R227：清单副本跟着待安装包一起生灭，且**不进入快照**（前端拿不到签名原文）。
+    #[test]
+    fn cached_manifest_lives_and_dies_with_the_pending_package() {
+        let state = UpdateTaskState::default();
+        state.set_pending(Some(PendingUpdate {
+            version: "0.6.5".into(),
+            file_name: "aoe2mm-update-0.6.5-setup.exe".into(),
+            path: "C:\\data\\update_pending\\aoe2mm-update-0.6.5-setup.exe".into(),
+            size_bytes: 32,
+            downloaded_at: 1,
+        }));
+        state.set_pending_manifest(Some(
+            serde_json::json!({ "marker": "RAW_MANIFEST_SHOULD_NOT_APPEAR" }),
+        ));
+        assert!(state.pending_manifest().is_some());
+
+        // 快照序列化结果里不得出现清单原文（只有前端需要的字段）
+        let json = serde_json::to_string(&state.snapshot()).unwrap();
+        assert!(!json.contains("RAW_MANIFEST_SHOULD_NOT_APPEAR"));
+        assert!(!json.contains("marker"));
+
+        // 普通检查不清清单副本（安装仍要能离线还原）
+        assert!(state.begin(UpdateStage::Checking, None));
+        state.finish(UpdateStage::Idle);
+        assert!(state.pending_manifest().is_some());
+
+        // 清掉待安装包时副本一起丢弃，避免下一次下载串味
+        state.set_pending(None);
+        assert!(state.pending_manifest().is_none());
     }
 
     #[test]

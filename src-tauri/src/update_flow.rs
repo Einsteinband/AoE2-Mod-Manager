@@ -10,7 +10,7 @@
 //! `Update::install()` 在 Windows 上启动 NSIS 后会 `std::process::exit(0)`。只要下载和安装在同一条
 //! 命令里，用户就永远看不到下载过程，也永远没有机会说「先不装」。因此：
 //! - `update_download`：检查 → 下载 → 验签 → 落盘 → `readyToInstall`，**绝不调用 install()**；
-//! - `update_install_pending`：重新核对「包在盘上 + 大小一致 + 清单同版本 + 签名仍然有效」后才安装；
+//! - `update_install_pending`：重新核对「包在盘上 + 大小一致 + 清单副本可还原同版本 + 签名仍然有效」后才安装；
 //! - `update_reveal_pending`：用资源管理器定位已下载的安装包（R225，只展示不安装）；
 //! - 安装包写在数据目录 `update_pending/`，运行时只在内存里记住本次下载的那一个。
 //!
@@ -22,14 +22,24 @@
 //! - **不再**写 `pending.json`：只剩内存里的「本次运行刚下载完的那一个包」；
 //! - **绝不删除**已下载的安装包（包括旧版本遗留的 `pending-setup.exe`）：安装包是用户资产，
 //!   清理只能由用户自己做；
-//! - 安装仍走 `update_install_pending`：重新核对文件、大小、清单版本并对磁盘字节再验签。
+//! - 安装仍走 `update_install_pending`：重新核对文件、大小、清单副本版本并对磁盘字节再验签。
+//!
+//! ## R227：安装不再依赖在线清单
+//! R226 测试包的实机验收暴露了问题：包已下载并验签通过，但只要 `latest.json` 不可达，
+//! 「立即安装」就会在验签之前失败，还报成「更新清单暂时不可用」。根因是安装前用
+//! `updater.check()` 重新拉清单。现在：
+//! - 下载成功时把那份清单的原始 JSON（`Update::raw_json`）记进 `UpdateTaskState`；
+//! - 安装时用 `Updater::restore_update()` 离线还原 `Update`：版本与签名都来自下载时的清单副本，
+//!   且 `restore_update` 强制要求签名绑定版本号（比在线路径更严），再对磁盘字节验签；
+//! - 全程不发网络请求：服务停掉或断网都不影响安装；清单副本缺失/不可用时给出
+//!   `update.pendingMetadataInvalid`，不再误报成网络错误。
 //!
 //! ## 为什么不在全局状态里保存 `Update`
 //! `Update` 不是普通数据：它持有 `reqwest::ClientBuilder` 闭包、`HeaderMap`、代理与超时配置，
 //! 是插件为「一次检查-下载-安装」准备的临时对象。把它塞进 Tauri 的全局托管状态意味着
 //! 假设它 `Clone`/`Send`/长期有效，而这些都不是插件承诺的语义。因此本模块的做法是：
-//! **每条命令内部现取 `Update`，用完即丢**；跨命令只保存阶段、字节数、版本号这类纯数据。
-//! 代价是安装前会多查一次清单（一个小 JSON），换来的是没有跨命令生命周期与线程安全的猜谜。
+//! **每条命令内部现取 `Update`，用完即丢**；跨命令只保存阶段、字节数、版本号这类纯数据，
+//! 以及 R227 新增的清单原始 JSON（纯 `serde_json::Value`，不含任何网络对象）。
 //!
 //! ## 取消的诚实边界
 //! 插件的 `download` 没有中断钩子（`on_chunk` 返回 `()`，只能观察不能打断），所以：
@@ -201,6 +211,20 @@ pub fn map_install_error(error: &UpdaterError) -> String {
         return user_err("update.signatureInvalid", json!({ "error": error.to_string() }));
     }
     user_err("update.installFailed", json!({ "error": error.to_string() }))
+}
+
+/// 离线还原清单副本时的错误（R227）：清单片段本身不可用，跟网络无关。
+///
+/// 这些错误以前会被 `map_check_error` 归成「更新清单暂时不可用」，把本地元数据问题
+/// 说成网络/服务器问题，误导用户反复重试。
+pub fn map_restore_error(error: &UpdaterError) -> String {
+    if is_signature_error(error) {
+        return user_err("update.signatureInvalid", json!({ "error": error.to_string() }));
+    }
+    user_err(
+        "update.pendingMetadataInvalid",
+        json!({ "error": error.to_string() }),
+    )
 }
 
 /// 检查是否存在可安装的新版本（只查清单，不下载）。
@@ -440,12 +464,16 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
     }
 
     // ⑦ 验签通过：落盘，并把真实保存路径交给界面；这里绝不调用 install()
+    //     同时留下这份清单的副本，供「立即安装」离线还原 Update（R227：安装不再联网）
+    let raw_manifest = update.raw_json.clone();
     let pending = match save_package(&app, &bytes, &version) {
         Ok(pending) => pending,
         Err(code) => return Err(fail(&app, code)),
     };
     let saved_path = pending.path.clone();
     app.state::<UpdateTaskState>().set_pending(Some(pending));
+    app.state::<UpdateTaskState>()
+        .set_pending_manifest(Some(raw_manifest));
     app.state::<UpdateTaskState>()
         .enter(UpdateStage::ReadyToInstall, Some(version));
     emit_state(&app);
@@ -460,8 +488,10 @@ pub async fn update_download(app: AppHandle) -> Result<UpdateDownloadOutcome, St
 
 /// 安装已下载并验签通过的更新包（R220：唯一会启动安装器的命令）。
 ///
-/// 前置条件全部重新核对一遍：待安装记录存在、文件存在且大小一致、清单仍给出同一版本、
-/// 签名对**磁盘上的字节**仍然成立。任何一项不成立都拒绝安装并清掉不可信的待安装包。
+/// 前置条件全部在本地重新核对：待安装记录存在、文件存在且大小一致、下载时保存的清单副本
+/// 能还原同一个版本、签名对**磁盘上的字节**仍然成立。
+/// R227：安装**不请求 `latest.json`**——已下载并验签通过的包必须能在离线/服务不可用时安装。
+/// 任何一项不成立都拒绝安装并清掉不可信的待安装包。
 #[tauri::command]
 pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, String> {
     // ① 安装类型闸门：即使前端按钮被伪造也无法跨越
@@ -498,31 +528,45 @@ pub async fn update_install_pending(app: AppHandle) -> Result<UpdateRunOutcome, 
         return Err(fail(&app, user_err("update.pendingCorrupted", json!({}))));
     }
 
-    // ⑤ 重新确认清单：版本仍是同一个，且签名对磁盘字节成立
+    // ⑤ 离线还原 Update：用下载时保存的清单副本，**不请求 latest.json**（R227）
+    //
+    //     以前这里用 `updater.check()` 重新拉清单核对版本，导致「安装包已经下载并验签通过、
+    //     但更新服务不可达」时无法安装，还把它误报成「更新清单暂时不可用」。
+    //     `restore_update` 从清单副本还原同一个 Update（含签名），并且强制要求
+    //     签名里绑定版本号，等价于更严格的验签前提；整个过程不联网。
+    let Some(raw_manifest) = app.state::<UpdateTaskState>().pending_manifest() else {
+        forget_pending(&app);
+        return Err(fail(&app, user_err("update.pendingMetadataInvalid", json!({}))));
+    };
     let updater = match build_updater(&app) {
         Ok(updater) => updater,
         Err(code) => return Err(fail(&app, code)),
     };
-    let update = match updater.check().await {
-        Ok(Some(update)) => update,
+    let update = match updater.restore_update(raw_manifest) {
+        // 还原出来的版本已不比当前版本新：这份包已经过期（例如应用已被更新过）
         Ok(None) => {
             forget_pending(&app);
-            return Err(fail(&app, user_err("update.notAvailable", json!({}))));
+            return Err(fail(&app, user_err("update.pendingStale", json!({}))));
         }
-        Err(e) => return Err(fail(&app, map_check_error(&e))),
+        Ok(Some(update)) => update,
+        Err(e) => {
+            forget_pending(&app);
+            return Err(fail(&app, map_restore_error(&e)));
+        }
     };
     if !same_version(&update.version, &pending.version) {
-        // 清单已经指向另一个版本：这份包不再是「最新版」，拒绝安装（文件保留，用户可自行处理）
+        // 记录与清单副本不是同一版本：宁可拒绝，也不安装来源不清的包
         forget_pending(&app);
         return Err(fail(&app, user_err("update.pendingStale", json!({}))));
     }
+    // ⑥ 对**磁盘上的字节**重新验签，签名不匹配绝不放行
     if let Err(e) = update.verify(&bytes) {
         // 文件被替换 / 签名不匹配：绝不放行；文件仍保留在磁盘上，不替用户删除
         forget_pending(&app);
         return Err(fail(&app, map_download_error(&e)));
     }
 
-    // ⑥ 安装：插件负责启动 NSIS 安装器并在成功后退出进程
+    // ⑦ 安装：插件负责启动 NSIS 安装器并在成功后退出进程
     app.state::<UpdateTaskState>()
         .enter(UpdateStage::Installing, Some(pending.version.clone()));
     emit_state(&app);
@@ -648,6 +692,48 @@ mod tests {
             std::path::PathBuf::from(r"C:\App")
         ))
         .starts_with("aoe2mm:err:update.installFailed"));
+    }
+
+    /// R227：清单副本有问题时必须报「本地元数据不可用」，绝不能再说成「清单暂时不可用」。
+    #[test]
+    fn restore_error_is_reported_as_local_metadata_problem() {
+        let e: UpdaterError = UpdaterError::Serialization(
+            serde_json::from_str::<serde_json::Value>("{oops").unwrap_err(),
+        );
+        let mapped = map_restore_error(&e);
+        assert!(mapped.starts_with("aoe2mm:err:update.pendingMetadataInvalid"));
+        assert!(!mapped.contains("manifestUnavailable"));
+    }
+
+    /// R227 回归：安装命令不得再请求在线清单。
+    ///
+    /// 这条约束无法用行为测试覆盖（要真实 `AppHandle` + 安装器），因此在源码层守住：
+    /// `update_install_pending` 的函数体里不允许出现 `updater.check()`，必须用
+    /// `restore_update` 离线还原。有人把「安装前重新拉清单」改回来时这里立刻失败。
+    #[test]
+    fn install_command_must_not_request_the_manifest() {
+        let source = include_str!("update_flow.rs");
+        let start = source
+            .find("pub async fn update_install_pending")
+            .expect("update_install_pending 必须存在");
+        let rest = &source[start..];
+        // 函数体到下一个命令注册为止
+        let end = rest.find("#[tauri::command]").unwrap_or(rest.len());
+        let body = &rest[..end];
+        // 只看代码行：注释里提到 `updater.check()` 是在解释根因，不算调用
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("restore_update("),
+            "安装必须走离线还原：restore_update"
+        );
+        assert!(
+            !code.contains(".check()"),
+            "安装不得重新请求 latest.json（R227 根因）"
+        );
     }
 
     #[test]

@@ -79,12 +79,14 @@ function snapshot(stage: UpdateSnapshot["stage"], version: string | null = "0.6.
   return { stage, receivedBytes: 0, totalBytes: null, version, message: null, pending: null };
 }
 
-function makeController(localManifestAuthority?: boolean) {
+function makeController(localManifestAuthority?: boolean, toasts?: string[]) {
   return createUpdateController({
     blocksRescan: computed(() => false),
     rescan: async () => undefined,
     normalizeError: (e) => String(e),
-    showToast: () => undefined,
+    showToast: (message: string) => {
+      toasts?.push(message);
+    },
     translate: (key) => key,
     ...(localManifestAuthority === undefined ? {} : { localManifestAuthority }),
   });
@@ -1216,5 +1218,93 @@ describe("已下载安装包不受检查结果影响（R226）", () => {
     expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
     expect(controller.api.canInstallPending.value).toBe(true);
     expect(controller.api.appUpdateView.value?.pending?.path).toBe(PENDING_PATH);
+  });
+});
+
+describe("安装不依赖在线清单（R227）", () => {
+  const PENDING_SIZE = 3_694_615;
+  const PENDING_PATH =
+    "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.5-setup.exe";
+
+  function readySnapshot(version = "0.6.5"): UpdateSnapshot {
+    return {
+      ...snapshot("readyToInstall", version),
+      receivedBytes: PENDING_SIZE,
+      totalBytes: PENDING_SIZE,
+      pending: {
+        version,
+        fileName: `aoe2mm-update-${version}-setup.exe`,
+        path: PENDING_PATH.replace("0.6.5", version),
+        sizeBytes: PENDING_SIZE,
+        downloadedAt: 1_700_000_000_000,
+      },
+    };
+  }
+
+  /** 已下载完成 + 清单探测已经失败（更新服务停掉）的现场 */
+  async function bootReadyWithManifestDown() {
+    installStatusMock.mockResolvedValue({
+      kind: "installed",
+      reason: "registryMatch",
+      autoUpdate: true,
+    });
+    updateStateMock.mockResolvedValue(snapshot("idle", null));
+    const controller = makeController(true);
+    await flushPromises();
+    updateCheckMock.mockRejectedValueOnce(new Error("Connot connect to server"));
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot());
+    return controller;
+  }
+
+  it("清单不可用后点「立即安装」：只调用一次 update_install_pending，不再拉清单", async () => {
+    const controller = await bootReadyWithManifestDown();
+    expect(controller.api.updateState.value.status).toBe("failed");
+    expect(controller.api.canInstallPending.value).toBe(true);
+    updateCheckMock.mockClear();
+
+    await controller.api.installPendingUpdate();
+
+    expect(updateInstallPendingMock).toHaveBeenCalledTimes(1);
+    // 安装动作不得顺手再发一次清单请求（旧实现的根因）
+    expect(updateCheckMock).not.toHaveBeenCalled();
+    expect(checkUpdateMock).not.toHaveBeenCalled();
+  });
+
+  it("安装失败时提示的是本地元数据问题，不再说「清单暂时不可用」", async () => {
+    const toasts: string[] = [];
+    installStatusMock.mockResolvedValue({
+      kind: "installed",
+      reason: "registryMatch",
+      autoUpdate: true,
+    });
+    updateStateMock.mockResolvedValue(snapshot("idle", null));
+    const controller = makeController(true, toasts);
+    await flushPromises();
+    updateCheckMock.mockRejectedValueOnce(new Error("offline"));
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot());
+
+    updateInstallPendingMock.mockRejectedValueOnce(
+      new Error("aoe2mm:err:update.pendingMetadataInvalid"),
+    );
+    await controller.api.installPendingUpdate();
+
+    const last = toasts.at(-1) ?? "";
+    expect(last).not.toContain("manifestUnavailable");
+    expect(last).not.toContain("暂时不可用");
+    expect(last.length).toBeGreaterThan(0);
+  });
+
+  it("安装被后端拒绝后安装入口仍在，可以再次点（不丢已下载包）", async () => {
+    const controller = await bootReadyWithManifestDown();
+    updateInstallPendingMock.mockRejectedValueOnce(
+      new Error("aoe2mm:err:update.installFailed"),
+    );
+
+    await controller.api.installPendingUpdate();
+
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
   });
 });

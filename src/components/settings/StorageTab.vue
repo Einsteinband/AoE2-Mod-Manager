@@ -12,7 +12,7 @@ import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "vue-i18n";
 import ConfirmDialog from "../ConfirmDialog.vue";
 import { msgText, normalizeBackendError, type Msg } from "../../format";
-import type { DataDirView } from "../../types";
+import type { DataDirPrecheck, DataDirView } from "../../types";
 
 const { t } = useI18n();
 
@@ -37,7 +37,52 @@ const dataDirMessage = ref<Msg | null>(null);
 const dataDirError = ref<Msg | null>(null);
 /** 已选好、等待二次确认的目标目录（null = 没有待确认的迁移） */
 const migrateTarget = ref<string | null>(null);
+/** 目标目录的只读预检结果（null = 还没预检，不弹确认框） */
+const precheck = ref<DataDirPrecheck | null>(null);
 const migrateError = ref<string | null>(null);
+
+/**
+ * 目标已有条目的展示顺序：用户数据最前面（最可能被覆盖、最需要用户先备份），
+ * 缓存与配置放后面。分类本身只来自 Rust 的预检结果，这里不维护任何「名字 → 分类」映射。
+ */
+const TARGET_ONLY_GROUPS = [
+  {
+    kind: "userData",
+    titleKey: "settings.dataDirKeepTitleUserData",
+    noteKey: "settings.dataDirKeepNoteUserData",
+  },
+  {
+    kind: "backup",
+    titleKey: "settings.dataDirKeepTitleBackup",
+    noteKey: "settings.dataDirKeepNoteBackup",
+  },
+  {
+    kind: "cache",
+    titleKey: "settings.dataDirKeepTitleCache",
+    noteKey: "settings.dataDirKeepNoteCache",
+  },
+  {
+    kind: "runState",
+    titleKey: "settings.dataDirKeepTitleRunState",
+    noteKey: "settings.dataDirKeepNoteRunState",
+  },
+  {
+    kind: "config",
+    titleKey: "settings.dataDirKeepTitleConfig",
+    noteKey: "settings.dataDirKeepNoteConfig",
+  },
+] as const;
+
+/** 预检里的目标已有条目按分类分组（空组不渲染） */
+const targetOnlyGroups = computed(() => {
+  const items = precheck.value?.targetOnlyItems ?? [];
+  return TARGET_ONLY_GROUPS.map((group) => ({
+    kind: group.kind,
+    titleKey: group.titleKey,
+    noteKey: group.noteKey,
+    names: items.filter((item) => item.kind === group.kind).map((item) => item.name),
+  })).filter((group) => group.names.length > 0);
+});
 
 // ---------------- 数据与缓存总目录 ----------------
 
@@ -71,8 +116,11 @@ async function openDataDir() {
 }
 
 /**
- * 迁移第一步：只选目录，**不立刻搬**。
- * 迁移含 session.bin（登录凭证）等敏感文件，必须先经过二次确认弹窗。
+ * 迁移第一步：只选目录 + 只读预检，**不立刻搬**。
+ * 迁移含 session.bin（登录凭证）等敏感文件，必须先经过二次确认弹窗；
+ * 预检会在弹窗里列出「会搬哪些条目」「目标已有哪些同名条目」，
+ * 冲突时直接不给确认按钮，避免用户点完才发现搬不了。
+ * 预检本身失败（不是「没有冲突」）时按错误提示处理，不进弹窗。
  */
 async function migrateDataDir() {
   if (dataDirBusy.value || migrateTarget.value) return;
@@ -87,8 +135,10 @@ async function migrateDataDir() {
       defaultPath: dataDirView.value?.path || undefined,
     });
     if (typeof picked !== "string" || !picked) return; // 用户取消
+    precheck.value = await invoke<DataDirPrecheck>("data_dir_precheck", { newPath: picked });
     migrateTarget.value = picked;
   } catch (e) {
+    precheck.value = null;
     dataDirError.value = { key: "settings.dataDirFailed", params: { msg: normalizeBackendError(e) } };
   }
 }
@@ -96,6 +146,7 @@ async function migrateDataDir() {
 function cancelMigrate() {
   if (dataDirBusy.value) return;
   migrateTarget.value = null;
+  precheck.value = null;
   migrateError.value = null;
 }
 
@@ -112,6 +163,7 @@ async function runMigrate() {
     dataDirView.value = view;
     dataDirMessage.value = { key: "settings.dataDirMigrated", params: { path: view.path } };
     migrateTarget.value = null;
+    precheck.value = null;
     // 卡片上的封面 URL 是按旧目录拼的，重载一次让它们全部指向新目录
     // （确认弹窗本来就承诺「迁移后会重新加载」）
     window.setTimeout(() => window.location.reload(), 600);
@@ -184,17 +236,72 @@ onMounted(() => {
 
     <!-- 数据目录迁移的二次确认（含登录凭证，绝不能直接执行） -->
     <ConfirmDialog
-      v-if="migrateTarget"
-      :title="t('settings.dataDirConfirmTitle')"
-      :message="t('settings.dataDirConfirmBody')"
+      v-if="migrateTarget && precheck"
+      :title="
+        precheck.ready
+          ? t('settings.dataDirConfirmTitle')
+          : t('settings.dataDirConflictTitle')
+      "
+      :message="
+        precheck.ready
+          ? t('settings.dataDirConfirmBody')
+          : precheck.problem
+            ? normalizeBackendError(precheck.problem)
+            : t('settings.dataDirConflictHint')
+      "
       :detail="migrateTarget"
       :confirm-label="t('settings.dataDirConfirmOk')"
-      :cancel-label="t('settings.dataDirConfirmCancel')"
+      :cancel-label="
+        precheck.ready ? t('settings.dataDirConfirmCancel') : t('common.close')
+      "
+      :confirm-hidden="!precheck.ready"
       :busy="dataDirBusy"
       :error="migrateError"
       @confirm="runMigrate"
       @cancel="cancelMigrate"
-    />
+    >
+      <template #extra>
+        <div v-if="precheck.conflicts.length" class="dd-block">
+          <p class="dd-block-title dd-block-title--bad">
+            {{ t("settings.dataDirConflictListTitle") }}
+          </p>
+          <ul class="dd-chips">
+            <li v-for="name in precheck.conflicts" :key="name" class="dd-chip">
+              {{ name }}
+            </li>
+          </ul>
+        </div>
+        <div v-if="precheck.ready && precheck.movable.length" class="dd-block">
+          <p class="dd-block-title">
+            {{ t("settings.dataDirPlanTitle", { count: precheck.movable.length }) }}
+          </p>
+          <ul class="dd-chips">
+            <li v-for="name in precheck.movable" :key="name" class="dd-chip">
+              {{ name }}
+            </li>
+          </ul>
+        </div>
+        <div v-if="precheck.ready && precheck.targetOnly.length" class="dd-block">
+          <p class="dd-block-title">{{ t("settings.dataDirTargetOnlyTitle") }}</p>
+          <p class="dd-block-hint">{{ t("settings.dataDirTargetOnlyHint") }}</p>
+          <div v-for="group in targetOnlyGroups" :key="group.kind" class="dd-group">
+            <p class="dd-group-title">{{ t(group.titleKey) }}</p>
+            <ul class="dd-chips">
+              <li v-for="name in group.names" :key="name" class="dd-chip">{{ name }}</li>
+            </ul>
+            <p class="dd-group-note">{{ t(group.noteKey) }}</p>
+          </div>
+        </div>
+        <!-- 图片缓存接管：只由 adoptImages 决定（源无 image_cache、目标有），
+             与上面「缓存数据」的分类说明是两件事，保留独立标题与独立语义 -->
+        <div v-if="precheck.ready && precheck.adoptImages" class="dd-block">
+          <p class="dd-block-title dd-block-title--warn">
+            {{ t("settings.dataDirAdoptTitle") }}
+          </p>
+          <p class="dd-warn">{{ t("settings.dataDirAdoptImages") }}</p>
+        </div>
+      </template>
+    </ConfirmDialog>
   </section>
 </template>
 
@@ -252,5 +359,74 @@ onMounted(() => {
 .settings-hint {
   line-height: 1.7;
   color: var(--muted);
+}
+
+/* 迁移预检清单：条目名用等宽 + 细边框，长名字自动换行不撑破弹窗 */
+.dd-block {
+  display: grid;
+  gap: 4px;
+}
+.dd-block-title {
+  margin: 0;
+  font-size: calc(11px * var(--global-scale));
+  letter-spacing: calc(0.3px * var(--ui-tracking));
+  color: var(--parch-dim);
+}
+.dd-block-title--bad {
+  color: var(--danger-text);
+}
+.dd-block-title--warn {
+  color: var(--gold-text);
+}
+/* 分类块：标题 + 条目 + 一句话说明（不展开实现细节） */
+.dd-block-hint {
+  margin: 0;
+  font-size: calc(10.5px * var(--global-scale));
+  line-height: 1.7;
+  color: var(--muted);
+}
+.dd-group {
+  display: grid;
+  gap: 3px;
+  margin-top: 2px;
+}
+.dd-group-title {
+  margin: 0;
+  font-size: calc(10.5px * var(--global-scale));
+  letter-spacing: calc(0.3px * var(--ui-tracking));
+  color: var(--gold-text);
+}
+.dd-group-note {
+  margin: 0;
+  font-size: calc(10px * var(--global-scale));
+  line-height: 1.7;
+  color: var(--parch-dim);
+}
+.dd-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dd-chip {
+  padding: 1px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--global-scale));
+  color: var(--muted);
+  word-break: break-all;
+}
+.dd-warn {
+  margin: 0;
+  padding: 7px 9px;
+  border: 1px solid rgba(var(--accent-rgb), 0.45);
+  border-radius: 3px;
+  font-size: calc(11px * var(--global-scale));
+  line-height: 1.75;
+  color: var(--gold-text);
 }
 </style>

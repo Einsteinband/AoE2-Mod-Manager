@@ -176,6 +176,32 @@ export default {
       "The app will move all data and reload automatically. Do not close the app while it runs.",
     dataDirConfirmOk: "Move now",
     dataDirConfirmCancel: "Cancel",
+    dataDirConflictTitle: "Can't move to this folder",
+    dataDirConflictHint:
+      "This folder already contains data items with the same names. Nothing will be moved and none of those files will be touched. Pick an empty folder, or rename / delete the items listed below and try again.",
+    dataDirConflictListTitle: "Already in the target folder (not overwritten)",
+    dataDirPlanTitle: "Will move {count} item(s)",
+    dataDirTargetOnlyTitle: "Already in the target folder (not migrated)",
+    dataDirTargetOnlyHint:
+      "After the move the app will use the data already in the target folder directly. None of it is moved or deleted, but it is used normally and may be overwritten, trimmed or cleaned up:",
+    dataDirKeepTitleUserData: "User data",
+    dataDirKeepNoteUserData:
+      "After the move, favorites, notes and presets read and write these files directly. Saving can replace their entire content; presets.json backs up the original file into backups before every save, and user_data.json also keeps a pre-write backup.",
+    dataDirKeepTitleBackup: "Backup data",
+    dataDirKeepNoteBackup:
+      "The app keeps writing pre-write backups into this folder and prunes old user_data backups (only the newest 20 are kept), so existing backups may be deleted.",
+    dataDirKeepTitleCache: "Cache data",
+    dataDirKeepNoteCache:
+      "These entries are used directly as this app's cache: they may be evicted by the size limit, removed by \"clear online cache\", or overwritten by same-named cover / gallery files.",
+    dataDirKeepTitleRunState: "Run state",
+    dataDirKeepNoteRunState:
+      "The download queue is read and normalized at startup: leftover \"downloading / paused\" tasks are marked as interrupted, and records beyond the 50-task limit are truncated.",
+    dataDirKeepTitleConfig: "Config & metadata",
+    dataDirKeepNoteConfig:
+      "mod_metadata.json is fully rewritten after an install or scan; translate_config.json is only read and never rewritten; session.bin is currently neither read nor written, and is deleted only when you turn off \"remember login\".",
+    dataDirAdoptTitle: "Image cache takeover",
+    dataDirAdoptImages:
+      "The target folder already has an image cache, but the current data folder doesn't. After the move the app will use that image folder directly: its JPG files are treated as this app's cache, so they may be evicted automatically when the cache grows too large, removed by the manual online-cache cleanup, or overwritten when a cover with the same name is downloaded. The move itself does not delete or modify those images.",
     dataDirMigrated: "Moved to {path}",
     dataDirMissing: "Folder unavailable, temporarily using the default",
     dataDirLegacy: "Legacy per-kind folders detected — migrate once to unify them.",
@@ -1494,6 +1520,7 @@ export default {
         createDirFailed: "Failed to create metadata directory {path}: {error}",
         serializeFailed: "Failed to serialize metadata: {error}",
         writeFailed: "Failed to write metadata file {path}: {error}",
+        corrupt: "mod_metadata.json is corrupt or unreadable ({path}): {error}. Nothing was written this time to protect your data; please back up or repair the file and try again.",
       },
       net: {
         configInvalid: "Network configuration is invalid: {error}",
@@ -1627,6 +1654,10 @@ export default {
         createDirFailed: "Failed to create preset directory {path}: {error}",
         serializeFailed: "Failed to serialize preset file: {error}",
         writeFailed: "Failed to write preset file {path}: {error}",
+        corrupt: "presets.json is corrupt or unreadable ({path}): {error}. Nothing was written this time to protect your data; please back up or repair the file and try again.",
+        saveTmpFailed: "Failed to write the temporary file ({path}): {error}. The existing file was left untouched.",
+        saveReplaceFailed: "Failed to replace {path}: {error}. Both the original file and the backup were kept: {backup}",
+        backupVerifyFailed: "Backup verification failed ({path}): the backup content does not match the original file (original {expected} bytes / backup {actual} bytes). The save was aborted and the original file was not modified.",
       },
       game: {
         steamLaunchFailed: "Failed to launch the game via Steam: {error} (make sure Steam is installed and you are logged in).",

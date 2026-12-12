@@ -176,6 +176,32 @@ export default {
       "Die App verschiebt alle Daten und lädt danach automatisch neu. Schließe die App währenddessen nicht.",
     dataDirConfirmOk: "Jetzt verschieben",
     dataDirConfirmCancel: "Abbrechen",
+    dataDirConflictTitle: "Verschieben in diesen Ordner nicht möglich",
+    dataDirConflictHint:
+      "In diesem Ordner liegen bereits Dateneinträge mit denselben Namen. Es wird nichts verschoben und keine dieser Dateien wird verändert. Wähle einen leeren Ordner oder benenne die unten aufgeführten Einträge um bzw. lösche sie.",
+    dataDirConflictListTitle: "Bereits im Zielordner (wird nicht überschrieben)",
+    dataDirPlanTitle: "{count} Einträge werden verschoben",
+    dataDirTargetOnlyTitle: "Bereits im Zielordner (wird nicht migriert)",
+    dataDirTargetOnlyHint:
+      "Nach dem Verschieben nutzt die App die bereits im Zielordner vorhandenen Daten direkt. Nichts davon wird verschoben oder gelöscht, aber es wird normal verwendet und kann überschrieben, gekürzt oder bereinigt werden:",
+    dataDirKeepTitleUserData: "Benutzerdaten",
+    dataDirKeepNoteUserData:
+      "Nach dem Verschieben lesen und schreiben Favoriten, Notizen und Presets diese Dateien direkt. Beim Speichern kann der gesamte Inhalt ersetzt werden; presets.json legt vor jedem Speichern eine Sicherung der Originaldatei in backups ab, auch user_data.json wird vor dem Schreiben gesichert.",
+    dataDirKeepTitleBackup: "Sicherungsdaten",
+    dataDirKeepNoteBackup:
+      "Die App legt weiterhin Sicherungen vor dem Schreiben in diesem Ordner ab und entfernt ältere user_data-Sicherungen (nur die neuesten 20 bleiben), vorhandene Sicherungen können also gelöscht werden.",
+    dataDirKeepTitleCache: "Cache-Daten",
+    dataDirKeepNoteCache:
+      "Sie werden direkt als Cache der App genutzt: Sie können durch das Größenlimit entfernt, beim „Online-Cache leeren“ gelöscht oder durch gleichnamige Cover- / Galeriedateien überschrieben werden.",
+    dataDirKeepTitleRunState: "Laufzeitzustand",
+    dataDirKeepNoteRunState:
+      "Die Download-Warteschlange wird beim Start gelesen und normalisiert: übrig gebliebene Aufgaben im Status „lädt / pausiert“ werden als unterbrochen markiert, Einträge über dem Limit von 50 werden abgeschnitten.",
+    dataDirKeepTitleConfig: "Konfiguration & Metadaten",
+    dataDirKeepNoteConfig:
+      "mod_metadata.json wird nach einer Installation oder einem Scan komplett neu geschrieben; translate_config.json wird nur gelesen und nie neu geschrieben; session.bin wird derzeit weder gelesen noch geschrieben und nur beim Ausschalten von „Anmeldung merken“ gelöscht.",
+    dataDirAdoptTitle: "Hinweis zur Bildcache-Übernahme",
+    dataDirAdoptImages:
+      "Der Zielordner enthält bereits einen Bildcache, der aktuelle Datenordner jedoch nicht. Nach dem Verschieben nutzt die App diesen Bildordner direkt: Seine JPG-Dateien gelten als Cache der App und können daher automatisch entfernt werden, wenn der Cache zu groß wird, beim manuellen Leeren des Online-Caches gelöscht oder beim Herunterladen eines gleichnamigen Covers überschrieben werden. Die Migration selbst löscht oder verändert diese Bilder nicht.",
     dataDirMigrated: "Verschoben nach {path}",
     dataDirMissing: "Ordner nicht verfügbar, vorübergehend wird der Standard genutzt",
     dataDirLegacy: "Alte getrennte Ordner erkannt – einmal migrieren, um sie zusammenzuführen.",
@@ -1482,6 +1508,7 @@ export default {
         createDirFailed: "Metadatenordner {path} konnte nicht erstellt werden: {error}",
         serializeFailed: "Metadaten konnten nicht serialisiert werden: {error}",
         writeFailed: "Metadatendatei {path} konnte nicht geschrieben werden: {error}",
+        corrupt: "mod_metadata.json ist beschädigt oder nicht lesbar ({path}): {error}. Zum Schutz deiner Daten wurde nichts geschrieben; bitte sichere oder repariere die Datei und versuche es erneut.",
       },
       net: {
         configInvalid: "Die Netzwerkkonfiguration ist ungültig: {error}",
@@ -1615,6 +1642,10 @@ export default {
         createDirFailed: "Voreinstellungsordner {path} konnte nicht erstellt werden: {error}",
         serializeFailed: "Die Voreinstellungsdatei konnte nicht serialisiert werden: {error}",
         writeFailed: "Die Voreinstellungsdatei {path} konnte nicht geschrieben werden: {error}",
+        corrupt: "presets.json ist beschädigt oder nicht lesbar ({path}): {error}. Zum Schutz deiner Daten wurde nichts geschrieben; bitte sichere oder repariere die Datei und versuche es erneut.",
+        saveTmpFailed: "Die temporäre Datei ({path}) konnte nicht geschrieben werden: {error}. Die vorhandene Datei blieb unverändert.",
+        saveReplaceFailed: "{path} konnte nicht ersetzt werden: {error}. Originaldatei und Sicherung wurden beide behalten: {backup}",
+        backupVerifyFailed: "Sicherungsprüfung fehlgeschlagen ({path}): Der Inhalt der Sicherung stimmt nicht mit der Originaldatei überein (Original {expected} Byte / Sicherung {actual} Byte). Das Speichern wurde abgebrochen, die Originaldatei blieb unverändert.",
       },
       game: {
         steamLaunchFailed: "Das Spiel konnte nicht über Steam gestartet werden: {error} (stelle sicher, dass Steam installiert und angemeldet ist).",

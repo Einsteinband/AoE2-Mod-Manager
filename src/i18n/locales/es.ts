@@ -189,6 +189,32 @@ export default {
       "La aplicación moverá todos los datos y se recargará sola. No la cierres mientras se ejecuta.",
     dataDirConfirmOk: "Mover ahora",
     dataDirConfirmCancel: "Cancelar",
+    dataDirConflictTitle: "No se puede mover a esta carpeta",
+    dataDirConflictHint:
+      "Esta carpeta ya contiene elementos de datos con los mismos nombres. No se moverá nada y no se modificará ninguno de esos archivos. Elige una carpeta vacía o cambia el nombre / elimina los elementos de la lista e inténtalo de nuevo.",
+    dataDirConflictListTitle: "Ya existe en la carpeta de destino (no se sobrescribe)",
+    dataDirPlanTitle: "Se moverán {count} elemento(s)",
+    dataDirTargetOnlyTitle: "Ya está en la carpeta de destino (no se migra)",
+    dataDirTargetOnlyHint:
+      "Tras la migración la aplicación usará directamente los datos que ya están en la carpeta de destino. Nada de esto se mueve ni se borra, pero se usa con normalidad y puede sobrescribirse, recortarse o limpiarse:",
+    dataDirKeepTitleUserData: "Datos de usuario",
+    dataDirKeepNoteUserData:
+      "Tras la migración, los favoritos, las notas y los presets leen y escriben estos archivos directamente. Al guardar se puede reemplazar todo su contenido; presets.json copia el archivo original en backups antes de cada guardado y user_data.json también guarda una copia previa.",
+    dataDirKeepTitleBackup: "Datos de copia de seguridad",
+    dataDirKeepNoteBackup:
+      "La aplicación seguirá guardando copias previas en esta carpeta y eliminará las copias antiguas de user_data (solo conserva las 20 más recientes), así que las copias existentes pueden borrarse.",
+    dataDirKeepTitleCache: "Datos de caché",
+    dataDirKeepNoteCache:
+      "Se usan directamente como caché de la aplicación: pueden eliminarse por el límite de tamaño, al «limpiar la caché online» o sobrescribirse con portadas / galerías del mismo nombre.",
+    dataDirKeepTitleRunState: "Estado de ejecución",
+    dataDirKeepNoteRunState:
+      "La cola de descargas se lee y se normaliza al iniciar: las tareas «descargando / en pausa» se marcan como interrumpidas y los registros que superan el límite de 50 se recortan.",
+    dataDirKeepTitleConfig: "Configuración y metadatos",
+    dataDirKeepNoteConfig:
+      "mod_metadata.json se reescribe por completo tras instalar o escanear; translate_config.json solo se lee y nunca se reescribe; session.bin no se lee ni se escribe y solo se borra al desactivar «recordar inicio de sesión».",
+    dataDirAdoptTitle: "Aviso sobre la caché de imágenes",
+    dataDirAdoptImages:
+      "La carpeta de destino ya tiene una caché de imágenes, pero la carpeta de datos actual no. Tras la migración la aplicación usará directamente esa carpeta de imágenes: sus archivos JPG se tratan como caché de la aplicación, así que pueden eliminarse automáticamente cuando la caché crezca demasiado, borrarse al limpiar la caché online o sobrescribirse al descargar una portada con el mismo nombre. La migración en sí no borra ni modifica esas imágenes.",
     dataDirMigrated: "Movido a {path}",
     dataDirMissing: "Carpeta no disponible; se usa la predeterminada de forma temporal",
     dataDirLegacy: "Se detectaron carpetas antiguas por tipo: migra una vez para unificarlas.",
@@ -1508,6 +1534,7 @@ export default {
         createDirFailed: "No se pudo crear el directorio de metadatos {path}: {error}",
         serializeFailed: "Error al serializar los metadatos: {error}",
         writeFailed: "No se pudo escribir el archivo de metadatos {path}: {error}",
+        corrupt: "mod_metadata.json está dañado o no se puede leer ({path}): {error}. Para proteger tus datos no se escribió nada; haz una copia de seguridad o repara el archivo y vuelve a intentarlo.",
       },
       net: {
         configInvalid: "Configuración de red no válida: {error}",
@@ -1641,6 +1668,10 @@ export default {
         createDirFailed: "No se pudo crear el directorio de ajustes preestablecidos {path}: {error}",
         serializeFailed: "Error al serializar el archivo de ajustes preestablecidos: {error}",
         writeFailed: "No se pudo escribir el archivo de ajustes preestablecidos {path}: {error}",
+        corrupt: "presets.json está dañado o no se puede leer ({path}): {error}. Para proteger tus datos no se escribió nada; haz una copia de seguridad o repara el archivo y vuelve a intentarlo.",
+        saveTmpFailed: "No se pudo escribir el archivo temporal ({path}): {error}. El archivo existente no se modificó.",
+        saveReplaceFailed: "No se pudo reemplazar {path}: {error}. Se conservaron tanto el archivo original como la copia de seguridad: {backup}",
+        backupVerifyFailed: "Error al verificar la copia de seguridad ({path}): el contenido no coincide con el archivo original (original {expected} bytes / copia {actual} bytes). Se canceló el guardado y el archivo original no se modificó.",
       },
       game: {
         steamLaunchFailed: "No se pudo iniciar el juego a través de Steam: {error} (asegúrate de que Steam esté instalado y hayas iniciado sesión).",

@@ -1,15 +1,23 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::atomic;
 use crate::user_err;
 
 /// 软件自己的元数据文件，和 settings.json 放在同一个配置目录。
 /// 绝不写入游戏目录（local / subscribed），避免游戏扫描到未知文件。
 pub const FILE_NAME: &str = "mod_metadata.json";
+
+/// 串行化 mod_metadata.json 的「读 → 改 → 写」。
+///
+/// upsert 来自安装任务的后台线程，remove 来自卸载命令线程，两者都是整份载入再整份写回，
+/// 并发时后写者会吞掉前者的记录。锁只覆盖本模块写入口，不跨模块。
+static METADATA_IO_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -151,10 +159,47 @@ pub fn path_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 pub fn load(path: &Path) -> Store {
-    let Ok(bytes) = fs::read(path) else { return Store::default() };
+    match read_store(path) {
+        Ok(store) => store,
+        Err(e) => {
+            // 读取侧保持宽容（扫描/详情先按无元数据显示），但写入侧会拒绝覆盖损坏文件
+            log::warn!(
+                target: "metadata",
+                "mod_metadata.json 无法解析（{}）：{e}；读取按空数据处理，保存时会拒绝覆盖",
+                path.display()
+            );
+            Store::default()
+        }
+    }
+}
+
+/// 读取并解析；文件不存在 → 空 Store，空文件 → 空 Store，解析失败 → Err（带原始错误）。
+fn read_store(path: &Path) -> Result<Store, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) => return Err(format!("读取失败：{e}")),
+    };
     // 容忍 BOM，避免手工编辑后整份元数据失效
     let stripped = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes[..] };
-    serde_json::from_slice::<Store>(stripped).unwrap_or_default()
+    if stripped.iter().all(|b| b.is_ascii_whitespace()) {
+        // 0 字节 / 纯空白：没有任何内容会丢
+        return Ok(Store::default());
+    }
+    serde_json::from_slice::<Store>(stripped).map_err(|e| format!("JSON 解析失败：{e}"))
+}
+
+/// 写前读一次：文件不存在 / 空文件 → 空 Store；存在但读不出或解析不了 → Err。
+///
+/// 关键点：绝不把「解析失败」当成「没有数据」再整份覆盖回去——
+/// 一次普通 upsert 就会把用户原有的全部元数据换成单条记录。
+fn load_before_write(path: &Path) -> Result<Store, String> {
+    read_store(path).map_err(|e| {
+        user_err(
+            "metadata.corrupt",
+            json!({ "path": path.display().to_string(), "error": e }),
+        )
+    })
 }
 
 pub fn load_for_app(app: &tauri::AppHandle) -> Store {
@@ -167,18 +212,32 @@ pub fn load_for_app(app: &tauri::AppHandle) -> Store {
     }
 }
 
+/// 保存 mod_metadata.json：**损坏拒绝 → 原子替换**（R239）。
+///
+/// 临时文件写在同目录，写完 `sync_all` 后 rename 覆盖；
+/// 任何一步失败都只清理临时文件，原文件一个字节都不动。
 pub fn save(path: &Path, store: &Store) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| user_err("metadata.createDirFailed", json!({ "path": parent.display().to_string(), "error": e.to_string() })))?;
     }
+    load_before_write(path)?;
     let text = serde_json::to_string_pretty(store).map_err(|e| user_err("metadata.serializeFailed", json!({ "error": e.to_string() })))?;
-    fs::write(path, text).map_err(|e| user_err("metadata.writeFailed", json!({ "path": path.display().to_string(), "error": e.to_string() })))
+    atomic::write_bytes(path, text.as_bytes(), "aoe2mm").map_err(|e| {
+        user_err(
+            "metadata.writeFailed",
+            json!({
+                "path": path.display().to_string(),
+                "error": format!("{}（阶段：{}）", e.error, e.stage.label()),
+            }),
+        )
+    })
 }
 
 /// 记录一次成功安装（合并写入，不覆盖其他模组的条目）
 pub fn upsert_for_app(app: &tauri::AppHandle, meta: ModMeta) -> Result<PathBuf, String> {
     let path = path_for(app)?;
+    let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     store.version = default_version();
     store.mods.insert(meta.mod_id.to_string(), meta);
@@ -189,6 +248,7 @@ pub fn upsert_for_app(app: &tauri::AppHandle, meta: ModMeta) -> Result<PathBuf, 
 /// 卸载后删除该模组的元数据条目；返回是否真的删掉了（本来就没有 = false）
 pub fn remove_for_app(app: &tauri::AppHandle, mod_id: i64) -> Result<bool, String> {
     let path = path_for(app)?;
+    let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     if store.mods.remove(&mod_id.to_string()).is_none() {
         return Ok(false);
@@ -212,6 +272,7 @@ pub fn upsert_local_for_app(
     source: &str,
 ) -> Result<PathBuf, String> {
     let path = path_for(app)?;
+    let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     store.version = default_version();
     let key = local_key(folder_name);
@@ -234,6 +295,7 @@ pub fn upsert_local_for_app(
 /// 卸载本地模组后按文件夹名删除元数据（覆盖 local:: key）
 pub fn remove_local_for_app(app: &tauri::AppHandle, folder_name: &str) -> Result<bool, String> {
     let path = path_for(app)?;
+    let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     let key = local_key(folder_name);
     if store.mods.remove(&key).is_none() {
@@ -336,5 +398,135 @@ mod tests {
             source: String::new(),
         };
         assert_eq!(display_tags(&meta), vec!["用户界面".to_string(), "音效".to_string(), "Custom".to_string()]);
+    }
+
+    // ---------------- R239 mod_metadata.json 写入安全 ----------------
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aoe2mm-meta-{tag}-{}", crate::scan::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn meta(id: i64, title: &str) -> ModMeta {
+        ModMeta {
+            mod_id: id,
+            title: title.to_string(),
+            tag_ids: vec![22],
+            tag_names: vec!["User Interface".to_string()],
+            folder_name: None,
+            installed_at_ms: 1,
+            source: "api.ageofempires.com".to_string(),
+        }
+    }
+
+    fn store_with(id: i64, title: &str) -> Store {
+        let mut store = Store::default();
+        store.mods.insert(id.to_string(), meta(id, title));
+        store
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn upsert_writes_new_entry_and_keeps_others() {
+        let dir = tmp_dir("upsert");
+        let path = dir.join(FILE_NAME);
+        save(&path, &store_with(1, "One")).unwrap();
+
+        let mut store = load_before_write(&path).unwrap();
+        store.mods.insert("2".to_string(), meta(2, "Two"));
+        save(&path, &store).unwrap();
+
+        let loaded = load(&path);
+        assert_eq!(loaded.mods.len(), 2, "合并写入不能丢掉已有条目");
+        assert_eq!(loaded.mods.get("1").unwrap().title, "One");
+        assert_eq!(loaded.mods.get("2").unwrap().title, "Two");
+        assert!(tmp_leftovers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_write_without_existing_file_succeeds() {
+        let dir = tmp_dir("first");
+        let path = dir.join(FILE_NAME);
+
+        save(&path, &store_with(7, "Fresh")).unwrap();
+
+        let loaded = load(&path);
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.mods.get("7").unwrap().title, "Fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_never_silently_replaced() {
+        let dir = tmp_dir("corrupt");
+        let path = dir.join(FILE_NAME);
+        let broken = b"{\"mods\": { truncated";
+        std::fs::write(&path, broken).unwrap();
+
+        let err = save(&path, &store_with(9, "New")).unwrap_err();
+
+        assert!(err.contains("metadata.corrupt"), "损坏文件必须报 metadata.corrupt：{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), broken, "损坏文件不得被单条记录整份覆盖");
+        // 读取侧仍保持宽容：扫描流程不会因为一个坏文件彻底失效
+        assert!(load(&path).mods.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_write_failure_keeps_original_file() {
+        let dir = tmp_dir("tmp-fail");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with(1, "Old")).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        crate::atomic::fail_next_for_tests(crate::atomic::Stage::WriteTmp);
+        let err = save(&path, &store_with(2, "New")).unwrap_err();
+
+        assert!(err.contains("metadata.writeFailed"), "写临时文件失败应报 writeFailed：{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes(), "原文件必须保持不变");
+        assert!(tmp_leftovers(&dir).is_empty(), "失败路径必须清掉临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_failure_keeps_original_file() {
+        let dir = tmp_dir("rename-fail");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with(1, "Old")).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        crate::atomic::fail_next_for_tests(crate::atomic::Stage::Rename);
+        let err = save(&path, &store_with(2, "New")).unwrap_err();
+
+        assert!(err.contains("metadata.writeFailed"), "替换失败应报 writeFailed：{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes(), "原文件必须保持不变");
+        assert!(tmp_leftovers(&dir).is_empty(), "失败路径必须清掉临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_shape_stays_compatible() {
+        let dir = tmp_dir("shape");
+        let path = dir.join(FILE_NAME);
+        save(&path, &store_with(1, "Shape")).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], serde_json::json!(1));
+        let record = &raw["mods"]["1"];
+        assert_eq!(record["modId"], serde_json::json!(1), "字段名保持 camelCase");
+        assert_eq!(record["installedAtMs"], serde_json::json!(1));
+        assert_eq!(record["tagIds"], serde_json::json!([22]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

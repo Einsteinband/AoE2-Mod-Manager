@@ -175,6 +175,32 @@ export default {
       "软件会自动移动所有数据并重新加载，请勿关闭软件。迁移过程中鼠标会转圈，请不要重复点击。",
     dataDirConfirmOk: "确定迁移",
     dataDirConfirmCancel: "取消",
+    dataDirConflictTitle: "无法迁移到这个目录",
+    dataDirConflictHint:
+      "目标目录里已经存在同名的数据条目。本次迁移不会执行，也不会改动其中任何一个文件。请换一个空文件夹，或先把列出的条目改名 / 删除后重试。",
+    dataDirConflictListTitle: "目标目录已存在（不会被覆盖）",
+    dataDirPlanTitle: "将迁移以下 {count} 个条目",
+    dataDirTargetOnlyTitle: "目标目录已有数据（不参与迁移）",
+    dataDirTargetOnlyHint:
+      "迁移完成后，软件会直接使用目标目录里已有的这些数据。它们不会被搬走或删除，但会被正常使用，可能被覆盖、修剪或清理：",
+    dataDirKeepTitleUserData: "用户数据",
+    dataDirKeepNoteUserData:
+      "迁移后收藏、备注和预设会直接读写这些文件。保存时可能整份覆盖原有内容；presets.json 每次保存前会先把原文件备份到 backups 中，user_data.json 也有写前备份。",
+    dataDirKeepTitleBackup: "备份数据",
+    dataDirKeepNoteBackup:
+      "软件会继续把写前备份存进这个文件夹，并清理过旧的 user_data 备份（只保留最新 20 份），原有备份可能被删掉。",
+    dataDirKeepTitleCache: "缓存数据",
+    dataDirKeepNoteCache:
+      "会被当作本软件的缓存直接使用：可能被容量上限淘汰、被「清理在线缓存」删除，或被同名的封面 / 图集文件覆盖。",
+    dataDirKeepTitleRunState: "运行状态",
+    dataDirKeepNoteRunState:
+      "启动时会读取并规范化下载队列：遗留的「下载中 / 已暂停」任务会被标成「已中断」，超过 50 条上限的记录会被截断。",
+    dataDirKeepTitleConfig: "配置与元数据",
+    dataDirKeepNoteConfig:
+      "mod_metadata.json 会在安装或扫描后整份重写；translate_config.json 只有读取路径，不会被改写；session.bin 当前不会被读写，只在你关闭「记住登录」时删除。",
+    dataDirAdoptTitle: "图片缓存接管提示",
+    dataDirAdoptImages:
+      "目标目录已经有图片缓存，而当前数据目录没有。迁移完成后软件会直接使用这个图片目录：其中的 JPG 图片会被当作本软件的缓存，可能被自动缓存淘汰、被手动「清理在线缓存」删掉，或在下载到同名封面时被覆盖。迁移本身不会删除或改动这些图片。",
     dataDirMigrated: "已迁移到 {path}",
     dataDirMissing: "目录当前不可用，已临时回退默认位置",
     dataDirLegacy: "检测到旧版的分目录设置，迁移一次即可统一到这个总目录。",
@@ -1475,6 +1501,7 @@ export default {
         createDirFailed: "无法创建元数据目录 {path}：{error}",
         serializeFailed: "元数据序列化失败：{error}",
         writeFailed: "无法写入元数据文件 {path}：{error}",
+        corrupt: "mod_metadata.json 已损坏或无法读取（{path}）：{error}。为保护原有数据，本次未写入任何内容，请先备份或修复该文件后重试。",
       },
       net: {
         configInvalid: "网络配置无效：{error}",        proxyEmpty: "代理地址不能为空。",
@@ -1607,6 +1634,10 @@ export default {
         createDirFailed: "无法创建预设目录 {path}：{error}",
         serializeFailed: "预设文件序列化失败：{error}",
         writeFailed: "无法写入预设文件 {path}：{error}",
+        corrupt: "presets.json 已损坏或无法读取（{path}）：{error}。为保护原有数据，本次未写入任何内容，请先备份或修复该文件后重试。",
+        saveTmpFailed: "无法写入临时文件（{path}）：{error}。原有文件未被修改。",
+        saveReplaceFailed: "替换 {path} 失败：{error}。原文件与备份均已保留：{backup}",
+        backupVerifyFailed: "备份校验失败（{path}）：备份内容与原始文件不一致（原始 {expected} 字节 / 备份 {actual} 字节），已中止保存，原文件未被修改。",
       },
       game: {
         steamLaunchFailed: "无法通过 Steam 启动游戏：{error}（请确认 Steam 已安装并登录）。",

@@ -8,6 +8,8 @@ use tauri_plugin_window_state::{AppHandleExt, WindowExt};
 
 use serde_json::json;
 
+// R239：单文件原子写入（临时文件 → fsync → rename），供预设与元数据共用
+mod atomic;
 mod cache;
 mod data_dir;
 mod download;
@@ -3643,6 +3645,18 @@ async fn data_dir_view(app: tauri::AppHandle) -> data_dir::DataDirView {
         .unwrap_or_else(|_| data_dir::empty_view())
 }
 
+/// 迁移前的只读预检：目标目录已有哪些同名条目、会搬哪些条目、会不会接管图片缓存。
+/// 全程不创建、不移动、不删除任何文件；正式迁移仍会重新判一遍，前端拿到的结论不作为放行依据。
+#[tauri::command]
+async fn data_dir_precheck(
+    app: tauri::AppHandle,
+    new_path: String,
+) -> Result<data_dir::DataDirPrecheck, String> {
+    tauri::async_runtime::spawn_blocking(move || data_dir::precheck(&app, &new_path))
+        .await
+        .map_err(|e| user_err("dataDir.migrateThreadFailed", json!({ "error": e.to_string() })))?
+}
+
 /// 迁移到新目录：体检 → 预检同名 → 物理移动 → 落盘；任何一步失败自动回滚
 #[tauri::command]
 async fn migrate_data_dir(
@@ -4302,6 +4316,7 @@ pub fn run() {
             reset_cache_dir,
             open_cache_dir,
             data_dir_view,
+            data_dir_precheck,
             migrate_data_dir,
             open_data_dir,
             open_logs_dir,

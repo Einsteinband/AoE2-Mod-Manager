@@ -254,4 +254,29 @@ mod tests {
         assert!(reread.mods.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// R239：预设备份（presets-*.json）与状态备份（mod-status-*.json）落在同一个
+    /// backups/ 目录，user_data 的 20 份清理规则绝不能顺手删掉它们。
+    #[test]
+    fn prune_backups_only_touches_user_data_files() {
+        let dir = std::env::temp_dir().join(format!("aoe2mm-user-prune-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(MAX_BACKUPS + 5) {
+            std::fs::write(dir.join(format!("user_data-{i}.json")), b"{}").unwrap();
+        }
+        std::fs::write(dir.join("presets-1000.json"), b"{}").unwrap();
+        std::fs::write(dir.join("mod-status-1000.json"), b"{}").unwrap();
+
+        prune_backups(&dir);
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let user_files = names.iter().filter(|n| n.starts_with("user_data-")).count();
+        assert_eq!(user_files, MAX_BACKUPS, "user_data 备份应被裁到上限");
+        assert!(names.iter().any(|n| n == "presets-1000.json"), "预设备份不得被清理：{names:?}");
+        assert!(names.iter().any(|n| n == "mod-status-1000.json"), "状态备份不得被清理：{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

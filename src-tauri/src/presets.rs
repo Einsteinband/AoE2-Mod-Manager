@@ -9,10 +9,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::atomic::{self, Stage};
 use crate::user_err;
 
 use crate::scan::{detect_data_mod, now_ms, normalize_key};
@@ -21,6 +23,38 @@ pub const FILE_NAME: &str = "presets.json";
 const BACKUP_DIR: &str = "backups";
 const MAX_NAME_LEN: usize = 40;
 pub const STATUS_FILE: &str = "mod-status.json";
+
+/// 串行化 presets.json 的「读 → 改 → 写」。
+///
+/// 保存预设与删除预设都是整份载入再整份写回，两个入口并发时后写者会覆盖前写者。
+/// 锁只覆盖本模块的写入路径，不跨模块、不覆盖迁移与状态写入，避免变成全局锁。
+static PRESETS_IO_LOCK: Mutex<()> = Mutex::new(());
+
+// ---------------- 测试用的备份损坏注入 ----------------
+//
+// 用 thread-local：只影响当前测试线程与它自己的临时目录，
+// 不会碰到真实 presets.json 或真实备份。
+
+#[cfg(test)]
+thread_local! {
+    static CORRUPT_BACKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 让下一次备份在校验前被篡改成「同长度不同内容」
+#[cfg(test)]
+fn corrupt_backup_for_tests() {
+    CORRUPT_BACKUP.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_corrupt_backup_for_tests() -> bool {
+    CORRUPT_BACKUP.with(|flag| flag.replace(false))
+}
+
+#[cfg(not(test))]
+fn take_corrupt_backup_for_tests() -> bool {
+    false
+}
 
 // ---------------- 数据结构 ----------------
 
@@ -113,8 +147,19 @@ pub fn backups_dir_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 pub fn load(path: &Path) -> Store {
     let Ok(bytes) = fs::read(path) else { return Store::default() };
-    let stripped = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes[..] };
-    serde_json::from_slice::<Store>(stripped).unwrap_or_default()
+    let stripped = strip_bom(&bytes);
+    match serde_json::from_slice::<Store>(stripped) {
+        Ok(store) => store,
+        Err(e) => {
+            // 读取侧保持宽容（界面先按空列表显示），但写入侧会拒绝覆盖损坏文件
+            log::warn!(
+                target: "presets",
+                "presets.json 解析失败（{}）：{e}；读取按空列表处理，保存时会拒绝覆盖",
+                path.display()
+            );
+            Store::default()
+        }
+    }
 }
 
 pub fn load_for_app(app: &tauri::AppHandle) -> Store {
@@ -127,14 +172,164 @@ pub fn load_for_app(app: &tauri::AppHandle) -> Store {
     }
 }
 
+/// 预设备份目录：与 `presets.json` 同根（`<数据根>/backups`）。
+/// 直接从文件路径推导而不再查一次 AppHandle，保证「保存」与「预检」永远指向同一处。
+fn backup_dir_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(dir) => dir.join(BACKUP_DIR),
+        None => PathBuf::from(BACKUP_DIR),
+    }
+}
+
+/// 写前读一次：区分「文件不存在 / 空文件（首次创建）」与「文件存在但解析不了（损坏）」。
+///
+/// 损坏时返回 Err：绝不允许把损坏文件当成空 Store 再整份覆盖——
+/// 那样用户原有的全部预设会在一次普通保存里静默消失。
+fn load_before_write(path: &Path) -> Result<Store, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) => {
+            return Err(user_err(
+                "preset.corrupt",
+                json!({ "path": path.display().to_string(), "error": e.to_string() }),
+            ))
+        }
+    };
+    let stripped = strip_bom(&bytes);
+    if stripped.iter().all(|b| b.is_ascii_whitespace()) {
+        // 0 字节 / 纯空白：没有任何内容会丢，按空 Store 继续
+        return Ok(Store::default());
+    }
+    serde_json::from_slice::<Store>(stripped).map_err(|e| {
+        user_err(
+            "preset.corrupt",
+            json!({ "path": path.display().to_string(), "error": e.to_string() }),
+        )
+    })
+}
+
+/// 写前备份：完整复制原始字节（不解析、不重新序列化），失败即中止本次保存。
+///
+/// 命名 `presets-<ms>.json`（同毫秒重复时追加 `-<n>`）：
+/// - 与 `user_data-*.json`、`mod-status-*.json` 前缀都不同，
+///   不会被 `user_data` 的 20 份清理规则误删；
+/// - 只新建，绝不删除或覆盖已有备份。
+///
+/// 完整性：先读出原始字节 → 原样落盘 → **再读回逐字节比对**。
+/// 只比长度不够——同长度不同内容（截断后又补齐、磁盘坏块、被其他进程改写）
+/// 都会被长度校验放过，等于拿一份坏备份去换掉好文件。
+fn backup_before_write(path: &Path, backup_dir: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        // 首次创建：没有原文件，不伪造备份
+        return Ok(None);
+    }
+    fs::create_dir_all(backup_dir).map_err(|e| {
+        user_err(
+            "preset.backupDirCreateFailed",
+            json!({ "path": backup_dir.display().to_string(), "error": e.to_string() }),
+        )
+    })?;
+
+    // 只读一次：备份内容 = 本次校验基准，避免「复制时读一份、校验时再读另一份」
+    let original = fs::read(path).map_err(|e| {
+        user_err(
+            "preset.corrupt",
+            json!({ "path": path.display().to_string(), "error": e.to_string() }),
+        )
+    })?;
+
+    let ms = now_ms();
+    let mut target = backup_dir.join(format!("presets-{ms}.json"));
+    let mut suffix = 1;
+    while target.exists() {
+        target = backup_dir.join(format!("presets-{ms}-{suffix}.json"));
+        suffix += 1;
+    }
+    if let Err(e) = fs::write(&target, &original) {
+        let _ = fs::remove_file(&target);
+        return Err(user_err(
+            "preset.backupWriteFailed",
+            json!({ "path": target.display().to_string(), "error": e.to_string() }),
+        ));
+    }
+
+    let mut written = match fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = fs::remove_file(&target);
+            return Err(user_err(
+                "preset.backupWriteFailed",
+                json!({ "path": target.display().to_string(), "error": e.to_string() }),
+            ));
+        }
+    };
+    if take_corrupt_backup_for_tests() && !written.is_empty() {
+        // 测试注入：模拟「长度相同、内容不同」的坏备份
+        written[0] ^= 0xFF;
+    }
+    if written != original {
+        let _ = fs::remove_file(&target);
+        return Err(user_err(
+            "preset.backupVerifyFailed",
+            json!({
+                "path": target.display().to_string(),
+                "expected": original.len(),
+                "actual": written.len(),
+            }),
+        ));
+    }
+    Ok(Some(target))
+}
+
+/// 保存 presets.json：**损坏拒绝 → 写前备份 → 原子替换**（R239）。
+///
+/// 顺序刻意如此：
+/// 1. 原文件不可解析直接报错，一个字节都不动（保护迁移后目标目录里已有的预设）；
+/// 2. 原文件存在则先把原始字节复制进 `backups/presets-*.json`，备份失败即中止；
+/// 3. 最后才是「临时文件 → fsync → rename」，失败时原文件与备份都保留。
 pub fn save(path: &Path, store: &Store) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| user_err("preset.createDirFailed", json!({ "path": parent.display().to_string(), "error": e.to_string() })))?;
     }
+
+    load_before_write(path)?;
+
+    let backup_dir = backup_dir_of(path);
+    let backup = backup_before_write(path, &backup_dir)?;
+
     let text = serde_json::to_string_pretty(store)
         .map_err(|e| user_err("preset.serializeFailed", json!({ "error": e.to_string() })))?;
-    fs::write(path, text).map_err(|e| user_err("preset.writeFailed", json!({ "path": path.display().to_string(), "error": e.to_string() })))
+
+    atomic::write_bytes(path, text.as_bytes(), "aoe2mm").map_err(|e| match e.stage {
+        Stage::Rename => user_err(
+            "preset.saveReplaceFailed",
+            json!({
+                "path": path.display().to_string(),
+                "backup": backup
+                    .as_ref()
+                    .map(|b| b.display().to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                "error": e.to_string(),
+            }),
+        ),
+        _ => user_err(
+            "preset.saveTmpFailed",
+            json!({ "path": path.display().to_string(), "error": e.to_string() }),
+        ),
+    })?;
+
+    match &backup {
+        Some(backup) => log::info!(
+            target: "presets",
+            "已写入 {}（写前备份：{}）",
+            path.display(),
+            backup.display()
+        ),
+        None => log::info!(target: "presets", "已创建 {}", path.display()),
+    }
+    Ok(())
 }
 
 /// 按 Path 去重（同名路径只保留第一条），并丢掉连 Path 都没有的条目
@@ -219,6 +414,7 @@ pub fn upsert_for_app(
     items: Vec<PresetItem>,
 ) -> Result<Preset, String> {
     let path = path_for(app)?;
+    let _guard = PRESETS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     let preset = upsert(&mut store, name, items)?;
     save(&path, &store)?;
@@ -228,6 +424,7 @@ pub fn upsert_for_app(
 
 pub fn delete_for_app(app: &tauri::AppHandle, id: &str) -> Result<Store, String> {
     let path = path_for(app)?;
+    let _guard = PRESETS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
     delete(&mut store, id)?;
     save(&path, &store)?;
@@ -2216,6 +2413,199 @@ mod tests {
         let again = apply_items(&status, &dir.join("backups"), &items, true).unwrap();
         assert!(!again.wrote, "已一致时不应写盘");
         assert_eq!(again.skipped_data_mods, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- R239 presets.json 写入安全 ----------------
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aoe2mm-presets-save-{tag}-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn store_with(name: &str) -> Store {
+        let mut store = Store::default();
+        store.presets.push(Preset {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            items: vec![PresetItem {
+                workshop_id: Some(20505),
+                path: "subscribed//20505_A".to_string(),
+                title: "A".to_string(),
+                priority: Some(1),
+                kind: "subscribed".to_string(),
+            }],
+        });
+        store
+    }
+
+    fn backup_files(dir: &Path) -> Vec<String> {
+        let backups = dir.join(BACKUP_DIR);
+        if !backups.exists() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn save_backs_up_original_bytes_before_overwrite() {
+        let dir = tmp_dir("backup");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        save(&path, &store_with("new")).unwrap();
+
+        let names = backup_files(&dir);
+        assert_eq!(names.len(), 1, "应恰好生成一份预设备份：{names:?}");
+        assert!(names[0].starts_with("presets-"), "备份命名必须能区分预设备份：{names:?}");
+        let backup_bytes = fs::read(dir.join(BACKUP_DIR).join(&names[0])).unwrap();
+        assert_eq!(backup_bytes, original.as_bytes(), "备份必须是原文件的原始字节");
+
+        let saved = load(&path);
+        assert_eq!(saved.presets.len(), 1);
+        assert_eq!(saved.presets[0].name, "new", "正式文件应写入新内容");
+        assert!(tmp_leftovers(&dir).is_empty(), "成功路径不留临时文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_aborts_and_keeps_file_when_backup_cannot_be_created() {
+        let dir = tmp_dir("backup-fail");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+        // 用同名文件占住 backups 目录 → create_dir_all 必然失败
+        fs::write(dir.join(BACKUP_DIR), b"not a dir").unwrap();
+
+        let err = save(&path, &store_with("new")).unwrap_err();
+
+        assert!(err.contains("preset.backupDirCreateFailed"), "应是备份目录创建失败：{err}");
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes(), "备份失败必须中止，原文件不变");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_save_without_existing_file_creates_no_fake_backup() {
+        let dir = tmp_dir("first");
+        let path = dir.join(FILE_NAME);
+
+        save(&path, &store_with("first")).unwrap();
+
+        assert!(backup_files(&dir).is_empty(), "首次创建不应伪造备份");
+        assert_eq!(load(&path).presets[0].name, "first");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_corrupt_file() {
+        let dir = tmp_dir("corrupt");
+        let path = dir.join(FILE_NAME);
+        let broken = b"{ this is not json";
+        fs::write(&path, broken).unwrap();
+
+        let err = save(&path, &store_with("new")).unwrap_err();
+
+        assert!(err.contains("preset.corrupt"), "损坏文件必须报 preset.corrupt：{err}");
+        assert_eq!(fs::read(&path).unwrap(), broken, "损坏文件不得被整份覆盖");
+        assert!(backup_files(&dir).is_empty(), "拒绝写入时不必产出备份");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_write_failure_keeps_original_untouched() {
+        let dir = tmp_dir("tmp-fail");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        crate::atomic::fail_next_for_tests(Stage::WriteTmp);
+        let err = save(&path, &store_with("new")).unwrap_err();
+
+        assert!(err.contains("preset.saveTmpFailed"), "临时文件失败应报 saveTmpFailed：{err}");
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes(), "原文件必须保持不变");
+        assert!(tmp_leftovers(&dir).is_empty(), "失败路径必须清掉临时文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_failure_keeps_original_and_backup() {
+        let dir = tmp_dir("rename-fail");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        crate::atomic::fail_next_for_tests(Stage::Rename);
+        let err = save(&path, &store_with("new")).unwrap_err();
+
+        assert!(err.contains("preset.saveReplaceFailed"), "替换失败应报 saveReplaceFailed：{err}");
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes(), "原文件必须保持不变");
+        let names = backup_files(&dir);
+        assert_eq!(names.len(), 1, "替换失败后备份仍须保留：{names:?}");
+        assert_eq!(
+            fs::read(dir.join(BACKUP_DIR).join(&names[0])).unwrap(),
+            original.as_bytes()
+        );
+        assert!(tmp_leftovers(&dir).is_empty(), "失败路径必须清掉临时文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- R239-A 备份完整性补充核查 ----------------
+
+    #[test]
+    fn backup_verify_rejects_same_length_different_content() {
+        let dir = tmp_dir("verify");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        // 注入：备份落盘后在内存里改一个字节，长度完全不变
+        corrupt_backup_for_tests();
+        let err = save(&path, &store_with("new")).unwrap_err();
+
+        assert!(err.contains("preset.backupVerifyFailed"), "同长度不同内容必须被识别：{err}");
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes(), "校验失败时正式文件必须保持不变");
+        assert!(
+            backup_files(&dir).is_empty(),
+            "校验失败的坏备份应被清理，不能留下冒充有效备份：{:?}",
+            backup_files(&dir)
+        );
+        assert!(tmp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_backups_are_never_overwritten() {
+        let dir = tmp_dir("no-clobber");
+        let path = dir.join(FILE_NAME);
+        let original = serde_json::to_string_pretty(&store_with("old")).unwrap();
+        fs::write(&path, &original).unwrap();
+        let backups = dir.join(BACKUP_DIR);
+        fs::create_dir_all(&backups).unwrap();
+        let decoy = backups.join("presets-1.json");
+        fs::write(&decoy, b"{\"keep\":true}").unwrap();
+
+        save(&path, &store_with("new")).unwrap();
+
+        assert_eq!(fs::read(&decoy).unwrap(), b"{\"keep\":true}", "已有备份不得被覆盖");
+        assert_eq!(backup_files(&dir).len(), 2, "新备份应另起名字");
         let _ = fs::remove_dir_all(&dir);
     }
 }

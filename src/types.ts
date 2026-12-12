@@ -266,6 +266,48 @@ export interface DataDirView {
   legacy: boolean;
 }
 
+/**
+ * R238-C：目标目录已有条目的分类（与 Rust `TargetOnlyKind` 一一对应）。
+ * 迁移完成后目标目录就是新的数据根，这些条目会被软件直接读取 / 覆盖 / 清理，
+ * 所以弹窗要按分类给出对应说明。
+ */
+export type DataDirTargetOnlyKind = "cache" | "userData" | "runState" | "backup" | "config";
+
+/** 目标目录已有条目（名字 + 分类） */
+export interface DataDirTargetOnlyItem {
+  name: string;
+  kind: DataDirTargetOnlyKind;
+}
+
+/**
+ * 迁移前的只读预检结果（Rust `data_dir_precheck`）。
+ * 只做「会搬什么 / 搬不了什么」的枚举，不创建、不移动、不删除任何文件；
+ * 真正的迁移会在 Rust 侧重新判一遍，前端结论不作为放行依据。
+ */
+export interface DataDirPrecheck {
+  /** 当前生效的数据目录 */
+  sourcePath: string;
+  /** 用户选中的目标目录 */
+  targetPath: string;
+  /** 源目录存在、可以正常迁移的条目 */
+  movable: string[];
+  /** 源和目标都存在的同名条目：不解决就无法迁移 */
+  conflicts: string[];
+  /** 目标已有、源没有的条目：不搬走、不删除，迁移后留在新目录 */
+  targetOnly: string[];
+  /**
+   * R238-C：`targetOnly` 的带分类镜像（顺序一致）。
+   * 分类只在 Rust 的 `MOVABLE` 表里定义，前端不得另立映射。
+   */
+  targetOnlyItems: DataDirTargetOnlyItem[];
+  /** true = 源没有 image_cache、目标有：迁移后目标图片会被本应用接管 */
+  adoptImages: boolean;
+  /** false = 当前不能迁移（见 problem / conflicts） */
+  ready: boolean;
+  /** 路径级问题（user_err 协议串），非空时 ready 必为 false */
+  problem: string | null;
+}
+
 /** v0.3 预设：一条记录对应 mod-status.json 里的一条 Mods 项 */
 export interface PresetItem {
   /** 文件夹名里的 Workshop ID，本地模组可能为 null 或 0 */

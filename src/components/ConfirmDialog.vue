@@ -16,6 +16,8 @@ const props = defineProps<{
   danger?: boolean;
   /** 左按钮文案；不传则用「取消」（订阅提示这类非取消语义的弹窗可传「我知道了」） */
   cancelLabel?: string;
+  /** true = 只保留左按钮（「这件事现在做不了，只能关掉」的场景） */
+  confirmHidden?: boolean;
 }>();
 
 const emit = defineEmits<{ (e: "confirm"): void; (e: "cancel"): void }>();
@@ -42,12 +44,17 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
       <div class="modal-body">
         <p class="confirm-text">{{ message }}</p>
         <p v-if="detail" class="confirm-detail mono">{{ detail }}</p>
+        <!-- 附加说明区：迁移预检这类需要列清单的弹窗用（可选，不传则完全不渲染） -->
+        <div v-if="$slots.extra" class="confirm-extra">
+          <slot name="extra" />
+        </div>
         <div v-if="error" class="path-error">{{ error }}</div>
         <div class="confirm-actions">
           <button type="button" :disabled="busy" @click="emit('cancel')">
             {{ cancelLabel ?? t("confirm.cancel") }}
           </button>
           <button
+            v-if="!confirmHidden"
             type="button"
             :class="danger === false ? 'primary' : 'danger'"
             :disabled="busy"
@@ -80,6 +87,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   background: var(--bg-canvas);
   border: 1px solid var(--line-soft);
   border-radius: 3px;
+}
+.confirm-extra {
+  display: grid;
+  gap: 6px;
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.7;
+  color: var(--parch-dim);
+  /* 清单型附加内容（数据目录迁移预检）可能很长：
+     限高 + 内部滚动，保证底部确认 / 取消按钮永远不被挤出可视区。
+     目前只有 StorageTab 用到 extra 插槽，其他弹窗不传则完全不渲染。 */
+  max-height: min(46vh, 360px);
+  overflow-y: auto;
+  padding-right: 4px;
 }
 .confirm-actions {
   display: flex;

@@ -178,6 +178,9 @@ fn write_cover_meta(app: &tauri::AppHandle, mod_id: i64, source_url: &str) {
 /// 交给下载逻辑原子覆盖；已有有效缓存不会因为一次失败下载被删除。
 /// 返回 `(图片绝对路径, 边车记录的原始 URL)`；URL 为 None 表示旧缓存无元数据。
 pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<(String, Option<String>)> {
+    // R242：命中时会 touch（写 mtime），按写入路径过门禁；
+    // 迁移期间这里等待，避免拿旧目录路径去改时间戳。
+    let _gate = crate::data_dir::write_guard();
     let path = file_for(app, mod_id).ok()?;
     if !path.is_file() {
         return None;
@@ -194,6 +197,7 @@ pub fn local_for(app: &tauri::AppHandle, mod_id: i64) -> Option<(String, Option<
 
 /// 删除指定 Mod 的本地封面缓存（含边车元数据）；返回是否确实删掉了一个已存在图片文件。
 pub fn remove_for(app: &tauri::AppHandle, mod_id: i64) -> bool {
+    let _gate = crate::data_dir::write_guard();
     let Ok(path) = file_for(app, mod_id) else { return false };
     let removed = match fs::remove_file(&path) {
         Ok(_) => true,
@@ -235,6 +239,8 @@ pub fn store_bytes(app: &tauri::AppHandle, mod_id: i64, bytes: &[u8], source_url
     if bytes.is_empty() {
         return Err(user_err("image.empty", json!({})));
     }
+    // R242：门禁先于路径解析，迁移期间不写旧目录
+    let _gate = crate::data_dir::write_guard();
     let dir = dir_for(app)?;
     fs::create_dir_all(&dir).map_err(|e| user_err("image.createDirFailed", json!({ "error": e.to_string() })))?;
     let final_path = dir.join(format!("{mod_id}.jpg"));
@@ -269,6 +275,8 @@ pub fn gallery_file(app: &tauri::AppHandle, mod_id: i64, url: &str) -> Result<Pa
 
 /// 本地是否已有这张 Gallery 图片；头部魔数无效（0 字节 / HTML 错误页 / 半截文件）按 miss 并清除坏缓存。
 pub fn local_gallery(app: &tauri::AppHandle, mod_id: i64, url: &str) -> Option<String> {
+    // R242：坏缓存会就地删除，属于写入路径
+    let _gate = crate::data_dir::write_guard();
     let path = gallery_file(app, mod_id, url).ok()?;
     if !path.is_file() {
         return None;
@@ -288,6 +296,8 @@ pub fn store_gallery(app: &tauri::AppHandle, mod_id: i64, url: &str, bytes: &[u8
     if bytes.is_empty() {
         return Err(user_err("image.empty", json!({})));
     }
+    // R242：与 store_bytes 同一顺序（门禁先于路径解析）
+    let _gate = crate::data_dir::write_guard();
     let dir = dir_for(app)?;
     fs::create_dir_all(&dir).map_err(|e| user_err("image.createDirFailed", json!({ "error": e.to_string() })))?;
     let hash = gallery_hash(url);
@@ -323,6 +333,7 @@ fn scan_dir(dir: &Path) -> Vec<(SystemTime, u64, PathBuf)> {
 
 /// LRU 淘汰：按 mtime 从旧到新删，直到总量降到上限以下
 pub fn evict(app: &tauri::AppHandle) -> (usize, u64) {
+    let _gate = crate::data_dir::write_guard();
     let Ok(dir) = dir_for(app) else { return (0, 0) };
     let mut files = scan_dir(&dir);
     let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
@@ -357,6 +368,7 @@ pub fn stat(app: &tauri::AppHandle) -> (usize, u64) {
 
 /// 清空图片缓存（设置页「清理在线缓存」会连这里一起清）
 pub fn clear(app: &tauri::AppHandle) -> (usize, u64) {
+    let _gate = crate::data_dir::write_guard();
     let Ok(dir) = dir_for(app) else { return (0, 0) };
     let files = scan_dir(&dir);
     let mut removed = 0usize;

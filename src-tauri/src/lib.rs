@@ -961,6 +961,8 @@ async fn set_network_settings(
     settings::save_for_app(&app, &settings)?;
 
     if !remember_login {
+        // R242：session.bin 在数据根下，删除前先过写入门禁（门禁先于路径解析）
+        let _gate = crate::data_dir::write_guard();
         if let Ok(path) = settings::session_cache_for(&app) {
             let _ = secure::clear(&path);
             log::info!(target: "session-cache", "“记住登录”已关闭，已删除本地会话缓存");
@@ -1208,6 +1210,8 @@ fn set_remember_login(app: tauri::AppHandle, enabled: bool) -> Result<bool, Stri
     }
     // 关闭时顺手清掉旧的 DPAPI 会话缓存，避免“开关关了、磁盘上还留着凭证”
     if !enabled {
+        // R242：删除的是数据根下的 session.bin，先过写入门禁再解析路径
+        let _gate = crate::data_dir::write_guard();
         if let Ok(path) = settings::session_cache_for(&app) {
             if path.exists() {
                 match secure::clear(&path) {
@@ -3322,6 +3326,8 @@ fn save_user_data(
     app: tauri::AppHandle,
     data: user_data::Store,
 ) -> Result<user_data::SaveReport, String> {
+    // R242：门禁先于路径解析（user_data.json 与 backups 都在数据根下）
+    let _gate = crate::data_dir::write_guard();
     let path = user_data::path_for(&app)?;
     let backup_dir = presets::backups_dir_for(&app)?;
     user_data::save(&path, &backup_dir, &data)
@@ -3345,6 +3351,7 @@ fn save_download_queue(
     app: tauri::AppHandle,
     data: download_queue::Snapshot,
 ) -> Result<String, String> {
+    let _gate = crate::data_dir::write_guard();
     let path = download_queue::path_for(&app)?;
     download_queue::save(&path, &data)
 }

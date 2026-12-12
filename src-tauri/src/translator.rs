@@ -761,6 +761,10 @@ fn lock_mem() -> std::sync::MutexGuard<'static, Option<Memory>> {
 }
 
 fn ensure_loaded(app: &tauri::AppHandle) -> Result<std::sync::MutexGuard<'static, Option<Memory>>, String> {
+    // R242：载入过程可能就地重写（迁移旧格式 / 剔除坏条目），因此按写入路径保护。
+    // 门禁在 MEM 之前取，避免「持 MEM 等门禁」与「持门禁等 MEM」形成等待环；
+    // 同一线程内 put() 已取过门禁，这里靠 thread-local 重入，不会重复排队。
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let mut guard = lock_mem();
     let need_reload = match guard.as_ref() {
@@ -850,6 +854,9 @@ pub fn search_titles(app: &tauri::AppHandle, lang: &str) -> std::collections::Ha
 /// 写缓存：成功返回 path 便于日志；失败只记日志，绝不影响翻译结果。
 /// **只写当前语言的槽位**，其它语言的译文原样保留。
 pub fn put(app: &tauri::AppHandle, mod_id: i64, lang: &str, entry: Entry) -> Result<PathBuf, String> {
+    // R242：门禁先于路径解析——迁移期间这次写入要么在迁移前写完，要么等迁移结束后
+    // 解析到新目录再写，不会落回旧目录。
+    let _gate = crate::data_dir::write_guard();
     let mut guard = ensure_loaded(app)?;
     let Some(mem) = guard.as_mut() else {
         return Err(user_err("translate.cacheNotReady", json!({})));
@@ -1883,6 +1890,8 @@ fn ensure_title_loaded(
 }
 
 fn flush_titles(app: &tauri::AppHandle) {
+    // R242：落盘前先过门禁，迁移期间等结束再用新目录里的路径写
+    let _gate = crate::data_dir::write_guard();
     let Ok(mut guard) = ensure_title_loaded(app) else { return };
     let Some(mem) = guard.as_mut() else { return };
     if !mem.dirty {
@@ -2486,9 +2495,36 @@ mod tests {
         }
     }
 
+    /// 确定性等待：轮询共享状态直到满足条件，不用 sleep 猜时序。
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..20_000 {
+            if done() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("等待超时：{what}");
+    }
+
+    /// 两个队列用例都直接读写全局 `QUEUE`，并行跑会互相踩状态。
+    static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn queue_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 五个并发任务都必须拿到执行权，且票号是互不重复的连续区间（不丢票、不重票、不饿死）。
+    ///
+    /// 注意这里的断言**不是**「上报顺序 == 票号顺序」：线程从 `Slot::acquire()`
+    /// 返回到调用 `send()` 之间随时可能被抢占，票号 3 晚于 4 上报是调度结果，
+    /// 不是队列乱序（R242 首次全量运行就是这样假失败 `[0,1,2,4,3]`）。
+    /// 真正的「按票号依次起跑」由下一个用例确定性地验证。
     #[test]
     fn queue_serves_tickets_in_fifo_order() {
         use std::sync::mpsc;
+        let _serial = queue_test_guard();
         let (tx, rx) = mpsc::channel::<u64>();
         let mut handles = Vec::new();
         for _ in 0..5 {
@@ -2496,20 +2532,77 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let slot = Slot::acquire();
                 let ticket = slot.ticket;
-                // 拿到执行权后立即上报票号：上报顺序 == 实际执行顺序
+                // 拿到执行权后立即上报票号
                 tx.send(ticket).unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }));
         }
         drop(tx);
-        let served: Vec<u64> = rx.iter().collect();
+        let mut served: Vec<u64> = rx.iter().collect();
         for handle in handles {
             handle.join().unwrap();
         }
         assert_eq!(served.len(), 5, "五个任务必须都执行到");
+        served.sort_unstable();
         let base = served[0];
         let expected: Vec<u64> = (0..5).map(|i| base + i).collect();
-        assert_eq!(served, expected, "队列必须严格 FIFO（不能饿死后来者）：{served:?}");
+        assert_eq!(served, expected, "五个任务必须拿到互不重复的连续票号：{served:?}");
+    }
+
+    /// 严格 FIFO 的确定性验证：票号没轮到时 `Slot::acquire()` 不得返回，
+    /// 轮到之后必须立刻返回。这里直接制造「serving 落后 next_ticket 一格」的缺口，
+    /// 用 `wait_until` / `recv_timeout` 观察门禁行为，不依赖线程调度顺序。
+    #[test]
+    fn ticket_cannot_start_before_its_turn() {
+        use std::sync::mpsc;
+        let _serial = queue_test_guard();
+
+        // 人为占用一张票（模拟「前一张票还没轮到」）：serving 停在 reserved
+        let reserved = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ticket = queue.next_ticket;
+            queue.next_ticket = queue.next_ticket.saturating_add(1);
+            queue.serving = ticket;
+            ticket
+        };
+
+        let (tx, rx) = mpsc::channel::<u64>();
+        let handle = std::thread::spawn(move || {
+            let slot = Slot::acquire();
+            tx.send(slot.ticket).unwrap();
+            drop(slot);
+        });
+
+        // 等它已经取到票（next_ticket 前进），确认它没有越过尚未轮到的票号。
+        // `serving` 只在 `Slot::acquire()` 内部、拿到 QUEUE 锁后推进，
+        // 所以「serving 仍等于 reserved」就是「它确实还在等」的确定性证据。
+        wait_until("工作线程取号", || {
+            QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).next_ticket
+                == reserved + 2
+        });
+        assert_eq!(
+            QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).serving,
+            reserved,
+            "票号没轮到时不得推进 serving"
+        );
+        assert!(rx.try_recv().is_err(), "票号没轮到时不得进入执行区");
+
+        // 放行 reserved：下一张票必须立刻起跑
+        {
+            let mut queue = QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.serving = reserved + 1;
+            QUEUE_CV.notify_all();
+        }
+        let ticket = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("轮到票号后必须立刻进入执行区");
+        assert_eq!(ticket, reserved + 1, "起跑的必须正好是下一张票");
+        handle.join().unwrap();
+
+        // 队列状态自洽：不留缺口、不留占位
+        let queue = QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(queue.serving, queue.next_ticket);
+        assert_eq!(queue.active, 0);
     }
 
     /// 并发下的安全底线：两次外部请求之间仍按 [`MIN_REQUEST_GAP_MS`] 隔开。

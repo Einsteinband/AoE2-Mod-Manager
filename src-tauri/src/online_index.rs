@@ -984,6 +984,8 @@ fn try_ensure_loaded(
 }
 
 fn flush(app: &tauri::AppHandle) {
+    // R242：门禁在 MEM 之前取（顺序固定：门禁 → MEM / IO_LOCK）
+    let _gate = crate::data_dir::write_guard();
     let Ok(mut guard) = ensure_loaded(app) else { return };
     let Some(mem) = guard.as_mut() else { return };
     if !mem.dirty {

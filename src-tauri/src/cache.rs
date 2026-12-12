@@ -357,6 +357,10 @@ pub fn put_for_app(app: &tauri::AppHandle, key: &str, kind: &str, mut value: Val
         return;
     }
 
+    // R242：门禁必须在**解析路径**之前取得。先 ensure_loaded 再取门禁的话，
+    // 迁移可能刚好在两者之间完成，于是「读的是旧目录、写回的还是旧目录」。
+    // 顺序固定：门禁 → MEM 锁；迁移线程不碰 MEM，不存在等待环。
+    let _gate = crate::data_dir::write_guard();
     let Ok(mut guard) = ensure_loaded(app) else { return };
     let Some(mem) = guard.as_mut() else { return };
     let now = now_ms();
@@ -488,6 +492,8 @@ pub fn all_items_for_app(app: &tauri::AppHandle) -> Vec<Value> {
 }
 
 pub fn clear_for_app(app: &tauri::AppHandle) -> Result<ClearReport, String> {
+    // R242：与 put_for_app 同一顺序——门禁 → MEM / IO 锁
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let display = path.display().to_string();
     let entries_removed = {

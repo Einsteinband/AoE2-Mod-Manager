@@ -224,6 +224,8 @@ fn backup_before_write(path: &Path, backup_dir: &Path) -> Result<Option<PathBuf>
         // 首次创建：没有原文件，不伪造备份
         return Ok(None);
     }
+    // R242：备份写进数据根 backups\；调用方（save）已持门禁时靠 thread-local 重入
+    let _gate = crate::data_dir::write_guard();
     fs::create_dir_all(backup_dir).map_err(|e| {
         user_err(
             "preset.backupDirCreateFailed",
@@ -413,6 +415,8 @@ pub fn upsert_for_app(
     name: &str,
     items: Vec<PresetItem>,
 ) -> Result<Preset, String> {
+    // R242：门禁先于路径解析与 PRESETS_IO_LOCK（顺序：门禁 → 模块锁）
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = PRESETS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
@@ -423,6 +427,7 @@ pub fn upsert_for_app(
 }
 
 pub fn delete_for_app(app: &tauri::AppHandle, id: &str) -> Result<Store, String> {
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = PRESETS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
@@ -555,6 +560,10 @@ fn commit_status(
     raw: &[u8],
     root: &Value,
 ) -> Result<PathBuf, String> {
+    // R242：备份落在数据根的 backups\ 下，属于数据根写入。
+    // 这里是所有 mod-status 备份的唯一落点，门禁放在叶子层可以一次覆盖
+    // set_enabled / batch / reorder / apply / register 等全部调用方。
+    let _gate = crate::data_dir::write_guard();
     fs::create_dir_all(backup_dir).map_err(|e| {
         user_err(
             "preset.backupDirCreateFailed",

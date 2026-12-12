@@ -17,7 +17,7 @@
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use tauri::Manager;
 
@@ -28,7 +28,7 @@ use crate::user_err;
 ///
 /// 只描述**真实调用链**里的行为，不描述想象中的风险：
 /// - `Cache`：可重建，可能被容量上限淘汰 / 被「清理在线缓存」删除 / 被同名文件覆盖；
-/// - `UserData`：用户主动产生的数据，保存时可能整份覆盖（`presets.json` 无写前备份）；
+/// - `UserData`：用户主动产生的数据，保存时可能整份覆盖（`presets.json` 保存前会先备份）；
 /// - `RunState`：运行状态，启动时会被规范化（下载队列的「下载中 / 暂停」→「已中断」）；
 /// - `Backup`：备份数据，软件会继续往里写，且清理机制会删旧备份；
 /// - `Config`：配置与元数据，行为各异（`mod_metadata.json` 整份重写，
@@ -72,6 +72,10 @@ static DATA_DIR_OVERRIDE: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 /// 迁移进行中的标记：为 true 时缓存写入不落盘（内存态照常），
 /// 避免「文件已经搬到新盘、写入又落回旧盘」产生双写脏数据。
+///
+/// R242 起这不再是主要防线——所有数据根写入都必须先过 [`write_guard`]，
+/// 迁移持独占门禁期间它们会**阻塞**而不是静默跳过；此标记只保留给
+/// 来不及接入门禁的缓存落盘路径做兜底日志。
 static MIGRATING: Mutex<bool> = Mutex::new(false);
 
 /// 迁移是否正在进行（cache.rs / translator.rs 等写入方可以据此跳过落盘）
@@ -85,6 +89,147 @@ fn set_migrating(flag: bool) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = flag;
 }
+
+// ---------------- 统一存储写入门禁（R242） ----------------
+//
+// 语义：普通业务写入取**共享**，数据目录迁移取**独占**。
+// - 迁移开始前，已经在写的业务操作必须先跑完（独占等待 shared == 0）；
+// - 迁移期间，新的业务写入在门禁上等待，不会落到旧目录；
+// - 迁移成功、失败、回滚失败，都由 RAII 释放，不会永久锁死写入。
+//
+// 为什么不用 `RwLock`：std 的 `RwLock` 在 Windows（SRWLock）上不保证写优先，
+// 持续的读/写请求可能让迁移长时间拿不到独占；这里用 Mutex + Condvar 显式实现，
+// 迁移一旦开始等待，新的共享请求就会被 `migrating` 挡住。
+
+struct GateState {
+    /// 迁移是否已申请独占（申请后新写入必须等待）
+    migrating: bool,
+    /// 当前持有共享保护的线程数
+    writers: usize,
+}
+
+static GATE: Mutex<GateState> = Mutex::new(GateState { migrating: false, writers: 0 });
+static GATE_CV: Condvar = Condvar::new();
+
+thread_local! {
+    /// 同一线程内可重入：外层已经拿到共享保护时，内层只加计数不再排队
+    /// （例如 `translator::put` → `ensure_loaded`，`flush_titles` → `write_title_store`）。
+    static WRITE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn gate_lock() -> std::sync::MutexGuard<'static, GateState> {
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 业务写入的共享保护。持有期间迁移不会开始；Drop 时（含错误返回）自动释放。
+///
+/// **获取顺序**：先取本门禁，再取各模块自己的 `*_IO_LOCK` / `MEM`。
+/// 反向（先拿模块锁再等门禁）会与迁移线程形成等待环，禁止。
+///
+/// **线程亲和**：`WRITE_DEPTH` 是 thread-local，所以本 guard 必须绑在获取它的
+/// 那个线程上释放。`PhantomData<*const ()>`（裸指针不是 `Send`/`Sync`）让它在
+/// 类型层面就**不能被移进别的线程**：否则原线程的深度会永远停在 1，之后该线程
+/// 的写入会走「重入」快路径、不再计入 `writers`，等于静默绕过门禁。
+/// 这条约束同时挡住「在异步任务里取到 guard 再跨 `.await`」——含 `WriteGuard`
+/// 的 future 不再是 `Send`，`#[tauri::command] async fn` 会当场编译失败。
+pub struct WriteGuard {
+    /// true = 本 guard 是外层，持有 `writers` 计数；false = 同线程内层重入
+    owns: bool,
+    /// 只用于把 guard 钉在获取线程上（见类型注释），不携带数据
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+/// 进入业务写入保护区（可重入）
+pub fn write_guard() -> WriteGuard {
+    if WRITE_DEPTH.with(|depth| depth.get()) > 0 {
+        WRITE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        return WriteGuard {
+            owns: false,
+            _thread_bound: std::marker::PhantomData,
+        };
+    }
+    let mut state = gate_lock();
+    while state.migrating {
+        state = GATE_CV
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    state.writers += 1;
+    drop(state);
+    WRITE_DEPTH.with(|depth| depth.set(1));
+    WriteGuard {
+        owns: true,
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        let depth = WRITE_DEPTH.with(|cell| {
+            let value = cell.get();
+            cell.set(value.saturating_sub(1));
+            value
+        });
+        if !self.owns {
+            return;
+        }
+        debug_assert!(depth <= 1, "外层 guard 必须在所有内层 guard 之后释放");
+        let mut state = gate_lock();
+        state.writers = state.writers.saturating_sub(1);
+        if state.writers == 0 {
+            GATE_CV.notify_all();
+        }
+    }
+}
+
+/// 迁移的独占保护：申请后新的写入会等待，已开始的写入先跑完。
+///
+/// **迁移线程自己绝不能持有 [`WriteGuard`]**（会自锁）；迁移路径上调用的
+/// 函数也不得进入写入保护区——迁移内部的 `refresh` / `view` / asset 白名单
+/// 都刻意不加门禁。
+pub struct MigrateGuard;
+
+/// 取得迁移独占保护（RAII：成功、失败、回滚失败都由 Drop 释放）
+///
+/// 迁移线程若自己还持着 [`WriteGuard`]，等 `writers == 0` 就是等自己，必然自锁。
+/// 这里用**运行时**断言（不是 `debug_assert`）：release 构建下同样生效，
+/// 把「静默卡死」变成一条带原因的明确失败。
+pub fn migrate_guard() -> MigrateGuard {
+    assert_eq!(
+        WRITE_DEPTH.with(|depth| depth.get()),
+        0,
+        "迁移线程不得在持有写入保护时申请独占（会等自己而自锁）"
+    );
+    let mut state = gate_lock();
+    while state.migrating {
+        state = GATE_CV
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    state.migrating = true;
+    while state.writers > 0 {
+        state = GATE_CV
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    MigrateGuard
+}
+
+impl Drop for MigrateGuard {
+    fn drop(&mut self) {
+        let mut state = gate_lock();
+        state.migrating = false;
+        GATE_CV.notify_all();
+    }
+}
+
+/// 门禁当前状态：`(migrating, writers)`。只给测试用。
+#[cfg(test)]
+fn gate_snapshot() -> (bool, usize) {
+    let state = gate_lock();
+    (state.migrating, state.writers)
+}
+
 
 /// 目录「能不能用」：必须真实存在且是文件夹。
 /// 配置里写坏的路径、被手动删掉的目录、没插上的移动硬盘，一律当作「没配」。
@@ -589,6 +734,9 @@ fn run_plan(
 /// 迁移到新目录：校验 → 移动 → 落盘配置 → 刷新内存与 asset 白名单。
 /// 任何一步失败都回滚已移动的条目，并返回可直接展示给用户的中文原因。
 pub fn migrate(app: &tauri::AppHandle, new_path: &str) -> Result<DataDirView, String> {
+    // R242：从取旧路径开始就持独占——已有的业务写入先跑完，新的写入在此期间等待。
+    // 成功、失败、回滚失败都由 RAII 释放；回滚仍在门禁内完成，避免「刚回滚一半又被写入」。
+    let _gate = migrate_guard();
     let old_root = data_root(app)?;
     let new_root = prepare_target(new_path)?;
 
@@ -1251,5 +1399,240 @@ mod tests {
         assert_eq!(fs::read(dst.join("user_data.json")).unwrap(), b"{\"fav\":\"dst\"}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // ---------------- R242：统一写入门禁 ----------------
+
+    /// 确定性等待：轮询共享状态直到满足条件。不使用 sleep 排序，
+    /// 只等「对端已经把自己的状态写进门禁」这个可观测事实。
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..20_000 {
+            if done() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("等待超时：{what}");
+    }
+
+    /// 迁移等已有写入：业务写入持共享保护时，迁移不得进入文件搬运阶段。
+    #[test]
+    fn migration_waits_for_writers_already_inside() {
+        let writer = write_guard();
+        assert_eq!(gate_snapshot(), (false, 1));
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (granted_tx, granted_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _gate = migrate_guard();
+            granted_tx.send(()).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        // 迁移线程已申请独占（migrating = true），但必须卡在 writers > 0
+        wait_until("迁移申请独占", || gate_snapshot().0);
+        assert_eq!(gate_snapshot(), (true, 1), "迁移不得在写入未结束时拿到独占");
+        assert!(granted_rx.try_recv().is_err(), "写入没结束，迁移不该已经拿到门禁");
+
+        drop(writer);
+        granted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("写入释放后迁移必须立刻拿到独占");
+        handle.join().unwrap();
+        wait_until("迁移释放门禁", || gate_snapshot() == (false, 0));
+    }
+
+    /// 迁移期间阻止新写入；迁移成功释放后写入恢复。
+    #[test]
+    fn migration_blocks_new_writers_until_released() {
+        let gate = migrate_guard();
+        assert_eq!(gate_snapshot(), (true, 0));
+
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            attempt_tx.send(()).unwrap();
+            let _gate = write_guard();
+            // 拿到共享保护时迁移必须已经退出
+            assert!(!gate_snapshot().0, "迁移期间写入不得进入保护区");
+            done_tx.send(()).unwrap();
+        });
+
+        attempt_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "迁移持独占期间，新写入必须被挡住"
+        );
+        assert_eq!(gate_snapshot(), (true, 0));
+
+        drop(gate);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("迁移释放后写入必须恢复");
+        handle.join().unwrap();
+        wait_until("写入释放", || gate_snapshot() == (false, 0));
+    }
+
+    /// 迁移失败（回滚完成后）也要释放门禁：用 panic 模拟最坏的提前返回。
+    #[test]
+    fn failed_migration_still_releases_the_gate() {
+        let outcome = std::panic::catch_unwind(|| {
+            let _gate = migrate_guard();
+            panic!("模拟迁移中途失败");
+        });
+        assert!(outcome.is_err(), "测试自身的 panic 必须被捕获");
+        assert_eq!(gate_snapshot(), (false, 0), "失败路径不得把门禁永久锁死");
+
+        let _gate = write_guard();
+        assert_eq!(gate_snapshot(), (false, 1), "失败后写入必须恢复正常");
+    }
+
+    /// 回滚失败也如实返回错误，且门禁不残留。
+    #[test]
+    fn rollback_failure_keeps_gate_reusable() {
+        let base = temp_dir("gate-rollback-failed");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // 两个条目：第一个搬成功、第二个失败 → 才会真的进入回滚
+        fs::write(src.join("online_cache.json"), b"cache").unwrap();
+        fs::write(src.join("download_queue.json"), b"queue").unwrap();
+        let dst = base.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+        let plan = plan_migration(&src, &dst).unwrap();
+        assert_eq!(plan.items.len(), 2);
+
+        let _gate = migrate_guard();
+        let mut calls = 0;
+        let err = run_plan(
+            &plan,
+            &mut |from, to| {
+                calls += 1;
+                if calls == 1 {
+                    move_entry(from, to)
+                } else {
+                    Err("第二条移动失败".to_string())
+                }
+            },
+            &mut |_, _| Err("回滚也失败".to_string()),
+            &mut || Ok(()),
+        )
+        .expect_err("必须如实返回失败");
+        assert!(err.contains("回滚也失败"), "回滚失败必须出现在错误里：{err}");
+        drop(_gate);
+
+        assert_eq!(gate_snapshot(), (false, 0));
+        let _writer = write_guard();
+        assert_eq!(gate_snapshot(), (false, 1));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 同一线程可重入：嵌套不会重复计数，也不会自锁。
+    #[test]
+    fn write_guard_is_reentrant_in_one_thread() {
+        let outer = write_guard();
+        assert_eq!(gate_snapshot(), (false, 1));
+        {
+            let _inner = write_guard();
+            assert_eq!(gate_snapshot(), (false, 1), "嵌套只算一次共享保护");
+        }
+        assert_eq!(gate_snapshot(), (false, 1), "内层释放后外层仍然持有");
+        drop(outer);
+        assert_eq!(gate_snapshot(), (false, 0));
+    }
+
+    /// 迁移线程自己持着写入保护时申请独占：必须**立刻失败**（panic），
+    /// 不能变成「等自己」的静默卡死；release 构建同样生效（用 `assert!` 不是 `debug_assert!`）。
+    #[test]
+    fn migrate_guard_refuses_to_wait_for_itself() {
+        let writer = write_guard();
+        let outcome = std::panic::catch_unwind(|| {
+            let _gate = migrate_guard();
+        });
+        assert!(outcome.is_err(), "持有写入保护时申请独占必须被拒绝");
+        drop(writer);
+        assert_eq!(gate_snapshot(), (false, 0), "被拒绝后门禁不能被弄脏");
+        // 拒绝之后迁移仍然可以用（拒绝路径没有留下 migrating）
+        let gate = migrate_guard();
+        assert_eq!(gate_snapshot(), (true, 0));
+        drop(gate);
+        assert_eq!(gate_snapshot(), (false, 0));
+    }
+
+    /// 并发：多写入线程与迁移线程竞争，任何时刻都不会出现「写入与迁移同时在保护区」。
+    #[test]
+    fn concurrent_writers_and_migration_never_overlap() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let overlap = Arc::new(AtomicBool::new(false));
+        // 「迁移正在独占区内」：由迁移线程在拿到独占后置位、释放前置回。
+        // 注意不能用 `migrating` 判断重叠——它表示「已申请」，允许短暂地与
+        // 已在保护区内的写入共存（迁移正在等它们跑完）。
+        let in_migration = Arc::new(AtomicBool::new(false));
+        let writer_loops = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..4 {
+            let overlap = Arc::clone(&overlap);
+            let in_migration = Arc::clone(&in_migration);
+            let writer_loops = Arc::clone(&writer_loops);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let _gate = write_guard();
+                    // 能拿到共享保护 ⇒ 迁移此刻不可能在独占区内
+                    if in_migration.load(Ordering::SeqCst) {
+                        overlap.store(true, Ordering::SeqCst);
+                    }
+                    writer_loops.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let migrator = std::thread::spawn({
+            let in_migration = Arc::clone(&in_migration);
+            move || {
+                for _ in 0..40 {
+                    let gate = migrate_guard();
+                    assert_eq!(gate_snapshot().1, 0, "独占期间共享计数必须为 0");
+                    in_migration.store(true, Ordering::SeqCst);
+                    in_migration.store(false, Ordering::SeqCst);
+                    drop(gate);
+                }
+            }
+        });
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        migrator.join().unwrap();
+
+        assert!(!overlap.load(Ordering::SeqCst), "写入不得与迁移同时进入保护区");
+        assert_eq!(writer_loops.load(Ordering::SeqCst), 800);
+        assert_eq!(gate_snapshot(), (false, 0));
+    }
+
+    /// 锁顺序：先门禁后模块锁（模拟 PRESETS_IO_LOCK / METADATA_IO_LOCK）不会自锁。
+    #[test]
+    fn gate_then_module_lock_does_not_deadlock() {
+        use std::sync::{Arc, Mutex};
+
+        let module_lock = Arc::new(Mutex::new(0usize));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let module_lock = Arc::clone(&module_lock);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    let _gate = write_guard();
+                    let mut value = module_lock.lock().unwrap();
+                    *value += 1;
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("门禁 → 模块锁的顺序不得死锁");
+        }
+        assert_eq!(*module_lock.lock().unwrap(), 400);
+        assert_eq!(gate_snapshot(), (false, 0));
     }
 }

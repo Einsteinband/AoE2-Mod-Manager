@@ -236,6 +236,8 @@ pub fn save(path: &Path, store: &Store) -> Result<(), String> {
 
 /// 记录一次成功安装（合并写入，不覆盖其他模组的条目）
 pub fn upsert_for_app(app: &tauri::AppHandle, meta: ModMeta) -> Result<PathBuf, String> {
+    // R242：门禁必须在路径解析与 METADATA_IO_LOCK 之前（顺序：门禁 → 模块锁）
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
@@ -247,6 +249,7 @@ pub fn upsert_for_app(app: &tauri::AppHandle, meta: ModMeta) -> Result<PathBuf, 
 
 /// 卸载后删除该模组的元数据条目；返回是否真的删掉了（本来就没有 = false）
 pub fn remove_for_app(app: &tauri::AppHandle, mod_id: i64) -> Result<bool, String> {
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
@@ -271,6 +274,7 @@ pub fn upsert_local_for_app(
     title: &str,
     source: &str,
 ) -> Result<PathBuf, String> {
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);
@@ -294,6 +298,7 @@ pub fn upsert_local_for_app(
 
 /// 卸载本地模组后按文件夹名删除元数据（覆盖 local:: key）
 pub fn remove_local_for_app(app: &tauri::AppHandle, folder_name: &str) -> Result<bool, String> {
+    let _gate = crate::data_dir::write_guard();
     let path = path_for(app)?;
     let _guard = METADATA_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(&path);

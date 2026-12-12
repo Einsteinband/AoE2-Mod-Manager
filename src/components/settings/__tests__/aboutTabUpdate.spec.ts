@@ -585,3 +585,101 @@ describe("下载源说明（R223 / R225）", () => {
     expect(wrapper.find(".about-app-source").exists()).toBe(false);
   });
 });
+
+/**
+ * R226：下载完成后再次检查（upToDate / 失败 / 检查中）不得让安装入口消失。
+ *
+ * 旧实现把整块更新区挂在 `updateAvailable`（检查结论）上，
+ * 一旦结论变成 upToDate 就连「立即安装」一起消失。这里断言的是**用户可见的按钮**。
+ */
+describe("已下载安装包与检查结论独立（R226）", () => {
+  const PENDING = {
+    version: "0.6.5",
+    fileName: "aoe2mm-update-0.6.5-setup.exe",
+    path: "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.5-setup.exe",
+    sizeBytes: 3_695_212,
+    downloadedAt: 1_700_000_000_000,
+  };
+
+  const UP_TO_DATE_GITHUB = {
+    status: "done",
+    hasUpdate: false,
+    latestVersion: "0.6.5",
+    currentVersion: "0.6.5",
+    releaseUrl: "",
+    releaseName: "v0.6.5",
+    publishedAt: null,
+    notes: null,
+  };
+
+  it("检查结果是 upToDate，但已下载安装包仍显示「立即安装 / 打开文件所在目录」", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: null,
+      github: UP_TO_DATE_GITHUB,
+      view: {
+        stage: "readyToInstall",
+        receivedBytes: PENDING.sizeBytes,
+        totalBytes: PENDING.sizeBytes,
+        version: "0.6.5",
+        message: null,
+        pending: PENDING,
+      },
+    });
+
+    const installNow = findByText(wrapper, "update.autoInstallNow");
+    const openFolder = findByText(wrapper, "update.openFolder");
+    expect(installNow).not.toBeNull();
+    expect(openFolder).not.toBeNull();
+    expect(installNow!.attributes("disabled")).toBeUndefined();
+    expect(wrapper.text()).toContain("update.packagePath");
+    // 已完成下载时不再出现「下载更新」，也不显示下载源
+    expect(findByText(wrapper, "update.autoStart")).toBeNull();
+    expect(wrapper.find(".about-app-source").exists()).toBe(false);
+  });
+
+  it("检查进行中（stage=checking）时安装入口仍在，标题仍是「下载完成」", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: null,
+      github: { ...UP_TO_DATE_GITHUB, status: "checking" },
+      view: {
+        stage: "checking",
+        receivedBytes: PENDING.sizeBytes,
+        totalBytes: PENDING.sizeBytes,
+        version: "0.6.5",
+        message: null,
+        pending: PENDING,
+      },
+    });
+
+    expect(findByText(wrapper, "update.autoInstallNow")).not.toBeNull();
+    expect(findByText(wrapper, "update.openFolder")).not.toBeNull();
+    expect(wrapper.text()).toContain("update.downloadedTitle");
+  });
+
+  it("没有下载包时：upToDate 不出现任何安装入口", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: null,
+      github: UP_TO_DATE_GITHUB,
+      view: null,
+    });
+
+    expect(findByText(wrapper, "update.autoInstallNow")).toBeNull();
+    expect(findByText(wrapper, "update.openFolder")).toBeNull();
+    expect(wrapper.find(".about-app-actions").exists()).toBe(false);
+  });
+
+  it("没有下载包且检查失败：不出现虚假的安装入口", async () => {
+    const { wrapper } = await mountAbout({
+      kind: "installed",
+      installable: null,
+      github: { ...UP_TO_DATE_GITHUB, status: "failed" },
+      view: null,
+    });
+
+    expect(findByText(wrapper, "update.autoInstallNow")).toBeNull();
+    expect(findByText(wrapper, "update.openFolder")).toBeNull();
+  });
+});

@@ -1037,3 +1037,184 @@ describe("取消启动自动恢复（R225）", () => {
     expect(controller.api.canStartAppUpdate.value).toBe(true);
   });
 });
+
+/**
+ * R226：已下载安装包与更新检查相互独立（回归）。
+ *
+ * 之前的缺陷：下载完成后再点「检查更新」，若结果为 upToDate / 失败，
+ * `updateConclusion` 变 null，设置页整块更新区与通知面板一起消失，
+ * 已验签的安装包失去「立即安装」入口。这里锁定的是**实际状态与操作入口**，
+ * 不是某个布尔值本身。
+ */
+describe("已下载安装包不受检查结果影响（R226）", () => {
+  const PENDING_SIZE = 3_695_212;
+  const PENDING_PATH =
+    "C:\\Users\\x\\AppData\\Roaming\\com.aoe2.modmanager\\update_pending\\aoe2mm-update-0.6.5-setup.exe";
+
+  function pendingOf(version = "0.6.5") {
+    return {
+      version,
+      fileName: `aoe2mm-update-${version}-setup.exe`,
+      path: PENDING_PATH.replace("0.6.5", version),
+      sizeBytes: PENDING_SIZE,
+      downloadedAt: 1_700_000_000_000,
+    };
+  }
+
+  function readySnapshot(version = "0.6.5"): UpdateSnapshot {
+    return {
+      ...snapshot("readyToInstall", version),
+      receivedBytes: PENDING_SIZE,
+      totalBytes: PENDING_SIZE,
+      pending: pendingOf(version),
+    };
+  }
+
+  async function bootReady(version = "0.6.5") {
+    const controller = await bootInstalled("installed", {
+      authority: true,
+      manifestVersion: version,
+    });
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot(version));
+    return controller;
+  }
+
+  it("下载完成后再检查得到 upToDate：安装入口与面板都还在", async () => {
+    const controller = await bootReady();
+    // GitHub 明确说没有更新（正式构建语义）；清单刷新也说没有可安装版本
+    checkUpdateMock.mockResolvedValueOnce({
+      currentVersion: "0.6.5",
+      latestVersion: "0.6.5",
+      hasUpdate: false,
+      releaseUrl: "",
+      releaseName: "v0.6.5",
+      publishedAt: null,
+      notes: null,
+    });
+    updateCheckMock.mockResolvedValueOnce({
+      available: false,
+      version: null,
+      currentVersion: "0.6.5",
+      notes: null,
+      publishedAt: null,
+    });
+    await controller.api.checkUpdateNow();
+    await controller.api.refreshInstallable();
+    pushState?.(readySnapshot());
+
+    expect(controller.api.updateState.value.status).toBe("upToDate");
+    // 安装包事实仍在
+    expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
+    expect(controller.api.canInstallPending.value).toBe(true);
+    // 设置页读到的快照仍在（appUpdateView），面板内容仍在
+    expect(controller.api.appUpdateView.value?.pending?.version).toBe("0.6.5");
+    expect(controller.api.updatePanelVisible.value).toBe(true);
+    expect(controller.api.updateNoticeView.value?.version).toBe("0.6.5");
+
+    await controller.api.installPendingUpdate();
+    expect(updateInstallPendingMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("下载完成后再检查到更高版本：旧包保留，展示的仍是旧包自己的版本", async () => {
+    const controller = await bootReady();
+    updateCheckMock.mockResolvedValueOnce({
+      available: true,
+      version: "0.6.6",
+      currentVersion: "0.6.5",
+      notes: null,
+      publishedAt: null,
+    });
+    await controller.api.refreshInstallable();
+    pushState?.({ ...readySnapshot(), version: "0.6.6" });
+
+    // 结论更新到 0.6.6，但已下载包仍是 0.6.5，路径不变
+    expect(controller.api.updateState.value.version).toBe("0.6.6");
+    expect(controller.api.updateSnapshot.value.pending?.version).toBe("0.6.5");
+    expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
+    expect(controller.api.canInstallPending.value).toBe(true);
+    // 安装入口展示的版本来自安装包本身，不冒充新版本
+    expect(controller.api.pendingNotice.value?.version).toBe("0.6.5");
+    expect(controller.api.updateConclusion.value?.version).toBe("0.6.6");
+  });
+
+  it("下载完成后再检查失败：安装包与入口保留", async () => {
+    const controller = await bootReady();
+    checkUpdateMock.mockRejectedValueOnce(new Error("offline"));
+    await controller.api.checkUpdateNow().catch(() => undefined);
+    updateCheckMock.mockRejectedValueOnce(new Error("manifest 404"));
+    await controller.api.refreshInstallable();
+    pushState?.({ ...readySnapshot(), stage: "failed" });
+
+    expect(controller.api.updateState.value.status).toBe("failed");
+    expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(controller.api.updatePanelVisible.value).toBe(true);
+    expect(controller.api.updateNoticeView.value?.version).toBe("0.6.5");
+  });
+
+  it("检查过程中：安装包不消失，检查结束后恢复可安装", async () => {
+    const controller = await bootReady();
+    pushState?.({ ...snapshot("checking", "0.6.5"), pending: pendingOf() });
+
+    expect(controller.api.appUpdateView.value?.pending?.path).toBe(PENDING_PATH);
+    expect(controller.api.updatePanelVisible.value).toBe(true);
+    // 检查任务占用后端单任务闸门：按钮短暂禁用，但入口还在
+    expect(controller.api.canInstallPending.value).toBe(false);
+
+    pushState?.(readySnapshot());
+    expect(controller.api.canInstallPending.value).toBe(true);
+  });
+
+  it("没有安装包时：upToDate 与检查失败都不出现安装入口", async () => {
+    const controller = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.5" });
+    await controller.api.refreshInstallable();
+    const upToDate = await bootInstalled("installed", { authority: true, manifestVersion: "0.6.4" });
+
+    expect(controller.api.canInstallPending.value).toBe(false);
+    expect(upToDate.api.canInstallPending.value).toBe(false);
+    expect(controller.api.appUpdateView.value?.pending ?? null).toBeNull();
+  });
+
+  it("开始新的下载：旧包立刻让位，完成前不显示成已下载", async () => {
+    const controller = await bootReady();
+    pushState?.({
+      stage: "downloading",
+      receivedBytes: 1024,
+      totalBytes: PENDING_SIZE,
+      version: "0.6.6",
+      message: null,
+      pending: null,
+    });
+
+    expect(controller.api.updateSnapshot.value.pending).toBeNull();
+    expect(controller.api.canInstallPending.value).toBe(false);
+    expect(controller.api.appUpdateView.value?.stage).toBe("downloading");
+
+    pushState?.(readySnapshot("0.6.6"));
+    expect(controller.api.updateNoticeView.value?.version).toBe("0.6.6");
+    expect(controller.api.pendingNotice.value?.version).toBe("0.6.6");
+  });
+
+  it("安装成功后：安装包状态按后端快照清理，入口消失", async () => {
+    const controller = await bootReady();
+    updateInstallPendingMock.mockResolvedValueOnce("installed");
+    await controller.api.installPendingUpdate();
+    pushState?.(snapshot("completed", "0.6.5"));
+
+    expect(controller.api.updateSnapshot.value.pending).toBeNull();
+    expect(controller.api.canInstallPending.value).toBe(false);
+    expect(controller.api.appUpdateView.value?.pending ?? null).toBeNull();
+  });
+
+  it("用户关掉下载完成提示后：面板收起，但设置页入口与安装包都保留", async () => {
+    const controller = await bootReady();
+    setNotice(controller, "0.6.5");
+    controller.api.dismissUpdateNotice();
+
+    expect(controller.api.updatePanelVisible.value).toBe(false);
+    expect(controller.api.updateSnapshot.value.pending?.path).toBe(PENDING_PATH);
+    expect(controller.api.canInstallPending.value).toBe(true);
+    expect(controller.api.appUpdateView.value?.pending?.path).toBe(PENDING_PATH);
+  });
+});

@@ -15,7 +15,7 @@
  * 现在 `useLocalUpdate`（本地页）与 `useAppUpdate`（设置页等只读消费方）
  * 拿到的是同一个控制器，整个应用只订阅一次、只探测一次。
  */
-import { ref, computed, type ComputedRef } from "vue";
+import { ref, computed, watch, type ComputedRef } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   checkUpdate,
@@ -238,6 +238,14 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   /** 用户已经启动过应用内更新：此后才展示下载 / 验签 / 安装进度 */
   const installStarted = ref(false);
 
+  /**
+   * R226：用户关掉了「下载完成」提示。
+   *
+   * 只影响通知面板是否展示，**不影响**安装包本身，也不影响设置页入口；
+   * 换成另一个安装包（重新下载 / 换版本）时自动恢复为「未关闭」。
+   */
+  const pendingNoticeDismissed = ref(false);
+
   /** 命令已经发出但 Rust 还没推回第一个状态（挡连点，避免并行发起两次下载） */
   const appUpdateRequesting = ref(false);
 
@@ -307,6 +315,65 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
   );
 
   /**
+   * R226：本次运行是否已经有一个「验签通过的安装包」。
+   *
+   * 这是**独立事实**，不参与「有没有更新」的判定：
+   * 检查得到 upToDate / 检查失败 / 断网，都不会让它变 false；
+   * 只有开始新的下载（后端 `forget_pending()`）或安装完成才会清空。
+   */
+  const hasPendingPackage = computed<boolean>(() => updateSnapshot.value.pending !== null);
+
+  /**
+   * R226：「下载完成」自己的展示内容。
+   *
+   * 版本取安装包自己的版本（`pending.version`），**绝不**换成检查结果里的更高版本，
+   * 否则会出现「已下载 v0.6.5」被写成「v0.6.6」的错误标注。
+   */
+  const pendingNotice = computed<UpdateNotice | null>(() => {
+    const pending = updateSnapshot.value.pending;
+    if (!pending) return null;
+    const conclusion = updateConclusion.value;
+    return {
+      version: pending.version,
+      currentVersion: updateState.value.currentVersion,
+      releaseUrl: conclusion?.releaseUrl ?? MANIFEST_NOTICE_RELEASE_URL,
+      notes: conclusion?.notes ?? null,
+      releaseName: `v${pending.version}`,
+      publishedAt: conclusion?.publishedAt ?? null,
+    };
+  });
+
+  /**
+   * R226：通知面板展示内容（唯一来源）。
+   *
+   * 只要本次运行有验签通过的安装包，就以「这个包」为准（版本取 `pending.version`）；
+   * 否则依次退回检查结论、GitHub 通知。这样面板标题不会出现「写着 v0.6.6、
+   * 点安装装的是 v0.6.5」的错位。
+   */
+  const updateNoticeView = computed<UpdateNotice | null>(
+    () => pendingNotice.value ?? updateConclusion.value ?? updateNotice.value,
+  );
+
+  /**
+   * R226：通知面板是否展示。
+   *
+   * - 有安装包：由「用户是否关掉过这条提示」决定（关闭只收提示，不删包）；
+   * - 没有安装包：沿用旧闸门（有 GitHub/清单通知且有可展示内容）。
+   */
+  const updatePanelVisible = computed<boolean>(() => {
+    if (hasPendingPackage.value) return !pendingNoticeDismissed.value;
+    return updateNotice.value !== null && updateNoticeView.value !== null;
+  });
+
+  // 换了另一个安装包（重新下载 / 换版本）：上一条「关闭」不再适用
+  watch(
+    () => updateSnapshot.value.pending?.path ?? null,
+    (next, prev) => {
+      if (next && next !== prev) pendingNoticeDismissed.value = false;
+    },
+  );
+
+  /**
    * 通知里的版本（GitHub API 数据源）与 updater 清单里的可安装版本是否一致。
    * 正式构建：两个数据源必须指向同一版本才允许展示 / 启动应用内更新
    * （清单可能已被替换、Release 可能已被删除，版本不一致时装错包比"不装"严重得多）。
@@ -345,6 +412,9 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       updateSnapshot.value.pending !== null &&
       canAutoUpdate.value &&
       !appUpdateRequesting.value &&
+      // 检查任务持有后端的单任务闸门：检查期间点安装只会被 `update.busy` 拒绝，
+      // 因此这里短暂禁用（入口仍在，不会消失）
+      updateSnapshot.value.stage !== "checking" &&
       updateSnapshot.value.stage !== "installing",
   );
 
@@ -609,6 +679,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       : sameReleaseVersion(target, installableVersion.value);
     if (!versionAllowed) return;
     installStarted.value = true;
+    // R226：新的一次下载开始，旧的「关闭」标记作废（新包应当重新提示）
+    pendingNoticeDismissed.value = false;
     appUpdateRequesting.value = true;
     try {
       const result = await updateInstall();
@@ -782,6 +854,8 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
     // 因此关闭时用统一结论的版本兜底，确保同版本不会再弹回。
     const version = updateNotice.value?.version ?? updateState.value.version;
     if (version) dismissedVersion.value = version;
+    // R226：下载完成提示也有独立的关闭标记：只影响面板，不动安装包与设置页入口
+    if (hasPendingPackage.value) pendingNoticeDismissed.value = true;
     noticeFromManifest = false;
     updateNotice.value = null;
   }
@@ -813,6 +887,11 @@ export function createUpdateController(initialDeps: LocalUpdateDeps) {
       // R212：统一状态层（通知面板与设置页共用同一结论）
       updateState,
       updateConclusion,
+      // R226：已下载安装包与检查结论相互独立
+      hasPendingPackage,
+      pendingNotice,
+      updateNoticeView,
+      updatePanelVisible,
       githubInfo,
       checkUpdateNow,
       matchesInstallable,

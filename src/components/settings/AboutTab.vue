@@ -142,6 +142,32 @@ const hasUpdate = computed<boolean>(
 /** 是否显示「应用内更新」按钮：安装类型 + 版本一致性 + 当前没有别的动作在跑，全由状态层给出 */
 const canOfferInApp = computed<boolean>(() => updateState.value.canInstall);
 
+/**
+ * R226：整个更新区域是否展示。
+ *
+ * 以前只看 `updateAvailable`（检查结论），检查得到 upToDate / 失败时整块消失，
+ * 已下载安装包的「立即安装」入口也跟着消失。现在只要有检查结论**或**
+ * 本次运行有下载状态（含已完成的安装包），区域就保留。
+ */
+const updateAreaVisible = computed<boolean>(
+  () =>
+    updateAvailable.value ||
+    appReady.value ||
+    appRunning.value ||
+    // 下载失败 / 取消后要保留重试入口
+    canOfferInApp.value,
+);
+
+/**
+ * R226：应用内更新子区域是否展示。
+ *
+ * 下载完成（`pending` 存在）时不依赖 `canInstall`：检查结论变成 upToDate 也照常展示
+ * 版本、文件名、真实路径与「立即安装 / 打开文件所在目录」。
+ */
+const appAreaVisible = computed<boolean>(
+  () => appReady.value || appRunning.value || canOfferInApp.value,
+);
+
 const appStage = computed(() => appUpdateView.value?.stage ?? "idle");
 
 /** R220：已下载 + 验签通过，按钮改为「立即安装」，绝不显示成「正在安装」 */
@@ -175,6 +201,10 @@ const appActionLabel = computed(() => {
 });
 
 const appStageText = computed<string | null>(() => {
+  // R226：检查进行中也会推送 stage=checking，但「下载完成」这一事实不该被它盖住
+  if (appReady.value && !appRunning.value && appStage.value !== "completed") {
+    return t("update.downloadedTitle");
+  }
   switch (appStage.value) {
     case "checking":
       return t("update.autoChecking");
@@ -252,6 +282,19 @@ const appPackagePathText = computed<string | null>(() => {
   const pending = appUpdateView.value?.pending;
   return pending?.path ? t("update.packagePath", { path: pending.path }) : null;
 });
+
+/**
+ * R226：检查到比已下载包更高的版本时，提供「下载更新」重新下载。
+ *
+ * 旧包保持原状（文件名带版本号，不会互相覆盖）；下载开始后以后端新快照为准。
+ */
+const canRedownload = computed<boolean>(
+  () =>
+    appReady.value &&
+    canOfferInApp.value &&
+    !!displayVersion.value &&
+    displayVersion.value !== (appUpdateView.value?.pending?.version ?? ""),
+);
 
 /**
  * R223：下载源说明（紧邻「下载更新」按钮）。
@@ -500,13 +543,14 @@ onBeforeUnmount(() => {
       {{ checkStatusText }}
     </p>
 
-    <div v-if="updateAvailable" class="settings-update-note">
-      <p v-if="updateConclusion?.publishedAt" class="note">
+    <!-- R226：区域由「检查结论 或 本次运行的下载状态」决定，不再只看检查结论 -->
+    <div v-if="updateAreaVisible" class="settings-update-note">
+      <p v-if="updateAvailable && updateConclusion?.publishedAt" class="note">
         {{ t("settings.publishedAt", { time: updateConclusion?.publishedAt }) }}
       </p>
 
       <!-- R207：安装版的应用内更新入口；Portable / unknown 不渲染，只保留手动入口 -->
-      <div v-if="canOfferInApp" class="about-app-update">
+      <div v-if="appAreaVisible" class="about-app-update">
         <p v-if="appStageText" class="settings-status" :class="{ bad: appStage === 'failed' }">
           {{ appStageText }}
         </p>
@@ -545,6 +589,16 @@ onBeforeUnmount(() => {
             <button type="button" class="settings-release" @click="revealPendingPackage">
               {{ t("update.openFolder") }}
             </button>
+            <!-- R226：检查到更高版本时仍可重新下载；旧包在磁盘上原样保留 -->
+            <button
+              v-if="canRedownload"
+              type="button"
+              class="settings-release"
+              :disabled="!canStartAppUpdate || appRunning"
+              @click="startInApp"
+            >
+              {{ t("update.autoStart") }}
+            </button>
           </template>
           <!-- 其余阶段：下载 / 重试。下载源说明与按钮始终同屏（R225 修正 R224 未显示的问题） -->
           <template v-else>
@@ -561,8 +615,8 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 手动入口：只有用户主动点这里才打开 GitHub -->
-      <button type="button" class="settings-release" @click="openRelease">
+      <!-- 手动入口：只有用户主动点这里才打开 GitHub；没有新版本时不出现 -->
+      <button v-if="updateAvailable" type="button" class="settings-release" @click="openRelease">
         {{ t("settings.openRelease") }}
       </button>
     </div>

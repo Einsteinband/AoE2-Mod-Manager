@@ -146,6 +146,10 @@ const appActionLabel = computed(() =>
 
 /** 阶段文案；idle / available 不显示阶段行（改为显示一行说明） */
 const appStageText = computed<string | null>(() => {
+  // R226：检查 / 下载任务会把 stage 推成 checking 等中间态，但「已经下载完成」不能因此被盖住
+  if (appReady.value && appStage.value !== "installing" && appStage.value !== "completed") {
+    return t("update.downloadedTitle");
+  }
   switch (appStage.value) {
     case "checking":
       return t("update.autoChecking");

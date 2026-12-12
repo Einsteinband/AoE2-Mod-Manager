@@ -644,19 +644,18 @@ const update = useLocalUpdate({
   normalizeError,
   showToast,
 });
-const { updateNotice, updateConclusion, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
+const { updateConclusion, updatingEntryId, handleUpdateMod, runStartupUpdateCheck, openUpdatePage, dismissUpdateNotice } = update;
 // R190：应用内更新（仅安装版可用；Portable / unknown 的 appUpdateView 恒为 null）
 const { appUpdateView, canStartAppUpdate, canInstallPending, startAutoUpdate, installPendingUpdate, revealPendingPackage, cancelAutoUpdate } = update;
 
 /**
- * 面板展示数据（R214）：优先取统一更新结论，通知只负责「是否显示」。
+ * 面板展示数据（R226）：统一由控制器给出，本组件不再自行拼装。
  *
- * - `updateNotice` 仍是面板的显示闸门：用户点「稍后」只清通知，不动真实结论，
- *   所以设置页入口照旧可用；
- * - 版本 / 日志 / 链接优先来自 `updateConclusion`，避免面板与设置页各拿一份版本；
- * - 结论被撤回（例如 GitHub 检查失败）时退回旧通知文案，只展示下载入口、不再提供应用内安装。
+ * R214 时期这里写的是 `updateConclusion ?? updateNotice`，一旦检查得到 upToDate，
+ * 两者同时为 null —— 已下载的安装包连同「立即安装」入口一起从面板上消失。
+ * 现在控制器会在两者都为空时退回「本次运行已下载的安装包」，并单独给出可见性。
  */
-const updateNoticeView = computed(() => updateConclusion.value ?? updateNotice.value);
+const { updateNoticeView, updatePanelVisible } = update;
 
 // ---------------- 可更新视图：批量选择 + 批量更新 ----------------
 const batchUpdate = useLocalBatchUpdate({
@@ -1310,7 +1309,7 @@ defineExpose({
 
   <!-- 版本更新通知面板（右下角常驻，内含双语更新日志 + 安装版的应用内更新） -->
   <UpdateNoticePanel
-    v-if="updateNotice && updateNoticeView"
+    v-if="updatePanelVisible && updateNoticeView"
     :version="updateNoticeView.version"
     :current-version="updateNoticeView.currentVersion"
     :release-url="updateNoticeView.releaseUrl"

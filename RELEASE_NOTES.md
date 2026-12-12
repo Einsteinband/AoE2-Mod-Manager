@@ -1,3 +1,25 @@
+# v0.6.5 — 2026-12-12
+
+## v0.6.5 - What's New
+
+- **⬇️ Download, Verify, Then Install:** In-app update now downloads the update, verifies its signature, and shows the version, file name and real save location before anything is installed. Nothing runs silently.
+- **📌 Downloaded Update Stays Available:** A downloaded, signature-verified installer is no longer discarded by a later update check — even when that check reports "up to date" or fails because the update list cannot be reached. The install button stays where it was.
+- **🔌 Install Without the Update Server:** Installing a downloaded update no longer requires the online update list. The package is read from disk and its signature re-verified right before the installer starts, so an update you already downloaded still installs when GitHub is unreachable.
+- **🧾 Clearer Errors:** If the local record of a downloaded package is damaged or outdated, the manager now says the package record is unusable and asks you to download again, instead of blaming the update list.
+- **📂 Open the Installer Location:** A new button opens the folder that contains the downloaded installer, so you can start it manually if you prefer.
+- **🎛️ One State Across the App:** The settings page and the update notice panel now show the same status, the same install button and the same download progress, and the install entry no longer disappears while an update check is running.
+
+## v0.6.5 - 更新内容
+
+- **⬇️ 下载、验签、再安装：** 应用内更新会先下载并验证签名，然后显示版本、文件名和真实保存位置，确认之后才会安装，不会静默执行。
+- **📌 已下载的更新包会保留：** 下载并签名验证通过的安装包不会再被后续的更新检查清掉——即使那次检查得到「已是最新」或因为取不到更新清单而失败，安装入口都会留在原处。
+- **🔌 没有更新服务器也能安装：** 安装已下载的更新不再依赖在线清单。启动安装程序前会从磁盘读取安装包并重新校验签名，因此已经下载好的更新在 GitHub 无法访问时仍然可以安装。
+- **🧾 更准确的报错：** 如果本地下载记录损坏或已过期，管理器会明确提示「安装包记录不可用，请重新下载」，而不是把问题说成「更新清单暂时不可用」。
+- **📂 打开安装包所在目录：** 新增按钮可直接打开安装包所在的文件夹，需要时可以手动运行安装程序。
+- **🎛️ 全应用统一状态：** 设置页与右下角更新提示面板现在显示同一份状态、同一个安装按钮和同一份下载进度；检查更新进行中，安装入口也不会消失。
+
+---
+
 # v0.6.4 — 2026-12-11
 
 ## v0.6.4 - What's New

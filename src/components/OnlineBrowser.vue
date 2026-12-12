@@ -1148,9 +1148,10 @@ async function boot(): Promise<void> {
   // 本次手动重试成功落地后清掉重试标记。
   unlistenImages = await onImagesReady((images) => {
     thumbs.applyImages(images);
-    // 封面后台落地后，单图 Gallery 回填同一份封面 asset；多图场景无封面绑定条目，忽略
+    // 封面后台落地后，单图 Gallery 回填同一份封面 asset；按 modId 过滤，
+    // 别的模组的封面落地绝不改写当前选中详情的单图条目
     for (const item of images) {
-      gallerySources.applyCoverReady(assetUrl(item.path));
+      gallerySources.applyCoverReady(item.modId, assetUrl(item.path));
       if (retryCoverModId.value === item.modId) retryCoverModId.value = null;
     }
   });

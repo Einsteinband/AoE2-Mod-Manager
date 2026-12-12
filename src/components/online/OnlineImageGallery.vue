@@ -104,8 +104,20 @@ const displaySrc = computed<string | null>(
   () => activeSrc.value ?? (fallbackFailed.value ? null : fallbackSrc.value),
 );
 
-watch(validImages, () => {
-  index.value = 0;
+/**
+ * 图集内容变化才重置选择：父级常常把同一批 URL 重新算成一个新数组（详情刷新、封面映射回填、
+ * 列表局部 patch），数组引用变了但内容没变。这时若一律 index = 0，用户刚选中的第 N 张会被
+ * 莫名切回第一张 —— 表现为「详情图片自己变」。
+ *
+ * 内容真的变了（换模组 / 图集增删）时，优先按 **URL 身份** 找回原来那张；找不到才回到第一张。
+ */
+watch(validImages, (next, prev) => {
+  const nextKey = next.join("\n");
+  const previous = prev ?? [];
+  if (nextKey === previous.join("\n")) return;
+  const previousUrl = index.value < previous.length ? previous[index.value] : null;
+  const keep = previousUrl ? next.indexOf(previousUrl) : -1;
+  index.value = keep >= 0 ? keep : 0;
   failed.value = [];
   fallbackFailed.value = false;
 });

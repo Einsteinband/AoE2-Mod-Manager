@@ -161,6 +161,61 @@ describe("OnlineImageGallery: 缩略图与箭头导航", () => {
   });
 });
 
+describe("OnlineImageGallery: 图集重建时的选择稳定性", () => {
+  it("父级把同一批 URL 重算成新数组（内容未变）：保留当前选中，不跳回第一张", async () => {
+    const wrapper = mountGallery([A, B, C]);
+    await wrapper.findAll(".gallery-thumb")[2].trigger("click");
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(C);
+
+    // 详情刷新 / 列表 patch 会让父级返回一个内容相同的新数组
+    await wrapper.setProps({ images: [A, B, C] });
+
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(C);
+    expect(wrapper.findAll(".gallery-thumb")[2].classes()).toContain("active");
+  });
+
+  it("图集顺序重建：按 URL 身份找回当前图，不因下标含义变化切到别的图", async () => {
+    const wrapper = mountGallery([A, B, C]);
+    await wrapper.findAll(".gallery-thumb")[2].trigger("click");
+
+    await wrapper.setProps({ images: [C, A, B] });
+
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(C);
+    expect(wrapper.findAll(".gallery-thumb")[0].classes()).toContain("active");
+  });
+
+  it("图集真的换成另一批图（当前图已不存在）：回到第一张，不留死选中", async () => {
+    const wrapper = mountGallery([A, B, C]);
+    await wrapper.findAll(".gallery-thumb")[2].trigger("click");
+
+    const X = "https://cdn.example/x.jpeg";
+    const Y = "https://cdn.example/y.jpeg";
+    await wrapper.setProps({ images: [X, Y] });
+
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(X);
+    expect(wrapper.findAll(".gallery-thumb")[0].classes()).toContain("active");
+  });
+
+  it("缓存回填（远程 → 本地 asset）不改当前选中图，换模组重建才归零", async () => {
+    const wrapper = mount(OnlineImageGallery, {
+      props: { images: [A, B, C], alt: "alt", sourceMap: {}, checkedUrls: [] },
+      slots: { placeholder: '<div class="no-cover-box">missing</div>' },
+    });
+    await wrapper.findAll(".gallery-thumb")[1].trigger("click");
+
+    await wrapper.setProps({
+      sourceMap: { [A]: "asset://a", [B]: "asset://b", [C]: "asset://c" },
+      checkedUrls: [A, B, C],
+    });
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe("asset://b");
+    expect(wrapper.findAll(".gallery-thumb")[1].classes()).toContain("active");
+
+    const Z = "https://cdn.example/z.jpeg";
+    await wrapper.setProps({ images: [Z], checkedUrls: [A, B, C, Z] });
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(Z);
+  });
+});
+
 describe("OnlineImageGallery: 预览覆盖层解耦", () => {
   it("覆盖层元素随预览区存在，但默认隐藏；仅预览区 hover 才显现", async () => {
     const wrapper = mountGallery([A, B]);

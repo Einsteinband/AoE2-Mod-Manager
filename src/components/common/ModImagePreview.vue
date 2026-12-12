@@ -37,9 +37,23 @@ const initialIndex = (): number => {
 };
 
 const current = ref(initialIndex());
-const currentUrl = computed(() => list.value[current.value] ?? props.url);
+/**
+ * 当前展示的图片地址（打开时锁定的图片身份）。
+ * 不以「数组下标」作为展示依据：父级图集在预览期间可能因为详情刷新、缓存回填、
+ * 列表 patch 而重建数组，下标不变但含义变了 —— 那样预览会自己跳到另一张图。
+ */
+const currentUrl = ref<string>(list.value[current.value] ?? props.url);
 
+/**
+ * 列表变化时只跟随同一张图的新位置；身份已经不在列表里（图集被重建 / 条目被替换）时
+ * 保持当前图片不变，仅把导航游标钳到合法范围，绝不因后台更新替换正在看的大图。
+ */
 watch(list, () => {
+  const moved = list.value.indexOf(currentUrl.value);
+  if (moved >= 0) {
+    current.value = moved;
+    return;
+  }
   current.value = Math.max(0, Math.min(current.value, list.value.length - 1));
 });
 
@@ -130,11 +144,15 @@ function resetView(): void {
   dragStart = null;
 }
 
-/** 循环前后切换；单图模式不响应 */
+/** 循环前后切换：以当前图片身份为锚点定位，切换后重新锁定新的身份；单图模式不响应 */
 function step(delta: number): void {
   if (!hasMany.value) return;
   const total = list.value.length;
-  current.value = (current.value + delta + total) % total;
+  const anchor = list.value.indexOf(currentUrl.value);
+  const base = anchor >= 0 ? anchor : current.value;
+  const next = (base + delta + total) % total;
+  current.value = next;
+  currentUrl.value = list.value[next] ?? currentUrl.value;
   resetView();
 }
 

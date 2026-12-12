@@ -63,6 +63,11 @@ export function useGalleryImageSources() {
   const requested = new Set<string>();
   /** 单图场景下唯一一张封面图的 url；封面后台落地后回填该条目。多图场景为 null */
   let coverEntry: string | null = null;
+  /**
+   * 单图场景下这张封面所属的模组。封面落地事件是全局批量广播（一次可能带上别的模组），
+   * 必须按 modId 比对，否则别的模组的封面会把当前详情图换成另一张图。
+   */
+  let coverModId: number | null = null;
 
   /**
    * 同步一组 Gallery 图片：批量查本地缓存，命中回填 asset URL；未命中保留远程 URL 并后台补缓存。
@@ -83,12 +88,14 @@ export function useGalleryImageSources() {
 
     const coverAsset = (cover?.asset ?? "").trim();
     coverEntry = null;
+    coverModId = null;
 
     // 单图：最终 Gallery 只有一张，即 Cover。归属既有封面下载链路，
     // 不查 Gallery 专用槽、不进 Gallery 下载队列，不为它写 `<modId>_<hash>.jpg` 缓存。
     if (remote.length === 1) {
       const u = remote[0];
       coverEntry = u;
+      coverModId = modId;
       if (coverAsset) {
         resolved[u] = { src: coverAsset, local: true };
       } else {
@@ -141,13 +148,13 @@ export function useGalleryImageSources() {
   }
 
   /**
-   * 封面后台落地回填：仅作用于单图场景下绑定的那一张封面条目。
+   * 封面后台落地回填：仅作用于单图场景下绑定的那一张封面条目，且必须属于同一模组。
    * 封面归属既有封面下载链路；落地后单图 Gallery 直接复用同一份封面 asset，
    * 不会为同一资源再写 Gallery 专用缓存文件。多图场景没有封面绑定条目，忽略本回填。
    */
-  function applyCoverReady(asset: string): void {
+  function applyCoverReady(modId: number, asset: string): void {
     const entryUrl = coverEntry;
-    if (!entryUrl) return;
+    if (!entryUrl || coverModId === null || modId !== coverModId) return;
     const trimmed = asset.trim();
     if (!trimmed) return;
     const entry = resolved[entryUrl];

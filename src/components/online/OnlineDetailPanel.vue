@@ -258,6 +258,15 @@ onBeforeUnmount(() => {
   if (coverToastTimer !== null) window.clearTimeout(coverToastTimer);
 });
 
+// 换模组：清掉上一条详情留下的封面地址 / 预览态，避免旧图片被当成新模组的当前图
+watch(
+  () => props.mod?.modId,
+  () => {
+    currentSrc.value = props.thumb ?? null;
+    previewOpen.value = false;
+  },
+);
+
 // 换模组 / 图集列表变化时重置折叠状态与封面失败态
 watch(
   () => [props.mod?.modId, galleryList.value.join("|")],

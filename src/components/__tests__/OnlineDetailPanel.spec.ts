@@ -149,6 +149,44 @@ describe("OnlineDetailPanel: 内容展示", () => {
   });
 });
 
+describe("OnlineDetailPanel: 大图预览与主图一致", () => {
+  const A = "https://cdn.example/a.jpeg";
+  const B = "https://cdn.example/b.jpeg";
+  const C = "https://cdn.example/c.jpeg";
+
+  it("先切到第 3 张再点主图：预览打开的就是第 3 张", async () => {
+    const wrapper = mountPanel({
+      images: [A, B, C],
+      sourceMap: { [A]: "asset://a", [B]: "asset://b", [C]: "asset://c" },
+      checkedUrls: [A, B, C],
+    });
+
+    await wrapper.findAll(".gallery-thumb")[2].trigger("click");
+    await wrapper.find("img.detail-cover").trigger("click");
+
+    const preview = wrapper.findComponent({ name: "ModImagePreview" });
+    expect(preview.exists()).toBe(true);
+    expect(preview.props("url")).toBe("asset://c");
+    expect(preview.find("img").attributes("src")).toBe("asset://c");
+  });
+
+  it("图集异步回填地址后，主图与预览入口仍指向同一张图", async () => {
+    const wrapper = mountPanel({ images: [A, B, C], sourceMap: {}, checkedUrls: [A, B, C] });
+    await wrapper.findAll(".gallery-thumb")[1].trigger("click");
+
+    // 后台缓存落地：远程地址整体替换为本地 asset
+    await wrapper.setProps({
+      sourceMap: { [A]: "asset://a", [B]: "asset://b", [C]: "asset://c" },
+    });
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe("asset://b");
+
+    await wrapper.find("img.detail-cover").trigger("click");
+    const preview = wrapper.findComponent({ name: "ModImagePreview" });
+    expect(preview.props("url")).toBe("asset://b");
+    expect(preview.props("images")).toEqual(["asset://a", "asset://b", "asset://c"]);
+  });
+});
+
 // ============================================================
 // 2. 安装 / 卸载 / 队列事件
 // ============================================================

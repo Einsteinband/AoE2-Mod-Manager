@@ -8,6 +8,9 @@ const mocks = vi.hoisted(() => ({
   modDetail: vi.fn(),
   indexDetail: vi.fn(),
   readDetailCache: vi.fn(),
+  /** 捕获订阅回调：用于模拟后台批量事件（封面落地 / 图集落地） */
+  readyHandlers: [] as Array<(images: Array<{ modId: number; path: string; url?: string | null }>) => void>,
+  galleryReadyHandlers: [] as Array<(hits: Array<{ modId: number; url: string; path: string }>) => void>,
 }));
 
 vi.mock("vue-i18n", () => ({
@@ -67,9 +70,15 @@ vi.mock("../../online/images", () => ({
   fetchImages: vi.fn(),
   localGalleryImages: vi.fn(async () => ({})),
   fetchGalleryImages: vi.fn(async () => 0),
-  assetUrl: vi.fn((p: string) => p),
-  onImagesReady: vi.fn(async () => () => {}),
-  onGalleryImagesReady: vi.fn(async () => () => {}),
+  assetUrl: vi.fn((p: string) => `asset://${p}`),
+  onImagesReady: vi.fn(async (handler: (images: unknown[]) => void) => {
+    mocks.readyHandlers.push(handler as (images: Array<{ modId: number; path: string; url?: string | null }>) => void);
+    return () => {};
+  }),
+  onGalleryImagesReady: vi.fn(async (handler: (hits: unknown[]) => void) => {
+    mocks.galleryReadyHandlers.push(handler as (hits: Array<{ modId: number; url: string; path: string }>) => void);
+    return () => {};
+  }),
   onGalleryImagesFailed: vi.fn(async () => () => {}),
 }));
 
@@ -155,6 +164,8 @@ beforeEach(() => {
   mocks.readDetailCache.mockReset();
   mocks.indexDetail.mockResolvedValue(null);
   mocks.readDetailCache.mockResolvedValue(null);
+  mocks.readyHandlers.length = 0;
+  mocks.galleryReadyHandlers.length = 0;
 });
 
 describe("ModDetail 图集：Local / Favorites 按需取官方 Detail", () => {
@@ -243,5 +254,49 @@ describe("ModDetail 图集：Local / Favorites 按需取官方 Detail", () => {
     await flushPromises();
 
     expect(galleryImages(wrapper)).toEqual([B]);
+  });
+});
+
+describe("ModDetail 图集：异步隔离与图片身份稳定", () => {
+  const C = "https://cdn.example/c.jpeg";
+
+  it("切换模组后，上一个模组迟到的图集响应不覆盖新模组", async () => {
+    const pending: { resolve?: (value: unknown) => void } = {};
+    mocks.indexDetail.mockImplementation((id: number) => {
+      if (id === 111) return new Promise((resolve) => { pending.resolve = resolve; });
+      return Promise.resolve(null);
+    });
+    mocks.modDetail.mockResolvedValue({ imageUrls: [{ imageName: B }, { imageName: C }] });
+
+    const wrapper = mountDetail(makeMod({ id: "local/old", workshopId: 111 }));
+    await flushPromises();
+    expect(galleryImages(wrapper)).toEqual([]);
+
+    // 用户切到另一个模组：新模组自己的图集先回填
+    await wrapper.setProps({ mod: makeMod({ id: "local/new", workshopId: 222 }) });
+    await flushPromises();
+    expect(galleryImages(wrapper)).toEqual([B, C]);
+
+    // 旧模组的索引结果此刻才返回：必须被丢弃
+    pending.resolve?.({ imageUrls: [{ imageName: A }, { imageName: A }] });
+    await flushPromises();
+    expect(galleryImages(wrapper)).toEqual([B, C]);
+  });
+
+  it("别的模组的封面落地不替换当前详情的单图图片", async () => {
+    const own = "asset://localhost/image_cache/12345.jpg";
+    mocks.modDetail.mockRejectedValue(new Error("network"));
+    const wrapper = mountDetail(makeMod({ coverUrl: own }));
+    await flushPromises();
+    expect(galleryImages(wrapper)).toEqual([own]);
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(own);
+
+    // 列表批量预取时，别的模组的封面随全局事件一起推过来
+    for (const handler of mocks.readyHandlers) {
+      handler([{ modId: 999, path: "C:/other/cover.jpg", url: "https://cdn.example/other.jpg" }]);
+    }
+    await flushPromises();
+
+    expect(wrapper.find("img.detail-cover").attributes("src")).toBe(own);
   });
 });

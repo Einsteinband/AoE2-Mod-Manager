@@ -173,6 +173,8 @@ describe("ModDetail: 刷新 Mod 信息", () => {
     const wrapper = mountDetail(makeMod({ author: null }));
     const button = wrapper.find(".info-refresh-btn");
     expect(button.exists()).toBe(true);
+    // 打开详情时图集按需发起一次；等它落定后再点刷新，两次请求各自独立
+    await flushPromises();
 
     await button.trigger("click");
     await flushPromises();
@@ -203,6 +205,8 @@ describe("ModDetail: 刷新 Mod 信息", () => {
 
     const wrapper = mountDetail(makeMod());
     const button = wrapper.find(".info-refresh-btn");
+    // 先让「打开详情」那次图集请求发出去
+    await flushPromises();
     await button.trigger("click");
     await button.trigger("click");
     await flushPromises();

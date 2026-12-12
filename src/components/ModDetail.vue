@@ -175,14 +175,33 @@ const infoRatingMissing = computed(() => {
   return !!info && (info.rating === null || info.rating === undefined);
 });
 
+/**
+ * 图集 / 官方信息的请求代次。
+ * 索引 → 详情缓存 → 网络是三级异步链路，用户可能在它们返回前就切到别的模组；
+ * 只有「最新一次请求」且「仍停留在同一个模组」时才允许写回，否则旧模组的结果会污染新模组
+ * 的图集（表现为详情图片在切换后突然变成另一个模组的图）。
+ */
+let galleryGeneration = 0;
+
+function beginGalleryLoad(): number {
+  galleryGeneration += 1;
+  return galleryGeneration;
+}
+
+function isStaleGalleryLoad(generation: number, modId: number): boolean {
+  return generation !== galleryGeneration || (props.mod.workshopId ?? 0) !== modId;
+}
+
 async function refreshModInfo(): Promise<void> {
   if (infoRefreshing.value) return;
   const modId = props.mod.workshopId ?? 0;
   if (modId <= 0) return;
+  const generation = beginGalleryLoad();
   infoRefreshing.value = true;
   infoError.value = null;
   try {
     const raw = await modDetail(modId);
+    if (isStaleGalleryLoad(generation, modId)) return;
     const snapshot = snapshotFromDetail(modId, raw);
     if (!snapshot.title && !snapshot.creator && !snapshot.description) {
       throw new Error("aoe2mm:err:online.emptyDetail");
@@ -621,12 +640,14 @@ async function loadGalleryImages(): Promise<void> {
     galleryImages.value = singleCoverFallback();
     return;
   }
+  const generation = beginGalleryLoad();
   let raw: Record<string, unknown> | null = null;
   try {
     raw = (await indexDetail(modId)) ?? null;
   } catch {
     raw = null;
   }
+  if (isStaleGalleryLoad(generation, modId)) return;
   if (!raw) {
     try {
       const hit = await readDetailCache(modId);
@@ -634,6 +655,7 @@ async function loadGalleryImages(): Promise<void> {
     } catch {
       raw = null;
     }
+    if (isStaleGalleryLoad(generation, modId)) return;
   }
   if (raw) {
     galleryImages.value = normalizeGalleryImages(raw, modId, coverUrl.value);
@@ -641,8 +663,10 @@ async function loadGalleryImages(): Promise<void> {
   }
   try {
     const fresh = await modDetail(modId);
+    if (isStaleGalleryLoad(generation, modId)) return;
     galleryImages.value = normalizeGalleryImages(fresh, modId, coverUrl.value);
   } catch {
+    if (isStaleGalleryLoad(generation, modId)) return;
     galleryImages.value = singleCoverFallback();
   }
 }
@@ -764,9 +788,10 @@ async function refreshCover(): Promise<void> {
   onMounted(async () => {
     unlistenGalleryReady = await onGalleryImagesReady((hits) => gallerySources.applyReady(hits));
     unlistenGalleryFailed = await onGalleryImagesFailed((failed) => gallerySources.markFailed(failed));
-    // 封面后台落地后，单图 Gallery 直接回填同一份封面 asset；多图场景无封面绑定条目，忽略
+    // 封面后台落地后，单图 Gallery 直接回填同一份封面 asset；按 modId 过滤，
+    // 别的模组的封面落地绝不改写当前详情的单图条目
     unlistenImagesReady = await onImagesReady((images) => {
-      for (const item of images) gallerySources.applyCoverReady(assetUrl(item.path));
+      for (const item of images) gallerySources.applyCoverReady(item.modId, assetUrl(item.path));
     });
   });
 </script>

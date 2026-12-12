@@ -31,6 +31,59 @@ function parseTransform(wrapper: ReturnType<typeof mountPreview>) {
   };
 }
 
+describe("ModImagePreview: 打开时的图片身份锁定", () => {
+  const A = "asset://localhost/a.png";
+  const B = "asset://localhost/b.png";
+  const C = "asset://localhost/c.png";
+
+  it("预览期间图集顺序变化：当前大图不跟着下标跳，只跟随同一张图的新位置", async () => {
+    const wrapper = mountPreview({ url: B, images: [A, B, C], startIndex: 1 });
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+
+    await wrapper.setProps({ images: [C, A, B] });
+
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+    // 锚点跟随到新位置（下标 2），下一张回到列表开头的 C
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe(C);
+  });
+
+  it("当前图的地址被后台映射成新地址（同一张图回填缓存）：不替换正在看的大图", async () => {
+    const wrapper = mountPreview({ url: B, images: [A, B, C], startIndex: 1 });
+
+    await wrapper.setProps({ images: [A, "asset://localhost/b-cached.png", C] });
+
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+    // 导航游标仍停在原来的位置（下标 1），右箭头走到下标 2
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe(C);
+  });
+
+  it("预览期间图集被整批替换：仍显示打开时选定的那张，后台更新不换图", async () => {
+    const wrapper = mountPreview({ url: B, images: [A, B, C], startIndex: 1 });
+
+    const X = "asset://localhost/x.png";
+    const Y = "asset://localhost/y.png";
+    await wrapper.setProps({ images: [X, Y] });
+
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+  });
+
+  it("用户切换后，后续图集变化仍以新选中的身份为锚点", async () => {
+    const wrapper = mountPreview({ url: A, images: [A, B, C] });
+
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+
+    await wrapper.setProps({ images: [B, A, C] });
+    expect(wrapper.find("img").attributes("src")).toBe(B);
+
+    // 顺序变了仍按身份推进：B 后面是 A
+    await wrapper.find(".preview-arrow-right").trigger("click");
+    expect(wrapper.find("img").attributes("src")).toBe(A);
+  });
+});
+
 describe("ModImagePreview", () => {
   it("renders the current cached URL, close control and interaction hint", () => {
     const wrapper = mountPreview();

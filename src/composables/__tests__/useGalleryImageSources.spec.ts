@@ -215,10 +215,41 @@ describe("useGalleryImageSources 单图：强制用 Cover，不下载 Gallery �
     expect(mocks.fetchGalleryImages).not.toHaveBeenCalled();
 
     const readyAsset = `asset:///cache/${MOD}.jpg`;
-    sources.applyCoverReady(readyAsset);
+    sources.applyCoverReady(MOD, readyAsset);
     expect(sources.sourceMap()[cover]).toBe(readyAsset);
     expect(sources.resolved[cover].local).toBe(true);
     expect(mocks.fetchGalleryImages).not.toHaveBeenCalled();
+  });
+
+  it("13b. 别的模组的封面落地不得改写当前单图条目（按 modId 隔离）", async () => {
+    const cover = url(1);
+    const sources = useGalleryImageSources();
+    await sources.sync(MOD, [cover], { asset: null });
+    expect(sources.sourceMap()[cover]).toBe(cover);
+
+    // 列表批量预取时，别的模组的封面会随全局事件一起推过来
+    sources.applyCoverReady(MOD + 1, `asset:///cache/${MOD + 1}.jpg`);
+    expect(sources.sourceMap()[cover]).toBe(cover);
+
+    // 本模组的封面到达才回填
+    sources.applyCoverReady(MOD, `asset:///cache/${MOD}.jpg`);
+    expect(sources.sourceMap()[cover]).toBe(`asset:///cache/${MOD}.jpg`);
+  });
+
+  it("13c. 切换模组后，上个模组迟到的封面回填不污染新模组的单图条目", async () => {
+    const coverA = `https://cdn.example/a-cover.jpg`;
+    const coverB = `https://cdn.example/b-cover.jpg`;
+    const sources = useGalleryImageSources();
+
+    await sources.sync(MOD, [coverA], { asset: null });
+    await sources.sync(MOD + 1, [coverB], { asset: null });
+
+    sources.applyCoverReady(MOD, `asset:///cache/${MOD}.jpg`);
+    expect(sources.sourceMap()[coverB]).toBe(coverB);
+    expect(sources.sourceMap()[coverA]).toBe(coverA);
+
+    sources.applyCoverReady(MOD + 1, `asset:///cache/${MOD + 1}.jpg`);
+    expect(sources.sourceMap()[coverB]).toBe(`asset:///cache/${MOD + 1}.jpg`);
   });
 
   it("14. Cover 与 API 图 URL 完全不同：单图仍用 Cover，不下载 API 那一张", async () => {
@@ -263,7 +294,7 @@ describe("useGalleryImageSources 单图：强制用 Cover，不下载 Gallery �
 
     expect(sources.sourceMap()[shot1]).toBe(shot1);
     expect(sources.sourceMap()[shot2]).toBe(shot2);
-    sources.applyCoverReady(`asset:///cache/${MOD}.jpg`);
+    sources.applyCoverReady(MOD, `asset:///cache/${MOD}.jpg`);
     expect(sources.sourceMap()[shot1]).toBe(shot1);
     expect(sources.sourceMap()[shot2]).toBe(shot2);
   });

@@ -1,0 +1,98 @@
+name: 功能需求
+description: 为 AoE2 模组管理器提出一个独立的功能需求或改进建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **提交前请阅读**
+
+        - 一个 Issue 只提出一个独立的功能需求；多个互不相关的想法请分别提交。
+        - 说清你需要什么、为什么需要，不需要描述代码应该怎么写。
+        - 不确定是否已经有人提过，也可以直接提交，不需要先搜索已有 Issue。
+        - 不需要提供设计方案或实现方案。
+
+  - type: checkboxes
+    id: single-feature-confirm
+    attributes:
+      label: 需求独立性确认
+      description: 未勾选无法提交
+      options:
+        - label: 我确认本 Issue 只提出一个独立的功能需求。
+          required: true
+
+  - type: textarea
+    id: feature-description
+    attributes:
+      label: 需求描述
+      description: 请描述你希望增加的功能或改进。
+      placeholder: |
+        例如：希望在在线模组列表里直接显示每个模组的下载大小。
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 你会在什么情况下使用它？它能让哪些操作更省事？
+      placeholder: |
+        例如：浏览时我会对比多个候选模组，需要在下载前就知道体积。
+    validations:
+      required: true
+
+  - type: textarea
+    id: current-pain
+    attributes:
+      label: 当前痛点
+      description: 选填。现在哪里不方便，或者根本做不到？
+      placeholder: |
+        例如：只能逐个打开详情页才能看到体积。
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected-outcome
+    attributes:
+      label: 期望效果
+      description: 功能完成后，界面或行为应该是什么样？
+      placeholder: |
+        例如：列表每张卡片上都显示体积，格式如「12.4 MB」。
+    validations:
+      required: false
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 相关模块
+      description: 选填。选择最接近的模块；不确定时选「其他」。
+      options:
+        - 本地模组管理
+        - 在线模组浏览与下载
+        - 模组搜索与索引
+        - 收藏与启动游戏
+        - 模组预设
+        - 数据目录与迁移
+        - 应用内更新
+        - 登录与网络
+        - 设置
+        - 其他
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或示意
+      description: 选填，可直接拖拽或粘贴到本输入框。
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: 其他补充信息
+      description: 选填，例如已有类似做法的工具，或相关 Issue。
+    validations:
+      required: false

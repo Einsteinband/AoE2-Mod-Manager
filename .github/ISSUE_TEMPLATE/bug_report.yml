@@ -1,0 +1,148 @@
+name: Bug Report
+description: Report a single bug in AoE2 Mod Manager
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Read before submitting**
+
+        - One issue reports one distinct bug. Please file unrelated problems separately.
+        - Several symptoms caused by the same action or the same problem can share one issue.
+        - If you are unsure whether this is a duplicate, submit anyway; searching existing issues is not required.
+        - Root cause analysis, technical analysis, or a fix proposal is not required.
+
+  - type: checkboxes
+    id: single-bug-confirm
+    attributes:
+      label: Single bug confirmation
+      description: Required to submit
+      options:
+        - label: I confirm that this issue reports only one distinct bug.
+          required: true
+
+  - type: textarea
+    id: problem-description
+    attributes:
+      label: Problem description
+      description: Describe the problem, the situation where it happened, and what you actually saw.
+      placeholder: |
+        e.g. Switching images on an online mod detail page made the main image jump to another picture.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps in order so a maintainer can try to reproduce it.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Notice ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen instead.
+      placeholder: |
+        e.g. The selected image should stay the same until I switch it myself.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected module
+      description: Pick the closest module; choose "Other" if unsure.
+      options:
+        - Local mod management
+        - Online mod browsing and downloads
+        - Mod search and indexing
+        - Favorites and launching the game
+        - Mod presets
+        - Data directory and migration
+        - In-app updates
+        - Sign-in and network
+        - Settings
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: The version is shown in Settings or About.
+      placeholder: e.g. 0.6.5
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Installation method
+      description: Installer = installed via setup.exe; Portable = the ZIP build.
+      options:
+        - Installer
+        - Portable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows-version
+    attributes:
+      label: Windows version
+      options:
+        - Windows 10
+        - Windows 11
+    validations:
+      required: true
+
+  - type: input
+    id: windows-build
+    attributes:
+      label: Windows build number
+      description: Optional, found in Settings → System → About.
+      placeholder: e.g. 26100.2314
+    validations:
+      required: false
+
+  - type: input
+    id: game-version
+    attributes:
+      label: AoE2 DE version and platform
+      description: Optional, e.g. the game version and whether it runs on Steam, Microsoft Store, or Xbox.
+      placeholder: e.g. 101.102.xxxxx · Steam
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or screen recording
+      description: Optional; drag and drop or paste directly into this box.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Optional. Before pasting logs, remove passwords, cookies, access tokens, and any other sensitive information.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Optional, e.g. whether it reproduces consistently or whether the data directory was moved.
+    validations:
+      required: false

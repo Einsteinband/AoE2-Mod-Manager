@@ -1,0 +1,98 @@
+name: Feature Request
+description: Suggest one feature or improvement for AoE2 Mod Manager
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Read before submitting**
+
+        - One issue proposes one distinct feature request. Please file unrelated ideas separately.
+        - Describe what you need and why, not how the code should be written.
+        - If you are unsure whether this was requested before, submit anyway; searching existing issues is not required.
+        - A design or implementation plan is not required.
+
+  - type: checkboxes
+    id: single-feature-confirm
+    attributes:
+      label: Single feature confirmation
+      description: Required to submit
+      options:
+        - label: I confirm that this issue proposes only one distinct feature request.
+          required: true
+
+  - type: textarea
+    id: feature-description
+    attributes:
+      label: Feature description
+      description: Describe the feature or improvement you want to see.
+      placeholder: |
+        e.g. Show the download size of every online mod directly in the result list.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: When and how would you use this? Which tasks would it make easier?
+      placeholder: |
+        e.g. While browsing I compare candidate mods, and I need the size before deciding to download.
+    validations:
+      required: true
+
+  - type: textarea
+    id: current-pain
+    attributes:
+      label: Current pain point
+      description: Optional. What is inconvenient or impossible today?
+      placeholder: |
+        e.g. I have to open each detail page one by one to see the size.
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected-outcome
+    attributes:
+      label: Expected outcome
+      description: What should the result look or behave like once this is done?
+      placeholder: |
+        e.g. The size appears on every card in the list, formatted like "12.4 MB".
+    validations:
+      required: false
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Related module
+      description: Optional. Pick the closest module; choose "Other" if unsure.
+      options:
+        - Local mod management
+        - Online mod browsing and downloads
+        - Mod search and indexing
+        - Favorites and launching the game
+        - Mod presets
+        - Data directory and migration
+        - In-app updates
+        - Sign-in and network
+        - Settings
+        - Other
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or mockups
+      description: Optional; drag and drop or paste directly into this box.
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Optional, e.g. similar tools that already do this, or related issues.
+    validations:
+      required: false

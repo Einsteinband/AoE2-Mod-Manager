@@ -1,0 +1,148 @@
+name: Bug 反馈
+description: 报告 AoE2 模组管理器中的一个独立 Bug
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **提交前请阅读**
+
+        - 一个 Issue 只报告一个独立的 Bug；多个互不相关的问题请分别提交。
+        - 多个异常如果出自同一次操作或同一个问题，可以放在同一个 Issue 里。
+        - 不确定是否重复也可以直接提交，不需要先搜索已有 Issue。
+        - 不需要提供根因分析、技术分析或修复方案。
+
+  - type: checkboxes
+    id: single-bug-confirm
+    attributes:
+      label: Bug 独立性确认
+      description: 未勾选无法提交
+      options:
+        - label: 我确认本 Issue 只包含一个独立的 Bug。
+          required: true
+
+  - type: textarea
+    id: problem-description
+    attributes:
+      label: 问题描述
+      description: 请描述遇到的问题、发生场景以及实际表现。
+      placeholder: |
+        例如：在在线模组详情页切换图片时，主图会自己变成另一张图。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出操作步骤，便于维护者尝试复现。
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 观察到……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: 预期行为
+      description: 描述你原本期望出现的结果。
+      placeholder: |
+        例如：选中的图片应保持不变，直到我主动切换。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 问题所属模块
+      description: 选择最接近的模块；不确定时选「其他」。
+      options:
+        - 本地模组管理
+        - 在线模组浏览与下载
+        - 模组搜索与索引
+        - 收藏与启动游戏
+        - 模组预设
+        - 数据目录与迁移
+        - 应用内更新
+        - 登录与网络
+        - 设置
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: app-version
+    attributes:
+      label: 应用版本
+      description: 在设置页或「关于」中可以看到版本号。
+      placeholder: 例如 0.6.5
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: 安装方式
+      description: 安装版 = 使用 setup.exe 安装；免安装版 = Portable ZIP。
+      options:
+        - 安装版
+        - 免安装版（Portable）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows-version
+    attributes:
+      label: Windows 版本
+      options:
+        - Windows 10
+        - Windows 11
+    validations:
+      required: true
+
+  - type: input
+    id: windows-build
+    attributes:
+      label: Windows Build 版本号
+      description: 选填，可在「设置 → 系统 → 关于」中查看。
+      placeholder: 例如 26100.2314
+    validations:
+      required: false
+
+  - type: input
+    id: game-version
+    attributes:
+      label: AoE2 DE 游戏版本及平台
+      description: 选填，例如游戏版本号与 Steam / Microsoft Store / Xbox 平台。
+      placeholder: 例如 101.102.xxxxx · Steam
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或录屏
+      description: 选填，可直接拖拽或粘贴到本输入框。
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: |
+        选填。粘贴相关日志时，请先检查并删除密码、Cookie、访问令牌及其他敏感信息。
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: 其他补充信息
+      description: 选填，例如是否稳定复现、是否更换过数据目录等。
+    validations:
+      required: false

@@ -27,6 +27,8 @@ interface AppearanceSettings {
   backToTop: { value: boolean };
   installedCardStripes: { value: boolean };
   detailButtonMode: { value: string };
+  /** 顶栏按钮文字：开启后「启动游戏」与「收藏」只显示图标 */
+  hideTopButtonText: { value: boolean };
   uiFontWeight: { value: number };
   showAdvancedTypography: { value: boolean };
   globalFontScale: { value: number };
@@ -125,6 +127,11 @@ const installedCardStripes = computed({
 const detailButtonMode = computed({
   get: () => settings.detailButtonMode.value,
   set: (val: string) => { settings.detailButtonMode.value = val; },
+});
+/** 顶栏按钮文字：只影响「启动游戏」与「收藏」两个按钮，默认显示文字 */
+const hideTopButtonText = computed({
+  get: () => settings.hideTopButtonText.value,
+  set: (val: boolean) => { settings.hideTopButtonText.value = val; },
 });
 
 /** 卡片启用/禁用按钮：显示开关与样式都读写同一个全局单例（立即生效 + 自动落盘） */
@@ -277,6 +284,24 @@ const {
           {{ option.label }}
         </button>
       </div>
+    </div>
+
+    <div class="settings-sep"></div>
+
+    <!-- 顶栏按钮文字：只作用于「启动游戏」与「收藏」，隐藏后仍保留提示与无障碍名称 -->
+    <h3 class="settings-group-title">{{ t("settingsUi.hideTopBtnTextGroupTitle") }}</h3>
+    <p class="row-note card-bar-group-note">{{ t("settingsUi.hideTopBtnTextGroupNote") }}</p>
+
+    <div class="settings-row">
+      <div class="row-label">
+        <span class="row-title">{{ t("settingsUi.hideTopBtnTextTitle") }}</span>
+      </div>
+      <input
+        v-model="hideTopButtonText"
+        type="checkbox"
+        class="installed-card-decor-check"
+        :aria-label="t('settingsUi.hideTopBtnTextTitle')"
+      />
     </div>
 
     <div class="settings-sep"></div>

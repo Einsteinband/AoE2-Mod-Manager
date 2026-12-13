@@ -421,6 +421,7 @@ export default {
     warnings: "{n} avisos",
   },
   sidebar: {
+    resizeHandle: "Arrastra para cambiar el ancho de la barra de filtros",
     source: "Origen",
     allMods: "Todos los mods",
     local: "Locales",
@@ -1326,6 +1327,7 @@ export default {
     metaUpdated: "Autor y actualizaciones",
     basicInfo: "Información básica",
     more: "Más información",
+    resizeHandle: "Arrastra para cambiar el ancho del panel de detalles",
   },
   settingsUi: {
     tabAppearance: "Apariencia",
@@ -1347,6 +1349,9 @@ export default {
     detailBtnModeNote: "Solo afecta a los botones secundarios del panel de detalles; los iconos son compactos, el modo texto conserva las etiquetas originales. Se aplica al instante.",
     detailBtnModeIcon: "Iconos",
     detailBtnModeText: "Texto",
+    hideTopBtnTextGroupTitle: "Etiquetas de los botones superiores",
+    hideTopBtnTextGroupNote: "Solo afecta a los botones «Iniciar juego» y «Favoritos» de la barra superior; al activarlo muestran solo el icono, mientras que el clic, la información emergente y los nombres accesibles no cambian.",
+    hideTopBtnTextTitle: "Ocultar texto de botones superiores",
     installedCardDecorTitle: "Estilo de tarjetas instaladas",
     installedCardDecorNote: "Tres controles independientes solo para tarjetas instaladas localmente; los elementos no instalados y los marcadores sin conexión quedan sin decoración.",
     installedCardBgTitle: "Fondo de acento",

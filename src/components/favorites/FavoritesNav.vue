@@ -11,6 +11,8 @@ import { useFavorites, type FavoriteStatusFilter } from "../../favorites/useFavo
 const props = defineProps<{
   /** 当前是否正处于收藏工作区（决定高亮，不影响计数） */
   active?: boolean;
+  /** 隐藏文字后只保留星星图标（设置 → 外观 → 顶栏按钮文字） */
+  hideText?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -31,7 +33,7 @@ function openAll(): void {
     <button
       type="button"
       class="fav-nav-root fav-topbar-btn"
-      :class="{ active: props.active }"
+      :class="{ active: props.active, 'is-icon-only': props.hideText }"
       :title="t('favorites.navTitle')"
       :aria-label="t('favorites.groupTitle')"
       @click="openAll"
@@ -42,8 +44,8 @@ function openAll(): void {
           fill="currentColor"
         />
       </svg>
-      <span class="fav-label">{{ t("favorites.groupTitle") }}</span>
-      <span class="fav-count">{{ entries.length }}</span>
+      <span v-if="!props.hideText" class="fav-label">{{ t("favorites.groupTitle") }}</span>
+      <span v-if="!props.hideText" class="fav-count">{{ entries.length }}</span>
     </button>
   </div>
 </template>
@@ -84,6 +86,14 @@ function openAll(): void {
   background: linear-gradient(180deg, var(--gold-bright), var(--gold));
   border-color: var(--gold-dim);
   font-weight: var(--ui-font-weight-strong);
+}
+
+/* 隐藏顶部按钮文字：只留星星，尺寸 / 点击区域 / 悬停与紧凑阶段图标态一致 */
+.fav-topbar-btn.is-icon-only {
+  width: 36px;
+  padding: 0 8px;
+  justify-content: center;
+  gap: 0;
 }
 
 .fav-star {

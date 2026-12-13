@@ -159,6 +159,8 @@ const backToTop = defineModel<boolean>("backToTop", { default: true });
 const installedCardStripes = defineModel<boolean>("installedCardStripes", { default: true });
 /** 详情页辅助按钮显示模式："icon"（默认）| "text"；真值由 App.vue 持有并经 localStorage 持久化 */
 const detailButtonMode = defineModel<string>("detailButtonMode", { default: "icon" });
+/** 顶栏按钮文字：开启后「启动游戏」与「收藏」只显示图标（真值由 App.vue 持有并经 localStorage 持久化） */
+const hideTopButtonText = defineModel<boolean>("hideTopButtonText", { default: false });
 /** 当前是否英文界面（决定「西文字体」这一行是否出现） */
 const isEnglishUi = computed(() => String(locale.value) === "en");
 
@@ -258,6 +260,7 @@ provide("appearanceSettings", {
   backToTop,
   installedCardStripes,
   detailButtonMode,
+  hideTopButtonText,
   uiFontWeight,
   showAdvancedTypography,
   globalFontScale,

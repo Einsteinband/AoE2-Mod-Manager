@@ -312,6 +312,28 @@ watch(detailButtonMode, (next) => {
   applyDetailBtnMode(next);
 });
 
+// ---------------- 顶栏按钮文字：隐藏后「启动游戏」与「收藏」只保留图标（默认显示文字） ----------------
+const HIDE_TOPBAR_TEXT_KEY = "aoe2mm.hideTopButtonText";
+
+function readCachedHideTopbarText(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_TOPBAR_TEXT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function persistHideTopbarText(next: boolean) {
+  try {
+    window.localStorage.setItem(HIDE_TOPBAR_TEXT_KEY, next ? "1" : "0");
+  } catch { /* 忽略 */ }
+}
+/** 只影响这两个按钮；其它按钮的文字、点击行为、提示与 aria-label 一律不变 */
+const hideTopButtonText = ref<boolean>(readCachedHideTopbarText());
+
+watch(hideTopButtonText, (next) => {
+  persistHideTopbarText(next);
+});
+
 // ---------------- 排版（三层 CSS 变量） ----------------
 const TYPO_CACHE_KEY = "aoe2mm.typography.v2";
 
@@ -927,16 +949,18 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="launch-game-btn"
+          :class="{ 'is-icon-only': hideTopButtonText }"
           :disabled="gameLaunching"
           :title="t('toolbar.launchGameTitle')"
           :aria-label="gameLaunching ? t('toolbar.launchGameBusy') : t('toolbar.launchGame')"
           @click="launchGameNow"
         >
           <span class="glyph">🎮</span>
-          <span class="btn-text">{{ gameLaunching ? t("toolbar.launchGameBusy") : t("toolbar.launchGame") }}</span>
+          <span v-if="!hideTopButtonText" class="btn-text">{{ gameLaunching ? t("toolbar.launchGameBusy") : t("toolbar.launchGame") }}</span>
         </button>
         <FavoritesNav
           :active="mode === 'favorites'"
+          :hide-text="hideTopButtonText"
           @open-favorites="openFavorites($event)"
         />
       </div>
@@ -1008,6 +1032,7 @@ onBeforeUnmount(() => {
     v-model:back-to-top="backToTopOn"
         v-model:installed-card-stripes="installedCardStripes"
         v-model:detail-button-mode="detailButtonMode"
+        v-model:hide-top-button-text="hideTopButtonText"
         :root-path="localRef?.reportRoot ?? ''"
         :initial-tab="settingsInitialTab"
         :focus-game-root="settingsFocusGameRoot"
@@ -1097,6 +1122,14 @@ onBeforeUnmount(() => {
 .topbar-actions .launch-game-btn .glyph {
   font-size: calc(12.5px * var(--global-scale));
   line-height: 1;
+}
+
+/* 隐藏顶部按钮文字：与紧凑阶段的图标态保持同一尺寸，悬停 / 禁用 / 点击区域不变 */
+.topbar-actions .launch-game-btn.is-icon-only {
+  width: 36px;
+  padding: 0 8px;
+  justify-content: center;
+  gap: 0;
 }
 
 /* 顶栏刷新 / 本地重扫：纯图标，跟随当前主题强调色，不使用固定蓝色。 */

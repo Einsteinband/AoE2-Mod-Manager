@@ -408,6 +408,7 @@ export default {
     warnings: "{n} notices",
   },
   sidebar: {
+    resizeHandle: "Drag to resize the filter sidebar",
     source: "Source",
     allMods: "All mods",
     local: "Local",
@@ -1313,6 +1314,7 @@ export default {
     metaUpdated: "Author & updates",
     basicInfo: "Basic info",
     more: "More info",
+    resizeHandle: "Drag to resize the detail panel",
   },
   settingsUi: {
     tabAppearance: "Appearance",
@@ -1334,6 +1336,9 @@ export default {
     detailBtnModeNote: "Only affects secondary action buttons in the mod detail panel; icons are compact, text mode keeps the original labels. Applies instantly.",
     detailBtnModeIcon: "Icons",
     detailBtnModeText: "Text",
+    hideTopBtnTextGroupTitle: "Top bar button labels",
+    hideTopBtnTextGroupNote: "Only affects the Start Game and Favorites buttons in the top bar; when enabled they show icons only, while click behavior, tooltips and accessible names stay unchanged.",
+    hideTopBtnTextTitle: "Hide Top Button Text",
     installedCardDecorTitle: "Installed card styling",
     installedCardDecorNote: "Three independent controls for real locally installed cards only; uninstalled items and offline placeholders stay plain.",
     installedCardBgTitle: "Accent background",

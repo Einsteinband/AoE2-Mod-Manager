@@ -408,6 +408,7 @@ export default {
     warnings: "{n} Hinweise",
   },
   sidebar: {
+    resizeHandle: "Ziehen, um die Breite der Filterleiste zu ändern",
     source: "Quelle",
     allMods: "Alle Mods",
     local: "Lokal",
@@ -1311,6 +1312,7 @@ export default {
     metaUpdated: "Autor & Updates",
     basicInfo: "Basisinfos",
     more: "Weitere Infos",
+    resizeHandle: "Ziehen, um die Breite des Detailbereichs zu ändern",
   },
   settingsUi: {
     tabAppearance: "Darstellung",
@@ -1332,6 +1334,9 @@ export default {
     detailBtnModeNote: "Betrifft nur sekundäre Aktionsschaltflächen im Mod-Detailfenster; Symbole sind kompakt, der Textmodus behält die ursprünglichen Bezeichnungen. Wirkt sofort.",
     detailBtnModeIcon: "Symbole",
     detailBtnModeText: "Text",
+    hideTopBtnTextGroupTitle: "Beschriftung der oberen Schaltflächen",
+    hideTopBtnTextGroupNote: "Betrifft nur die Schaltflächen „Spiel starten“ und „Favoriten“ in der oberen Leiste; aktiviert zeigen sie nur das Symbol, Klickverhalten, Tooltips und barrierefreie Namen bleiben unverändert.",
+    hideTopBtnTextTitle: "Text der oberen Schaltflächen ausblenden",
     installedCardDecorTitle: "Gestaltung installierter Karten",
     installedCardDecorNote: "Drei unabhängige Schalter nur für tatsächlich lokal installierte Karten; nicht installierte Einträge und Offline-Platzhalter bleiben schlicht.",
     installedCardBgTitle: "Akzent-Hintergrund",

@@ -405,6 +405,7 @@ export default {
     warnings: "{n} 条提示",
   },
   sidebar: {
+    resizeHandle: "拖动调整筛选栏宽度",
     source: "来源",
     allMods: "全部模组",
     local: "本地",
@@ -1297,6 +1298,7 @@ export default {
     metaUpdated: "作者与更新时间",
     basicInfo: "基本信息",
     more: "更多信息",
+    resizeHandle: "拖动调整详情面板宽度",
   },
   settingsUi: {
     tabAppearance: "外观",
@@ -1318,6 +1320,9 @@ export default {
     detailBtnModeNote: "只影响模组详情页的辅助操作按钮；图标更简洁，文字模式保留原按钮名称。切换立即生效。",
     detailBtnModeIcon: "图标模式",
     detailBtnModeText: "原始文字",
+    hideTopBtnTextGroupTitle: "顶栏按钮文字",
+    hideTopBtnTextGroupNote: "只影响顶栏「启动游戏」与「收藏」两个按钮；开启后仅保留图标，点击行为、悬停提示与无障碍名称保持不变。",
+    hideTopBtnTextTitle: "隐藏顶部按钮文字",
     installedCardDecorTitle: "已安装卡片样式",
     installedCardDecorNote: "三项独立控制，只影响本机真实已安装卡片；未安装项和离线占位不显示装饰。",
     installedCardBgTitle: "强调色背景",

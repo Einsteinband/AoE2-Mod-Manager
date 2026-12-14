@@ -10,6 +10,8 @@
  *    页面层再用 `ContextMenu.vue` 渲染自定义菜单。守卫对这类区域完全不出手。
  * 2. 文本编辑区：`input` / `textarea` / `select` / `contenteditable` 区域需要浏览器
  *    原生的复制、粘贴、剪切、全选等菜单，守卫必须放行。
+ * 3. 普通文本选区：非卡片、非编辑区，但当前文档存在非空文本选区时，也要放行原生菜单，
+ *    由 WebView2 原生菜单层（R276）只保留“复制”；没有选区的普通区域仍 `preventDefault`。
  *
  * 其余区域（空白页、导航栏、普通按钮、详情面板等）：`preventDefault`，不产生任何
  * 浏览器默认行为。
@@ -88,6 +90,18 @@ export function isInsideCardArea(event: MouseEvent): boolean {
 }
 
 /**
+ * 当前文档是否存在真实、非空（去掉首尾空白后仍有字符）的文本选区。
+ *
+ * 普通区域选中文字时，守卫不能 `preventDefault`：否则 WebView2 原生菜单根本不会弹出，
+ * 也就没有“复制”可用。空白选区（折叠选区或只选中空格）不算，继续屏蔽默认菜单。
+ */
+export function hasNonEmptyTextSelection(doc: Document): boolean {
+  const selection = doc.defaultView?.getSelection();
+  if (!selection || selection.isCollapsed) return false;
+  return selection.toString().trim().length > 0;
+}
+
+/**
  * 安装右键守卫，返回卸载函数。
  * 传入 `doc` 便于单测在受控 document 上验证。
  */
@@ -97,6 +111,8 @@ export function installNativeContextMenuGuard(doc: Document = document): () => v
     if (isInsideCardArea(event)) return;
     // 文本编辑区：保留浏览器原生复制 / 粘贴 / 剪切 / 全选菜单
     if (isInsideEditableArea(event)) return;
+    // 普通区域但有非空文本选区：放行给 WebView2 层过滤（只保留复制），不在此取消默认行为
+    if (hasNonEmptyTextSelection(doc)) return;
     event.preventDefault();
   }
 

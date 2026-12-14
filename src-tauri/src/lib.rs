@@ -1828,15 +1828,22 @@ fn kept_edit_menu_command(name: &str) -> bool {
     matches!(name, "cut" | "copy" | "paste" | "selectAll")
 }
 
+/// R276：普通文本选区（非可编辑目标）右键菜单只保留“复制”。
+fn kept_plain_selection_command(name: &str) -> bool {
+    name == "copy"
+}
+
 /// R274：主窗口右键菜单处理器是否已注册（幂等保护，防止页面重载时叠加）。
 static CONTEXT_MENU_FILTER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// R274：主窗口原生右键菜单过滤（Windows / WebView2）。
+/// R274 / R276：主窗口原生右键菜单过滤（Windows / WebView2）。
 ///
-/// 在 `ContextMenuRequested` 事件回调里只裁剪**可编辑目标**的菜单：
-/// - 非可编辑目标（页面、链接、图片、卡片等）完全不动，继续由前端
+/// 在 `ContextMenuRequested` 事件回调里按目标分类裁剪菜单：
+/// - 可编辑目标：按 [`kept_edit_menu_command`] 白名单逆序删除其余条目与多余分隔线；
+/// - 非可编辑但存在非空文本选区（普通选中文字）：按 [`kept_plain_selection_command`]
+///   只保留“复制”，刷新 / 另存为 / 打印 / 检查等内置项一并移除；
+/// - 其余非可编辑目标（页面、链接、图片、卡片等）完全不动，继续由前端
 ///   `contextMenuGuard` 与卡片自定义菜单链路处理；
-/// - 可编辑目标上按 [`kept_edit_menu_command`] 白名单逆序删除其余条目与多余分隔线；
 /// - 菜单项自身的可用状态保持原生，不强行启用被禁用的操作（密码框复制受原生安全限制）。
 #[cfg(windows)]
 fn install_main_context_menu_filter<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
@@ -1876,9 +1883,29 @@ fn install_main_context_menu_filter<R: tauri::Runtime>(webview: &tauri::Webview<
                 let target = unsafe { args.ContextMenuTarget() }?;
                 let mut editable: BOOL = false.into();
                 unsafe { target.IsEditable(&mut editable) }?;
-                if !editable.as_bool() {
-                    return Ok(());
-                }
+
+                // 目标分类决定保留谓词：可编辑 → 四项编辑命令；非可编辑且有非空
+                // 选区 → 仅复制；其余目标不动菜单。
+                let keep: fn(&str) -> bool = if editable.as_bool() {
+                    kept_edit_menu_command
+                } else {
+                    let mut has_selection: BOOL = false.into();
+                    unsafe { target.HasSelection(&mut has_selection) }?;
+                    if !has_selection.as_bool() {
+                        return Ok(());
+                    }
+                    let mut raw_text = windows_core::PWSTR::null();
+                    unsafe { target.SelectionText(&mut raw_text) }?;
+                    let selection_text = if !raw_text.is_null() {
+                        webview2_com::CoTaskMemPWSTR::from(raw_text).to_string()
+                    } else {
+                        String::new()
+                    };
+                    if selection_text.trim().is_empty() {
+                        return Ok(());
+                    }
+                    kept_plain_selection_command
+                };
 
                 let items = unsafe { args.MenuItems() }?;
                 let mut count = 0u32;
@@ -1896,7 +1923,7 @@ fn install_main_context_menu_filter<R: tauri::Runtime>(webview: &tauri::Webview<
                         }
                         _ => String::new(),
                     };
-                    if kept_edit_menu_command(&name) {
+                    if keep(&name) {
                         continue;
                     }
                     let _ = unsafe { items.RemoveValueAtIndex(index) };
@@ -4916,5 +4943,37 @@ mod diagnostics_tests {
         assert!(!kept_edit_menu_command("Cut"));
         assert!(!kept_edit_menu_command("SELECTALL"));
         assert!(!kept_edit_menu_command(""));
+    }
+
+    #[test]
+    fn kept_plain_selection_command_keeps_only_copy() {
+        assert!(kept_plain_selection_command("copy"));
+        for name in [
+            "cut",
+            "paste",
+            "selectAll",
+            "undo",
+            "redo",
+            "insertEmoji",
+            "showPasswordManager",
+            "spellCheck",
+            "writingDirectionLtr",
+            "inspect",
+            "viewSource",
+            "saveImageAs",
+            "copyImage",
+            "reload",
+            "print",
+            "savePageAs",
+        ] {
+            assert!(!kept_plain_selection_command(name), "普通选区不应保留命令 {name}");
+        }
+    }
+
+    #[test]
+    fn kept_plain_selection_command_is_case_sensitive() {
+        assert!(!kept_plain_selection_command("Copy"));
+        assert!(!kept_plain_selection_command("COPY"));
+        assert!(!kept_plain_selection_command(""));
     }
 }

@@ -1,3 +1,17 @@
+# v0.6.7 — 2026-12-14
+
+## v0.6.7 - What's New
+
+- **📋 Copy for Selected Text:** Right-clicking selected plain text in a normal area now shows a native Copy command. Other browser items (refresh, save page, print, inspect, and so on) are still stripped by the WebView2 menu filter; empty or whitespace-only selections keep the previous blocked behavior.
+- **Menu Boundaries Unchanged:** Editable fields still keep Cut, Copy, Paste and Select All; password fields keep their built-in copy restrictions; mod cards keep their custom context menu.
+
+## v0.6.7 - 更新内容
+
+- **📋 选中文本可复制：** 在普通区域选中文字后，右键现在会出现原生“复制”命令；刷新、另存为、打印、检查等浏览器菜单项仍被移除；空白或仅含空格的选区保持原有屏蔽行为。
+- **菜单边界不变：** 输入框等可编辑区域仍保留剪切、复制、粘贴、全选；密码框保持原有复制限制；模组卡片仍使用自定义右键菜单。
+
+---
+
 # v0.6.6 — 2026-12-14
 
 ## v0.6.6 - What's New

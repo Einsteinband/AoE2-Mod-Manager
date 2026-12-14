@@ -1,5 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { installNativeContextMenuGuard, isInsideCardArea, isInsideEditableArea } from "../contextMenuGuard";
+import {
+  installNativeContextMenuGuard,
+  isInsideCardArea,
+  isInsideEditableArea,
+  hasNonEmptyTextSelection,
+} from "../contextMenuGuard";
 
 /**
  * 右键守卫的行为契约：
@@ -11,6 +16,18 @@ function dispatchContextMenu(target: Element): MouseEvent {
   const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
   target.dispatchEvent(event);
   return event;
+}
+
+function selectText(node: Node): void {
+  const selection = document.defaultView?.getSelection();
+  selection?.removeAllRanges();
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  selection?.addRange(range);
+}
+
+function clearSelection(): void {
+  document.defaultView?.getSelection()?.removeAllRanges();
 }
 
 describe("installNativeContextMenuGuard", () => {
@@ -25,6 +42,7 @@ describe("installNativeContextMenuGuard", () => {
 
   afterEach(() => {
     dispose();
+    clearSelection();
     root.remove();
   });
 
@@ -38,6 +56,68 @@ describe("installNativeContextMenuGuard", () => {
     for (const el of [plain, nav, settingsCard]) {
       expect(dispatchContextMenu(el).defaultPrevented).toBe(true);
     }
+  });
+
+  it("allows the native menu when plain text is selected", () => {
+    const plain = document.createElement("div");
+    plain.textContent = "Selected description text";
+    root.appendChild(plain);
+    selectText(plain);
+
+    // 放行给 WebView2 层过滤（只保留复制），守卫不在此取消默认行为
+    expect(dispatchContextMenu(plain).defaultPrevented).toBe(false);
+  });
+
+  it("allows the native menu when a selection spans multiple plain text nodes", () => {
+    const plain = document.createElement("div");
+    const first = document.createElement("span");
+    first.textContent = "First";
+    const second = document.createElement("strong");
+    second.textContent = "Second";
+    plain.append(first, second);
+    root.appendChild(plain);
+    selectText(plain);
+
+    expect(dispatchContextMenu(second).defaultPrevented).toBe(false);
+  });
+
+  it("still blocks when the selection contains only whitespace", () => {
+    const plain = document.createElement("div");
+    plain.textContent = "   ";
+    root.appendChild(plain);
+    selectText(plain);
+
+    expect(dispatchContextMenu(plain).defaultPrevented).toBe(true);
+  });
+
+  it("still blocks when there is no collapsed selection", () => {
+    const plain = document.createElement("div");
+    plain.textContent = "Plain text";
+    root.appendChild(plain);
+    clearSelection();
+
+    expect(dispatchContextMenu(plain).defaultPrevented).toBe(true);
+  });
+
+  it("keeps the card priority even when text inside a card is selected", () => {
+    const card = document.createElement("button");
+    card.className = "mod-card";
+    const title = document.createElement("span");
+    title.className = "card-title";
+    title.textContent = "Selected mod name";
+    card.appendChild(title);
+    root.appendChild(card);
+    selectText(title);
+
+    let emitted = 0;
+    card.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      emitted += 1;
+    });
+
+    const event = dispatchContextMenu(title);
+    expect(emitted).toBe(1);
+    expect(event.defaultPrevented).toBe(true);
   });
 
   it("blocks the native menu on ordinary buttons", () => {
@@ -281,6 +361,37 @@ describe("isInsideEditableArea", () => {
     expect(isInsideEditableArea(event)).toBe(false);
 
     button.remove();
+  });
+});
+
+describe("hasNonEmptyTextSelection", () => {
+  afterEach(() => {
+    clearSelection();
+  });
+
+  it("returns true for a non-empty selection", () => {
+    const node = document.createElement("div");
+    node.textContent = "Some text";
+    document.body.appendChild(node);
+    selectText(node);
+
+    expect(hasNonEmptyTextSelection(document)).toBe(true);
+    node.remove();
+  });
+
+  it("returns false for a whitespace-only selection", () => {
+    const node = document.createElement("div");
+    node.textContent = "  \t ";
+    document.body.appendChild(node);
+    selectText(node);
+
+    expect(hasNonEmptyTextSelection(document)).toBe(false);
+    node.remove();
+  });
+
+  it("returns false when the selection is collapsed or absent", () => {
+    clearSelection();
+    expect(hasNonEmptyTextSelection(document)).toBe(false);
   });
 });
 

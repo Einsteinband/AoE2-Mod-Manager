@@ -1,3 +1,25 @@
+# v0.6.6 — 2026-12-14
+
+## v0.6.6 - What's New
+
+- **🖱️ Clean Edit Menus:** Right-clicking an input, text field or editable area now shows only the native Cut, Copy, Paste and Select All commands. The other built-in items and extra separators are removed; each item keeps its original enabled state, and password fields keep their built-in copy restrictions.
+- **🗂️ Context Menu Boundaries Kept:** Custom menus on mod cards still work as before, and plain areas still suppress the browser default menu. Only editable targets are filtered.
+- **↔️ Resizable Panels:** The mod detail panel and the filter sidebar can now be resized by dragging their edge or with arrow keys. Widths are clamped and remembered between sessions.
+- **🎛️ Compact Top Bar:** A new appearance option hides the text of the Start Game and Favorites top-bar buttons, keeping the icons, tooltips and accessible labels.
+- **🖼️ Stable Gallery Images:** Browsing an online mod's screenshots no longer swaps in another mod's cover. The preview follows the selected picture by identity, and stale delayed responses can no longer overwrite the current mod's images.
+- **🔒 Safer Diagnostic Export:** Diagnostic logs and exported copies now redact URLs, credentials and other sensitive fields. The clipboard only receives sanitized text, and exports are classified as safe, warning or blocked.
+
+## v0.6.6 - 更新内容
+
+- **🖱️ 精简编辑菜单：** 在输入框、文本域或可编辑区域右键时，只显示原生的剪切、复制、粘贴、全选命令；其余内置菜单项和多余分隔线已移除。菜单项保持原有可用状态，密码框仍遵循系统自带的复制限制。
+- **🗂️ 菜单边界保持不变：** 卡片上的自定义右键菜单照常工作；普通区域仍屏蔽浏览器默认菜单，仅对可编辑目标进行过滤。
+- **↔️ 面板可拖拽调整：** Mod 详情面板和筛选侧栏现在可以拖拽边缘或用方向键调整宽度，宽度有上下限，并在重启后保持记忆。
+- **🎛️ 紧凑顶栏：** 新增外观选项，可隐藏「开始游戏」和「收藏」顶栏按钮的文字，保留图标、提示与无障碍标签。
+- **🖼️ 图集图片更稳定：** 浏览在线 Mod 截图时不会再串成其他 Mod 的封面；预览按图片身份跟随定位，迟到的旧响应不会再覆盖当前 Mod 的图片。
+- **🔒 诊断导出更安全：** 诊断日志与导出副本会脱敏 URL、凭据等敏感字段；剪贴板只接收脱敏后的文本，导出内容按安全、警告、阻断分级。
+
+---
+
 # v0.6.5 — 2026-12-12
 
 ## v0.6.5 - What's New

@@ -56,6 +56,7 @@ import { normalizeBackendError } from "./format";
 import { SORT_OPTIONS } from "./online/types";
 import { supportsOnlineOrderToggle } from "./online/sortDirection";
 import { useToast } from "./composables/useToast";
+import { installNativeContextMenuGuard } from "./composables/contextMenuGuard";
 import { useFavorites } from "./favorites/useFavorites";
 import { useViewPrefs } from "./composables/useViewPrefs";
 import {
@@ -673,6 +674,10 @@ function dismissVersionHistory() {
 // ---------------- 下载队列完成 → 通知本地页重扫 ----------------
 let offDownloadSettled: (() => void) | null = null;
 
+// ---------------- 应用级右键守卫：普通区域不弹浏览器原生菜单 ----------------
+// 卡片区域（`.mod-card`）保留原有自定义右键菜单，守卫只负责拦掉其余区域的默认行为。
+let disposeContextMenuGuard: (() => void) | null = null;
+
 // ---------------- 切页保护：排序模式有未保存改动时不允许切到在线 ----------------
 // 收藏是独立工作区：进入收藏既不销毁本地网格（KeepAlive 保留），也不改本地排序状态，
 // 所以这里必须先放行 favorites —— 历史上把收藏也套用「未保存排序就退回本地页」的守卫，
@@ -698,6 +703,8 @@ watch(locale, (next) => { syncUiLocale(String(next)); });
 // ---------------- 启动初始化 ----------------
 onMounted(async () => {
   void ensureStartupSession();
+  // 普通区域屏蔽浏览器原生右键菜单；卡片区域交给卡片自身处理（见 contextMenuGuard）
+  disposeContextMenuGuard = installNativeContextMenuGuard();
   // 开发专用：把强制 purge=true 的干净 SSO 重登入口挂到全局，供下一次 C 级验证从控制台触发。
   // release 构建 `import.meta.env.DEV` 为 false，此块不执行，也不产生任何可见 UI。
   if (import.meta.env.DEV) {
@@ -792,6 +799,8 @@ onBeforeUnmount(() => {
   offDownloadSettled?.();
   offDiagnosisNotify();
   stopNetworkMonitoring();
+  disposeContextMenuGuard?.();
+  disposeContextMenuGuard = null;
 });
 </script>
 

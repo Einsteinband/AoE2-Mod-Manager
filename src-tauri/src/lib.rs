@@ -1819,6 +1819,102 @@ fn apply_native_theme(app: &tauri::AppHandle, theme: &str) {
     }
 }
 
+/// R274：可编辑区域原生右键菜单白名单。
+///
+/// WebView2 菜单项的 `Name` 是稳定的非本地化命令标识（不是用户可见文案），
+/// 只保留 剪切 / 复制 / 粘贴 / 全选 四项；其余表情、密码管理、书写方向、
+/// 拼写检查、检查(Inspect) 等内置项在事件回调里按白名单移除。
+fn kept_edit_menu_command(name: &str) -> bool {
+    matches!(name, "cut" | "copy" | "paste" | "selectAll")
+}
+
+/// R274：主窗口右键菜单处理器是否已注册（幂等保护，防止页面重载时叠加）。
+static CONTEXT_MENU_FILTER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// R274：主窗口原生右键菜单过滤（Windows / WebView2）。
+///
+/// 在 `ContextMenuRequested` 事件回调里只裁剪**可编辑目标**的菜单：
+/// - 非可编辑目标（页面、链接、图片、卡片等）完全不动，继续由前端
+///   `contextMenuGuard` 与卡片自定义菜单链路处理；
+/// - 可编辑目标上按 [`kept_edit_menu_command`] 白名单逆序删除其余条目与多余分隔线；
+/// - 菜单项自身的可用状态保持原生，不强行启用被禁用的操作（密码框复制受原生安全限制）。
+#[cfg(windows)]
+fn install_main_context_menu_filter<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    use webview2_com::ContextMenuRequestedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2_11, ICoreWebView2ContextMenuRequestedEventArgs,
+    };
+    use windows_core::{Interface, BOOL};
+
+    if CONTEXT_MENU_FILTER_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let _ = webview.with_webview(|platform| {
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => {
+                log::warn!(target: "context-menu", "获取主窗口 WebView2 失败：{e}");
+                return;
+            }
+        };
+        let core11 = match core.cast::<ICoreWebView2_11>() {
+            Ok(core11) => core11,
+            Err(e) => {
+                log::warn!(target: "context-menu", "升级 ICoreWebView2_11 失败：{e}");
+                return;
+            }
+        };
+
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(
+            move |_sender: Option<ICoreWebView2>,
+                  args: Option<ICoreWebView2ContextMenuRequestedEventArgs>| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let target = unsafe { args.ContextMenuTarget() }?;
+                let mut editable: BOOL = false.into();
+                unsafe { target.IsEditable(&mut editable) }?;
+                if !editable.as_bool() {
+                    return Ok(());
+                }
+
+                let items = unsafe { args.MenuItems() }?;
+                let mut count = 0u32;
+                unsafe { items.Count(&mut count) }?;
+                // 逆序删除，避免下标位移
+                for index in (0..count).rev() {
+                    let item = match unsafe { items.GetValueAtIndex(index) } {
+                        Ok(item) => item,
+                        Err(_) => continue,
+                    };
+                    let mut raw_name = windows_core::PWSTR::null();
+                    let name = match unsafe { item.Name(&mut raw_name) } {
+                        Ok(()) if !raw_name.is_null() => {
+                            webview2_com::CoTaskMemPWSTR::from(raw_name).to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    if kept_edit_menu_command(&name) {
+                        continue;
+                    }
+                    let _ = unsafe { items.RemoveValueAtIndex(index) };
+                }
+                Ok(())
+            },
+        ));
+
+        let mut token = 0i64;
+        if let Err(e) = unsafe { core11.add_ContextMenuRequested(&handler, &mut token) } {
+            log::warn!(target: "context-menu", "注册 ContextMenuRequested 失败：{e}");
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_main_context_menu_filter<R: tauri::Runtime>(_webview: &tauri::Webview<R>) {}
+
 /// v2.2：界面主题（"dark" 深色羊皮纸 / "light" 明亮米白）。
 ///
 /// 只写界面偏好：非法值一律归一化成 dark，不报错、不动扫描结果、不触发重扫
@@ -4533,6 +4629,13 @@ pub fn run() {
         // 封面图缓存在 %APPDATA% 下的 image_cache 目录；
         // tauri.conf.json 的 assetProtocol.scope 是空的，必须在运行时显式放行，
         // 否则前端 asset: URL 读本地 jpg 会被拒绝。
+        // R274：主页面加载完成后注册 WebView2 原生右键菜单过滤；只作用于 label=main，
+        // 账号登录弹窗等其他 WebView 不受影响。处理器注册幂等，重复进入不会叠加。
+        .on_page_load(|webview, _payload| {
+            if webview.label() == "main" {
+                install_main_context_menu_filter(webview);
+            }
+        })
         .setup(|app| {
             images::allow_scope(app.handle());
             // R225：不再在启动时扫描 update_pending/ 并恢复待安装状态。
@@ -4783,5 +4886,35 @@ mod diagnostics_tests {
         assert!(tail_lines(&dir.join("nope.log"), 100).is_empty());
         assert!(newest_log_file(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_edit_menu_command_keeps_only_four_edit_commands() {
+        for name in ["cut", "copy", "paste", "selectAll"] {
+            assert!(kept_edit_menu_command(name), "应保留内置命令 {name}");
+        }
+        for name in [
+            "undo",
+            "redo",
+            "delete",
+            "insertEmoji",
+            "showPasswordManager",
+            "spellCheck",
+            "writingDirectionLtr",
+            "inspect",
+            "viewSource",
+            "saveImageAs",
+            "copyImage",
+        ] {
+            assert!(!kept_edit_menu_command(name), "应剔除内置命令 {name}");
+        }
+    }
+
+    #[test]
+    fn kept_edit_menu_command_is_case_sensitive_on_webview_names() {
+        // WebView2 内置 Name 为小写标识；意外改写成大写别名不应命中白名单
+        assert!(!kept_edit_menu_command("Cut"));
+        assert!(!kept_edit_menu_command("SELECTALL"));
+        assert!(!kept_edit_menu_command(""));
     }
 }

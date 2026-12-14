@@ -70,6 +70,16 @@ describe("installNativeContextMenuGuard", () => {
     expect(dispatchContextMenu(textarea).defaultPrevented).toBe(false);
   });
 
+  it("keeps the native menu on a password input", () => {
+    // 密码框的复制可用状态由 WebView2 原生安全限制决定，守卫只负责放行不拦截；
+    // 不可复制时原生菜单项保持禁用，不由守卫强制开放。
+    const password = document.createElement("input");
+    password.type = "password";
+    root.appendChild(password);
+
+    expect(dispatchContextMenu(password).defaultPrevented).toBe(false);
+  });
+
   it("keeps the native option menu on a select", () => {
     const select = document.createElement("select");
     const option = document.createElement("option");
@@ -223,17 +233,20 @@ describe("installNativeContextMenuGuard", () => {
 describe("isInsideEditableArea", () => {
   it("detects inputs, textareas and selects", () => {
     const input = document.createElement("input");
+    const password = document.createElement("input");
+    password.type = "password";
     const textarea = document.createElement("textarea");
     const select = document.createElement("select");
-    document.body.append(input, textarea, select);
+    document.body.append(input, password, textarea, select);
 
-    for (const el of [input, textarea, select]) {
+    for (const el of [input, password, textarea, select]) {
       const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
       el.dispatchEvent(event);
       expect(isInsideEditableArea(event)).toBe(true);
     }
 
     input.remove();
+    password.remove();
     textarea.remove();
     select.remove();
   });

@@ -23,19 +23,10 @@ use serde_json::json;
 /// 普通官网浏览窗口的 label（与登录窗口 `aoe-account` 严格区分）。
 pub const WEBPAGE_WINDOW: &str = "aoe-webpage";
 
-/// 日志 URL 脱敏：剥掉 query 与 fragment，只保留 scheme://host/path。
+/// 日志 URL 脱敏：剥掉 userinfo / query / fragment，只保留 scheme://host/path。
+/// R256：规则集中在 [`crate::log_safe::redact_url`]，与登录窗口共用同一实现。
 fn redact_url(raw: &str) -> String {
-    match Url::parse(raw) {
-        Ok(u) => {
-            let host = u.host_str().unwrap_or("<host>");
-            let port = match u.port() {
-                Some(p) => format!(":{p}"),
-                None => String::new(),
-            };
-            format!("{}://{}{}{}[redacted]", u.scheme(), host, port, u.path())
-        }
-        Err(_) => "[redacted-url]".to_string(),
-    }
+    crate::log_safe::redact_url(raw)
 }
 
 /// 内置查看器允许停留的域名：官网本体 + 官网登录 / 授权跳转链路上的微软 SSO 域。
@@ -128,7 +119,7 @@ pub fn open_webpage(
             target: "webpage-window",
             "复用已有官网窗口 label={} 请求地址={}",
             existing.label(),
-            url
+            redact_url(url)
         );
         let _ = existing.show();
         let _ = existing.unminimize();
@@ -148,12 +139,17 @@ pub fn open_webpage(
     let resolved = resolve_net(app);
     let browser_args = net::webview_args(&resolved);
 
+    // R256：URL 统一脱敏；代理只记 scheme://host:port（userinfo 不落盘）。
+    let safe_proxy = match resolved.proxy_url.as_deref() {
+        Some(raw) => crate::log_safe::redact_proxy(raw),
+        None => "None".to_string(),
+    };
     log::info!(
         target: "webpage-window",
-        "创建官网窗口 url={} 数据目录={} 代理={:?}",
-        url,
+        "创建官网窗口 url={} 数据目录={} 代理={}",
+        redact_url(url),
         data_dir.display(),
-        resolved.proxy_url
+        safe_proxy
     );
 
     let app_new = app.clone();
@@ -221,7 +217,11 @@ pub fn open_webpage(
         });
 
     if let Some(args) = browser_args.as_deref() {
-        log::info!(target: "webpage-window", "WebView2 启动参数：{args}");
+        log::info!(
+            target: "webpage-window",
+            "WebView2 启动参数：{}",
+            crate::log_safe::redact_text(args)
+        );
         builder = builder.additional_browser_args(args);
     } else {
         log::info!(
@@ -233,8 +233,10 @@ pub fn open_webpage(
     let window = builder.build().map_err(|e| {
         log::error!(
             target: "webpage-window",
-            "创建官网窗口失败 label={} url={url}：{e}（debug: {e:?}）",
-            WEBPAGE_WINDOW
+            "创建官网窗口失败 label={} url={}：{e}（debug: {}）",
+            WEBPAGE_WINDOW,
+            redact_url(url),
+            crate::log_safe::redact_mixed_text(&format!("{e:?}"))
         );
         user_err("webpage.windowFailed", json!({ "error": e.to_string() }))
     })?;

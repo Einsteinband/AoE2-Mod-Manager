@@ -9,13 +9,20 @@
  * - 历史：随包构建的本地记录（src/releaseHistory.ts），展开即渲染，不发网络请求；
  * - 检查更新：仍走后端 checkUpdate（GitHub Releases API），失败只影响那一行状态。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   appVersion,
+  diagExportPreview,
+  diagExportSave,
   diagnosticsInfo,
+  diagnosticsSanitizeText,
   openExternalUrl,
   openLogsDir,
+  type DiagExportFinding,
+  type DiagExportPreview,
+  type DiagExportScope,
 } from "../../api";
 import { msgText, normalizeBackendError, formatBytes, translateBackendMessage, type Msg } from "../../format";
 import { releaseHistory, type ReleaseHistoryEntry } from "../../releaseHistory";
@@ -420,6 +427,21 @@ const diagBusy = ref(false);
 const diagError = ref<Msg | null>(null);
 const diagMessage = ref<Msg | null>(null);
 const diagCopied = ref(false);
+/** R260：warning 状态下等待用户确认的脱敏文本 */
+const copyConfirm = ref<{
+  text: string;
+  findings: DiagExportFinding[];
+  totalRedactions: number;
+} | null>(null);
+/** 上一次复制的脱敏统计，用于成功提示里说明“已脱敏” */
+const lastCopy = ref<{ totalRedactions: number } | null>(null);
+
+/** 确认弹窗里展示的“无法完全确认安全”的类别数（只报数量，不报原值） */
+const copyWarnSummary = computed(() => {
+  const findings = copyConfirm.value?.findings ?? [];
+  const kinds = findings.filter((f) => f.count > 0).length;
+  return { kinds, count: findings.reduce((sum, f) => sum + f.count, 0) };
+});
 
 /**
  * 写系统剪贴板。
@@ -466,29 +488,207 @@ async function copyDiagnostics(): Promise<void> {
   diagBusy.value = true;
   diagError.value = null;
   diagMessage.value = null;
+  copyConfirm.value = null;
   try {
     const info = await diagnosticsInfo();
     const problem = diagProblem.value.trim() || t("settings.diagProblemFallback");
     const logs = info.logLines.length
       ? info.logLines.join("\n")
       : t("settings.diagNoLog");
-    const text = t("settings.diagPrompt", {
+    const draft = t("settings.diagPrompt", {
       version: info.version,
       problem,
       os: info.os,
       logFile: info.logFile || info.logDir,
       logs,
     });
-    const ok = await copyTextToClipboard(text);
-    if (!ok) {
-      diagError.value = { key: "settings.diagCopyFailed", params: { error: "clipboard rejected" } };
+    // R260：原始草稿只在内存里存在，绝不再直接写剪贴板。
+    // 版本 / 系统 / 日志路径 / 日志正文 / 用户描述一起送后端脱敏 + 二次扫描。
+    const prepared = await diagnosticsSanitizeText(draft);
+    if (!prepared.text.trim()) {
+      diagError.value = { key: "settings.diagCopyEmpty" };
       return;
     }
-    diagCopied.value = true;
+    if (prepared.status === "blocked") {
+      // 仍能扫到未脱敏凭据：禁止复制，也不提供复制原文的出口
+      diagError.value = { key: "settings.diagCopyBlocked" };
+      return;
+    }
+    if (prepared.status === "warning") {
+      copyConfirm.value = {
+        text: prepared.text,
+        findings: prepared.findings,
+        totalRedactions: prepared.totalRedactions,
+      };
+      return;
+    }
+    await finishCopy(prepared.text, prepared.totalRedactions);
   } catch (e) {
     diagError.value = { key: "settings.diagCopyFailed", params: { error: normalizeBackendError(e) } };
   } finally {
     diagBusy.value = false;
+  }
+}
+
+/** 写入剪贴板并给出原有成功提示。只接受已经过扫描的脱敏文本。 */
+async function finishCopy(text: string, totalRedactions: number): Promise<void> {
+  const ok = await copyTextToClipboard(text);
+  if (!ok) {
+    diagError.value = { key: "settings.diagCopyFailed", params: { error: "clipboard rejected" } };
+    return;
+  }
+  lastCopy.value = { totalRedactions };
+  diagCopied.value = true;
+}
+
+/** warning 确认后才写剪贴板：写进去的仍是脱敏文本。 */
+async function confirmCopyDiagnostics(): Promise<void> {
+  const pending = copyConfirm.value;
+  if (!pending) return;
+  diagBusy.value = true;
+  diagError.value = null;
+  try {
+    copyConfirm.value = null;
+    await finishCopy(pending.text, pending.totalRedactions);
+  } finally {
+    diagBusy.value = false;
+  }
+}
+
+function cancelCopyDiagnostics(): void {
+  copyConfirm.value = null;
+}
+
+// ---- R257 / R259：导出脱敏诊断日志 ----
+const exportOpen = ref(false);
+const exportBusy = ref(false);
+const exportError = ref<Msg | null>(null);
+const exportPreview = ref<DiagExportPreview | null>(null);
+/** 默认只导本次运行，避免普通用户无意把历史日志一起发出去 */
+const exportScope = ref<DiagExportScope>("current");
+/** 每次预览 / 范围切换递增；旧请求返回时据此丢弃，避免串场 */
+let exportRequestSeq = 0;
+
+watch(exportScope, () => {
+  // 切换范围立即作废旧预览；不得继续显示上一个范围的统计
+  exportRequestSeq += 1;
+  exportOpen.value = false;
+  exportPreview.value = null;
+  exportError.value = null;
+  // 旧预览请求已被作废，其 finally 不会再跑：这里必须复位 busy，否则会一直卡在“正在生成预览”
+  exportBusy.value = false;
+});
+
+/** 弹窗里展示的范围名以预览数据为准，避免与选择状态不一致 */
+const exportScopeText = computed(() =>
+  exportPreview.value?.scope === "currentAndPrevious"
+    ? t("settings.diagExportScopeTwo")
+    : t("settings.diagExportScopeCurrent"),
+);
+
+const exportStatusText = computed(() => {
+  switch (exportPreview.value?.status) {
+    case "blocked":
+      return t("settings.diagExportStatusBlocked");
+    case "warning":
+      return t("settings.diagExportStatusWarning");
+    case "safe":
+      return t("settings.diagExportStatusSafe");
+    default:
+      return "";
+  }
+});
+
+/** 统计行：只列出实际发生过替换的类别，避免弹窗塞满 0。 */
+const exportStatRows = computed(() => {
+  const stats = exportPreview.value?.stats;
+  if (!stats) return [];
+  const pathTotal =
+    stats.home +
+    stats.localAppData +
+    stats.roamingAppData +
+    stats.appConfigDir +
+    stats.appDataDir +
+    stats.dataRoot +
+    stats.logDir;
+  const rows: { label: string; value: number }[] = [
+    { label: t("settings.diagExportStatPaths"), value: pathTotal },
+    { label: t("settings.diagExportStatUserName"), value: stats.userName },
+    { label: t("settings.diagExportStatCredentials"), value: stats.credentials },
+    { label: t("settings.diagExportStatCookies"), value: stats.cookies },
+    { label: t("settings.diagExportStatBearer"), value: stats.bearer },
+    { label: t("settings.diagExportStatUrlUserinfo"), value: stats.urlUserinfo },
+    {
+      label: t("settings.diagExportStatUrlQuery"),
+      value: stats.urlSensitiveQuery + stats.urlSuspiciousQuery,
+    },
+    { label: t("settings.diagExportStatUnknownUrl"), value: stats.unknownUrl },
+  ];
+  return rows.filter((row) => row.value > 0);
+});
+
+const FINDING_LABEL_KEYS: Record<string, string> = {
+  credential: "settings.diagExportFindingCredential",
+  cookie: "settings.diagExportFindingCookie",
+  bearer: "settings.diagExportFindingBearer",
+  urlUserinfo: "settings.diagExportFindingUrlUserinfo",
+  sensitiveQuery: "settings.diagExportFindingSensitiveQuery",
+  userPath: "settings.diagExportFindingUserPath",
+  userName: "settings.diagExportFindingUserName",
+};
+
+function findingLabel(kind: string, count: number): string {
+  const key = FINDING_LABEL_KEYS[kind] ?? "settings.diagExportFindingOther";
+  return t(key, { count });
+}
+
+async function openExportPreview(): Promise<void> {
+  const seq = ++exportRequestSeq;
+  const scope = exportScope.value;
+  exportBusy.value = true;
+  exportError.value = null;
+  exportPreview.value = null;
+  diagMessage.value = null;
+  try {
+    const preview = await diagExportPreview(scope);
+    // 期间切换了范围或又发起了新预览：丢弃这次结果
+    if (seq !== exportRequestSeq || exportScope.value !== scope) return;
+    exportPreview.value = preview;
+    exportOpen.value = true;
+  } catch (e) {
+    if (seq !== exportRequestSeq) return;
+    diagError.value = normalizeBackendError(e);
+  } finally {
+    if (seq === exportRequestSeq) exportBusy.value = false;
+  }
+}
+
+function closeExportPreview(): void {
+  if (exportBusy.value) return;
+  exportOpen.value = false;
+  exportError.value = null;
+}
+
+async function confirmExport(): Promise<void> {
+  const preview = exportPreview.value;
+  if (!preview || preview.status === "blocked") return;
+  exportError.value = null;
+  try {
+    const picked = await saveFileDialog({
+      title: t("settings.diagExportSaveTitle"),
+      defaultPath: preview.suggestedFileName,
+      filters: [{ name: t("settings.diagExportFilter"), extensions: ["log"] }],
+    });
+    if (!picked) return; // 用户取消保存：什么都不做
+    exportBusy.value = true;
+    const saved = await diagExportSave(picked, preview.scope, preview.files);
+    exportOpen.value = false;
+    diagError.value = null;
+    diagMessage.value = { key: "settings.diagExportDone", params: { path: saved.path } };
+  } catch (e) {
+    exportError.value = normalizeBackendError(e);
+  } finally {
+    exportBusy.value = false;
   }
 }
 
@@ -656,6 +856,17 @@ onBeforeUnmount(() => {
         <span class="row-title">{{ t("settings.diagTitle") }}</span>
         <span class="row-note">{{ t("settings.diagNote") }}</span>
       </div>
+      <div class="diag-scope" role="radiogroup" :aria-label="t('settings.diagExportScopeTitle')">
+        <span class="diag-scope-label">{{ t("settings.diagExportScopeTitle") }}</span>
+        <label class="diag-scope-option">
+          <input v-model="exportScope" type="radio" value="current" />
+          <span>{{ t("settings.diagExportScopeCurrent") }}</span>
+        </label>
+        <label class="diag-scope-option">
+          <input v-model="exportScope" type="radio" value="currentAndPrevious" />
+          <span>{{ t("settings.diagExportScopeTwo") }}</span>
+        </label>
+      </div>
       <input
         v-model="diagProblem"
         type="text"
@@ -676,6 +887,16 @@ onBeforeUnmount(() => {
         >
           <span v-if="diagBusy" class="spinner"></span>
           {{ diagBusy ? t("settings.diagCopying") : t("settings.diagCopy") }}
+        </button>
+        <button
+          type="button"
+          class="settings-check"
+          :disabled="diagBusy || exportBusy"
+          :title="t('settings.diagExportHint')"
+          @click="openExportPreview"
+        >
+          <span v-if="exportBusy" class="spinner"></span>
+          {{ exportBusy ? t("settings.diagExportPreparing") : t("settings.diagExport") }}
         </button>
       </div>
       <p v-if="diagError" class="settings-status bad">{{ msgText(diagError) }}</p>
@@ -713,6 +934,34 @@ onBeforeUnmount(() => {
       @open-lanzou="openInspectLanzou"
     />
 
+    <!-- R260：warning 状态下复制前确认（复制内容仍是脱敏文本） -->
+    <div v-if="copyConfirm" class="modal-backdrop" @click.self="cancelCopyDiagnostics">
+      <div class="modal confirm-modal diag-copy-modal" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <h2>{{ t("settings.diagCopyWarnTitle") }}</h2>
+          <span class="modal-sub">{{ t("settings.diagCopyWarnSubtitle") }}</span>
+          <button type="button" class="modal-x" @click="cancelCopyDiagnostics">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">
+            {{ t("settings.diagCopyWarnBody", { count: copyWarnSummary.count }) }}
+          </p>
+          <p class="diag-export-summary">
+            {{ t("settings.diagCopyWarnRedactions", { count: copyConfirm.totalRedactions }) }}
+          </p>
+          <p class="confirm-text">{{ t("settings.diagCopyWarnHint") }}</p>
+          <div class="confirm-actions">
+            <button type="button" class="settings-check" @click="cancelCopyDiagnostics">
+              {{ t("settings.diagExportCancel") }}
+            </button>
+            <button type="button" class="primary" @click="confirmCopyDiagnostics">
+              {{ t("settings.diagCopyWarnConfirm") }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 「已复制」提示弹窗 -->
     <div v-if="diagCopied" class="modal-backdrop" @click.self="diagCopied = false">
       <div class="modal confirm-modal" role="dialog" aria-modal="true">
@@ -723,9 +972,100 @@ onBeforeUnmount(() => {
         </div>
         <div class="modal-body">
           <p class="confirm-text">{{ t("settings.diagCopiedMessage") }}</p>
+          <p class="diag-export-summary">
+            {{ t("settings.diagCopiedSanitized", { count: lastCopy?.totalRedactions ?? 0 }) }}
+          </p>
           <div class="confirm-actions">
             <button type="button" class="primary" @click="diagCopied = false">
               {{ t("settings.diagCopiedOk") }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- R257：导出前预览与风险提示 -->
+    <div v-if="exportOpen" class="modal-backdrop" @click.self="closeExportPreview">
+      <div class="modal confirm-modal diag-export-modal" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <h2>{{ t("settings.diagExportTitle") }}</h2>
+          <span class="modal-sub">{{ t("settings.diagExportSubtitle") }}</span>
+          <button type="button" class="modal-x" :disabled="exportBusy" @click="closeExportPreview">
+            ✕
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">{{ t("settings.diagExportIntro") }}</p>
+
+          <p class="diag-export-summary">
+            {{ t("settings.diagExportScopeLine", { scope: exportScopeText }) }}
+          </p>
+          <p class="diag-export-summary">
+            {{ t("settings.diagExportRunCurrent", { files: exportPreview?.currentRun.fileCount ?? 0 }) }}
+          </p>
+          <p v-if="exportPreview?.previousRun" class="diag-export-summary">
+            {{ t("settings.diagExportRunPrevious", { files: exportPreview.previousRun.fileCount }) }}
+          </p>
+          <p v-else-if="exportPreview?.previousMissing" class="diag-export-warn">
+            {{ t("settings.diagExportNoPrevious") }}
+          </p>
+
+          <p class="diag-export-summary">
+            {{ t("settings.diagExportSummary", {
+              files: exportPreview?.fileCount ?? 0,
+              redactions: exportPreview?.totalRedactions ?? 0,
+            }) }}
+          </p>
+
+          <ul v-if="exportStatRows.length" class="diag-export-list">
+            <li v-for="row in exportStatRows" :key="row.label">
+              <span>{{ row.label }}</span>
+              <strong>{{ row.value }}</strong>
+            </li>
+          </ul>
+
+          <p
+            class="diag-export-status"
+            :class="`is-${exportPreview?.status ?? 'warning'}`"
+          >
+            {{ exportStatusText }}
+          </p>
+
+          <ul v-if="exportPreview?.findings.length" class="diag-export-list is-findings">
+            <li v-for="finding in exportPreview.findings" :key="finding.kind">
+              <span>{{ findingLabel(finding.kind, finding.count) }}</span>
+            </li>
+          </ul>
+
+          <p class="diag-export-warn">{{ t("settings.diagExportManualCheck") }}</p>
+          <p v-if="exportPreview?.status === 'blocked'" class="settings-status bad">
+            {{ t("settings.diagExportBlockedHint") }}
+          </p>
+
+          <details v-if="exportPreview?.previewLines.length" class="diag-export-preview">
+            <summary>{{ t("settings.diagExportPreviewToggle") }}</summary>
+            <pre class="diag-export-pre">{{ exportPreview.previewLines.join("\n") }}</pre>
+          </details>
+
+          <p v-if="exportError" class="settings-status bad">{{ msgText(exportError) }}</p>
+
+          <div class="confirm-actions">
+            <button
+              type="button"
+              class="settings-check"
+              :disabled="exportBusy"
+              @click="closeExportPreview"
+            >
+              {{ t("settings.diagExportCancel") }}
+            </button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="exportBusy || exportPreview?.status === 'blocked'"
+              @click="confirmExport"
+            >
+              <span v-if="exportBusy" class="spinner"></span>
+              {{ exportBusy ? t("settings.diagExportSaving") : t("settings.diagExportSave") }}
             </button>
           </div>
         </div>
@@ -848,12 +1188,106 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   font-size: calc(12px * var(--global-scale));
 }
+.diag-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: calc(12px * var(--global-scale));
+}
+.diag-scope-label {
+  color: var(--muted);
+}
+.diag-scope-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.diag-scope-option input {
+  margin: 0;
+}
 .diag-actions {
   display: flex;
   gap: 8px;
 }
 .diag-copy {
   margin-left: auto;
+}
+
+/* R260：warning 状态复制前确认弹窗 */
+.diag-copy-modal {
+  width: min(520px, 100%);
+}
+
+/* R257：脱敏导出预览弹窗 */
+.diag-export-modal {
+  width: min(620px, 100%);
+}
+.diag-export-summary {
+  margin: 0;
+  font-size: calc(12px * var(--global-scale));
+  color: var(--muted);
+}
+.diag-export-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-size: calc(12px * var(--global-scale));
+}
+.diag-export-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.diag-export-list.is-findings li {
+  justify-content: flex-start;
+  color: var(--muted);
+}
+.diag-export-status {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--line-soft);
+  font-size: calc(12px * var(--global-scale));
+}
+.diag-export-status.is-safe {
+  border-color: var(--gold-dim);
+  color: var(--gold-text, var(--text));
+}
+.diag-export-status.is-warning {
+  border-color: var(--warn, var(--gold-dim));
+}
+.diag-export-status.is-blocked {
+  border-color: var(--danger);
+  color: var(--danger-text-strong);
+}
+.diag-export-warn {
+  margin: 0;
+  font-size: calc(11px * var(--global-scale));
+  color: var(--muted);
+}
+.diag-export-preview summary {
+  cursor: pointer;
+  font-size: calc(11px * var(--global-scale));
+  color: var(--muted);
+}
+.diag-export-pre {
+  max-height: 220px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-size: calc(11px * var(--global-scale));
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .about-history-head {
   display: flex;

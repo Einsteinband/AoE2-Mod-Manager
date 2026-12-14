@@ -151,7 +151,11 @@ pub fn download_zip(
                 target: "downloader",
                 "下载代理就绪：source={} url={}",
                 resolved.source,
-                resolved.proxy_url.as_deref().unwrap_or("直连")
+                resolved
+                    .proxy_url
+                    .as_deref()
+                    .map(crate::log_safe::redact_proxy)
+                    .unwrap_or_else(|| "直连".to_string())
             );
             if let Some(note) = resolved.note.as_deref() {
                 log::info!(target: "downloader", "代理探测备注：{note}");
@@ -193,7 +197,8 @@ pub fn download_zip(
                 }
                 log::warn!(
                     target: "downloader",
-                    "下载第 {attempt} 次尝试失败 modId={mod_id}（host={host}）：传输层错误：{t}；{}s 后自动重试",
+                    "下载第 {attempt} 次尝试失败 modId={mod_id}（host={host}）：传输层错误：{}；{}s 后自动重试",
+                    crate::log_safe::redact_mixed_text(&t.to_string()),
                     RETRY_DELAY.as_secs()
                 );
                 std::thread::sleep(RETRY_DELAY);
@@ -216,7 +221,8 @@ pub fn download_zip(
                         // 传输层失败：把这行打出来，「TLS 被掐」和「DNS 失败」才有区分度
                         log::error!(
                             target: "downloader",
-                            "下载失败 modId={mod_id}：传输层错误（host={host}，共尝试 {attempt} 次）：{t}"
+                            "下载失败 modId={mod_id}：传输层错误（host={host}，共尝试 {attempt} 次）：{}",
+                            crate::log_safe::redact_mixed_text(&t.to_string())
                         );
                         ApiFailure::new(
                             "network",

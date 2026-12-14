@@ -135,7 +135,7 @@ export default {
     diagOpenLogsDone: "Carpeta de registros abierta: {path}",
     diagCopy: "Copiar diagnóstico para IA",
     diagCopyHint:
-      "Empaqueta las últimas 100 líneas del registro y la información de versión en un mensaje que puedes pegar en DeepSeek / ChatGPT",
+      "Empaqueta la versión y las últimas 100 líneas del registro en un mensaje; se censura y se analiza antes de copiar",
     diagCopying: "Recopilando el registro…",
     diagCopyFailed: "No se pudo copiar: {error}. Prueba «Abrir la carpeta de registros» y copia el archivo a mano.",
     clipboardFailed: "No se pudo copiar al portapapeles; copia la contraseña manualmente.",
@@ -145,6 +145,68 @@ export default {
     diagCopiedMessage:
       "¡Copiado! Abre DeepSeek o ChatGPT, pega el mensaje y envíalo: la IA te ayudará a diagnosticarlo.",
     diagCopiedOk: "Entendido",
+    diagCopiedSanitized:
+      "Se censuró con las reglas actuales ({count} reemplazos). La censura automática no cubre todos los datos personales: revísalo antes de pegarlo.",
+    diagCopyEmpty: "Tras la censura no quedó contenido que copiar, así que se canceló la copia.",
+    diagCopyBlocked:
+      "Todavía se detectan credenciales sin censurar en el diagnóstico, así que se detuvo la copia. Usa «Exportar diagnóstico censurado» y revísalo a mano.",
+    diagCopyWarnTitle: "Hay contenido por revisar",
+    diagCopyWarnSubtitle: "El texto que confirmes ya está censurado",
+    diagCopyWarnBody:
+      "El análisis marcó {count} elemento(s) que no puede descartar por completo (normalmente rutas locales o nombres de usuario). ¿Copiar igualmente el texto censurado?",
+    diagCopyWarnRedactions: "{count} reemplazo(s) en esta copia",
+    diagCopyWarnHint:
+      "Los registros originales no se modifican; aun así, revisa el texto censurado antes de pegarlo.",
+    diagCopyWarnConfirm: "Copiar el texto censurado",
+    diagExport: "Exportar diagnóstico censurado",
+    diagExportHint: "Genera una copia censurada e independiente del registro, lista para un issue de GitHub",
+    diagExportPreparing: "Generando vista previa…",
+    diagExportScopeTitle: "Alcance de exportación",
+    diagExportScopeCurrent: "Solo la ejecución actual",
+    diagExportScopeTwo: "Ejecución actual + anterior",
+    diagExportScopeLine: "Alcance: {scope}",
+    diagExportRunCurrent: "Ejecución actual: {files} archivo(s) de registro",
+    diagExportRunPrevious: "Ejecución anterior: {files} archivo(s) de registro",
+    diagExportNoPrevious:
+      "No se encontró el registro de la ejecución anterior; solo se puede exportar la ejecución actual.",
+    diagExportTitle: "Exportar diagnóstico censurado",
+    diagExportSubtitle: "Revisa las estadísticas y el escaneo antes de exportar",
+    diagExportIntro:
+      "Los registros originales no se modifican. Se genera una copia censurada independiente a partir de todos los registros locales.",
+    diagExportSummary:
+      "Se leyeron {files} archivo(s) de registro y se sustituyeron {redactions} datos sensibles",
+    diagExportStatPaths: "Rutas locales",
+    diagExportStatUserName: "Nombre de usuario",
+    diagExportStatCredentials: "Campos de credenciales",
+    diagExportStatCookies: "Líneas Cookie",
+    diagExportStatBearer: "Tokens Bearer",
+    diagExportStatUrlUserinfo: "Credenciales en URL",
+    diagExportStatUrlQuery: "Parámetros sensibles de URL",
+    diagExportStatUnknownUrl: "URL para revisar",
+    diagExportStatusSafe: "Escaneo automático superado: no quedan credenciales conocidas.",
+    diagExportStatusWarning:
+      "No se encontraron credenciales, pero algunos contenidos no se pueden evaluar automáticamente. Revísalos.",
+    diagExportStatusBlocked:
+      "Se encontraron credenciales de alto riesgo sin censurar. Exportación bloqueada.",
+    diagExportFindingCredential: "Valores de credenciales: {count}",
+    diagExportFindingCookie: "Líneas Cookie: {count}",
+    diagExportFindingBearer: "Tokens Bearer: {count}",
+    diagExportFindingUrlUserinfo: "Credenciales en URL: {count}",
+    diagExportFindingSensitiveQuery: "Parámetros sensibles de URL: {count}",
+    diagExportFindingUserPath: "Rutas locales: {count}",
+    diagExportFindingUserName: "Nombre de usuario: {count}",
+    diagExportFindingOther: "Otros elementos para revisar: {count}",
+    diagExportManualCheck:
+      "La censura automática no cubre todos los datos personales. Revisa el archivo exportado antes de compartirlo.",
+    diagExportBlockedHint:
+      "Quedan credenciales de alto riesgo, así que no se puede guardar. Contacta al desarrollador.",
+    diagExportPreviewToggle: "Ver vista previa (primeras 30 líneas)",
+    diagExportCancel: "Cancelar",
+    diagExportSave: "Elegir ubicación y guardar",
+    diagExportSaving: "Guardando…",
+    diagExportSaveTitle: "Guardar diagnóstico censurado",
+    diagExportFilter: "Archivos de registro",
+    diagExportDone: "Diagnóstico censurado exportado: {path}",
     diagPrompt: [
       "Hola, estoy usando AoE2 Mod Manager (versión: {version}).",
       "Me ha ocurrido este problema: {problem}",
@@ -1951,6 +2013,25 @@ export default {
         logsDirOpenFailed: "No se pudo abrir la carpeta de registros: {error}",
         diagnosticsReadFailed: "No se pudo leer la información de diagnóstico: {error}",
         installStatusFailed: "No se pudo determinar el tipo de instalación actual: {error}",
+      },
+      diag: {
+        exportNoLogs: "No se encontraron registros para exportar.",
+        exportPathEmpty: "La ruta de guardado está vacía.",
+        exportPathNotAbsolute: "La ruta de guardado debe ser absoluta.",
+        exportInLogDir: "No se puede guardar el archivo dentro de la carpeta de registros. Elige otra ubicación.",
+        exportBlocked: "Exportación bloqueada: el escaneo encontró credenciales de alto riesgo sin censurar.",
+        exportWriteFailed: "No se pudo escribir el archivo de exportación: {error}",
+        exportScopeInvalid: "Alcance de exportación no válido.",
+        exportNoCurrentLog:
+          "No se encontró el registro de la ejecución actual. Asegúrate de que la aplicación haya escrito su registro.",
+        exportUnknownLog:
+          "{count} archivo(s) de registro no se pueden asociar a una ejecución; la exportación se detuvo para evitar mezclar contenido.",
+        exportStalePreview:
+          "Los archivos de registro cambiaron y la vista previa está desactualizada. Genera una nueva antes de guardar.",
+        exportReadFailed: "No se pudo leer el registro {file}: {error}",
+        exportTooLarge:
+          "Los registros seleccionados superan el límite de 20 MB y no se pueden exportar de una vez.",
+        copyTooLarge: "El diagnóstico supera el límite de {limit} MB; se canceló la copia.",
       },
       session: {
         storageWebview: "Cookies de sesión de WebView2 (directorio de datos persistido)",

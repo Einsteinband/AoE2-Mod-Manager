@@ -1039,7 +1039,7 @@ fn google(agent: &ureq::Agent, text: &str, target: &str) -> Result<String, ApiFa
                 if rate_limited(&failure) {
                     return Err(failure);
                 }
-                log::warn!(target: "translate", "Google {url} 返回 HTTP {code}，尝试下一个端点");
+                log::warn!(target: "translate", "Google {} 返回 HTTP {code}，尝试下一个端点", crate::log_safe::redact_url(url));
                 last = Some(failure);
                 continue;
             }
@@ -1234,11 +1234,17 @@ fn run_translation(
     let agent = build_agent(proxy);
     let target = provider_target(lang);
 
+    // R256：代理只记 scheme://host:port，凭据不进日志。
+    let safe_proxy = resolved
+        .proxy_url
+        .as_deref()
+        .map(crate::log_safe::redact_proxy)
+        .unwrap_or_else(|| "None".to_string());
     log::info!(
         target: "translate",
-        "开始翻译 modId={mod_id} → {lang}：接口顺序={:?}，代理={:?}",
+        "开始翻译 modId={mod_id} → {lang}：接口顺序={:?}，代理={}",
         providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
-        resolved.proxy_url
+        safe_proxy
     );
 
     let (translated_title, title_provider) = if title.is_empty() {
@@ -2104,11 +2110,16 @@ fn run_title_job_inner(app: &tauri::AppHandle, lang: &str) -> Result<String, Api
     let providers = plan(&settings.translate_provider, &config, &resolved);
     let agent = build_agent(proxy);
     let target = provider_target(lang);
+    let safe_proxy = resolved
+        .proxy_url
+        .as_deref()
+        .map(crate::log_safe::redact_proxy)
+        .unwrap_or_else(|| "None".to_string());
     log::info!(
         target: "translate",
-        "批量标题翻译开始：{total} 条待翻 → {lang}，接口顺序={:?}，代理={:?}",
+        "批量标题翻译开始：{total} 条待翻 → {lang}，接口顺序={:?}，代理={}",
         providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
-        resolved.proxy_url
+        safe_proxy
     );
 
     let mut translated = 0usize;
@@ -2483,7 +2494,14 @@ mod tests {
             .expect("默认设置必须能解析出网络配置");
         let proxy = net::ureq_proxy(&resolved).expect("代理应可用");
         let agent = build_agent(proxy);
-        println!("代理：{:?}", resolved.proxy_url);
+        println!(
+            "代理：{}",
+            resolved
+                .proxy_url
+                .as_deref()
+                .map(crate::log_safe::redact_proxy)
+                .unwrap_or_else(|| "None".to_string())
+        );
 
         match google(&agent, "Japanese villager sound replacement", "zh-CN") {
             Ok(text) => println!("Google OK: {text}"),

@@ -296,7 +296,7 @@ fn env_proxy() -> Option<String> {
         }
         match normalize_manual(trimmed) {
             Ok(url) => {
-                log::info!(target: "http", "使用环境变量代理：{key}={url}");
+                log::info!(target: "http", "使用环境变量代理：{key}={}", crate::log_safe::redact_proxy(&url));
                 return Some(url);
             }
             Err(e) => log::warn!(target: "http", "环境变量 {key} 无法作为 HTTP 代理使用：{e}"),
@@ -314,20 +314,21 @@ pub fn detect_env_proxy() -> bool {
 pub fn resolve(config: &NetConfig) -> Result<NetResolution, String> {
     if config.mode == MODE_MANUAL {
         let url = normalize_manual(config.manual_url.as_deref().unwrap_or(""))?;
-        log::info!(target: "http", "使用手动代理：{url}");
+        log::info!(target: "http", "使用手动代理：{}", crate::log_safe::redact_proxy(&url));
         return Ok(NetResolution::new(MODE_MANUAL, "manual", Some(url), None));
     }
 
     let probe = probe_system_proxy();
     if let Some(url) = probe.proxy_url.clone() {
-        log::info!(target: "http", "使用系统代理：{url}");
+        log::info!(target: "http", "使用系统代理：{}", crate::log_safe::redact_proxy(&url));
         return Ok(NetResolution::new(MODE_SYSTEM, "system", Some(url), probe.note));
     }
 
     if let Some(url) = env_proxy() {
         log::warn!(
             target: "http",
-            "系统代理不可用，已退回到环境变量代理 {url}；注意：内置登录窗口不读环境变量，只有 HTTP 请求走这里"
+            "系统代理不可用，已退回到环境变量代理 {}；注意：内置登录窗口不读环境变量，只有 HTTP 请求走这里",
+            crate::log_safe::redact_proxy(&url)
         );
         return Ok(NetResolution::new(
             MODE_SYSTEM,
@@ -350,7 +351,7 @@ pub fn ureq_proxy(resolved: &NetResolution) -> Result<Option<ureq::Proxy>, Strin
         Some(url) => ureq::Proxy::new(url).map(Some).map_err(|e| {
             // 代理写错（含 socks:// 这类 ureq 不支持的写法）时，后续所有请求都会失败；
             // 这里落一条 error，用户报「登录/更新全挂」时能第一眼看到代理地址不对。
-            log::error!(target: "http", "代理地址无法被 HTTP 客户端使用（{url}）：{e}");
+            log::error!(target: "http", "代理地址无法被 HTTP 客户端使用（{}）：{e}", crate::log_safe::redact_proxy(url));
             user_err("net.proxyClientRejected", json!({ "url": url, "error": e.to_string() }))
         }),
         None => Ok(None),

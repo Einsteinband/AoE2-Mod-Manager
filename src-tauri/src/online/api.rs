@@ -105,7 +105,13 @@ impl ApiClient {
     ) -> Result<Value, ApiFailure> {
         match result {
             Ok(resp) => {
-                log::info!(target: "http", "HTTP {}（{url}）", resp.status());
+                // R256：URL 统一走脱敏入口，避免将来查询串/凭据被原样落盘。
+                log::info!(
+                    target: "http",
+                    "HTTP {}（{}）",
+                    resp.status(),
+                    crate::log_safe::redact_url(url)
+                );
                 resp.into_string()
                     .map_err(|e| ApiFailure::network(user_err("api.readBodyFailed", json!({ "error": e.to_string() }))))
                     .and_then(|text| {
@@ -129,7 +135,11 @@ impl ApiClient {
                     .header("Retry-After")
                     .and_then(|value| value.trim().parse::<u64>().ok())
                     .filter(|secs| *secs > 0);
-                log::warn!(target: "http", "HTTP {code}（{url}）Allow={allow} Retry-After={retry_after_secs:?}");
+                log::warn!(
+                    target: "http",
+                    "HTTP {code}（{}）Allow={allow} Retry-After={retry_after_secs:?}",
+                    crate::log_safe::redact_url(url)
+                );
                 let body = resp.into_string().unwrap_or_default();
                 if code == 401 {
                     return Err(ApiFailure::unauthenticated());
@@ -154,9 +164,17 @@ impl ApiClient {
                 // 代理节点质量差导致的底层断连（TLS 握手被强行中断 / 对端提前关连接）
                 // 不是程序缺陷，逐次刷 [ERROR] 只会把真正的问题埋掉 → 降级为 WARN。
                 if is_connection_dropped(&msg) {
-                    log::warn!(target: "http", "连接被中断（{url}）：{msg}");
+                    log::warn!(
+                        target: "http",
+                        "连接被中断（{}）：{msg}",
+                        crate::log_safe::redact_url(url)
+                    );
                 } else {
-                    log::error!(target: "http", "传输层错误（{url}）：{msg}");
+                    log::error!(
+                        target: "http",
+                        "传输层错误（{}）：{msg}",
+                        crate::log_safe::redact_url(url)
+                    );
                 }
                 // DNS / 连接 / TLS / 超时 一律归为 kind="network"：
                 // 前端据此点亮全局「网络已断开」，并在断网时停止一切后续请求。
@@ -168,7 +186,7 @@ impl ApiClient {
     /// 只有 Find / Installed / Featured / Tags 是 POST（实测 GET 返回 405）
     fn post(&self, path: &str, body: &Value) -> Result<Value, ApiFailure> {
         let url = format!("{API_BASE}{MODS_PATH}{path}");
-        log::info!(target: "http", "POST {url}");
+        log::info!(target: "http", "POST {}", crate::log_safe::redact_url(&url));
         let result = self.request("POST", path).send_json(body);
         self.finish(&url, result)
     }
@@ -177,7 +195,7 @@ impl ApiClient {
     /// POST 会返回 405 且响应头 `Allow: GET`，GET 才正常进入认证或成功。
     fn get(&self, path: &str) -> Result<Value, ApiFailure> {
         let url = format!("{API_BASE}{MODS_PATH}{path}");
-        log::info!(target: "http", "GET {url}");
+        log::info!(target: "http", "GET {}", crate::log_safe::redact_url(&url));
         let result = self.request("GET", path).call();
         self.finish(&url, result)
     }

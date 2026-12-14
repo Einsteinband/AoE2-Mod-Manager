@@ -30,18 +30,8 @@ pub const SESSION_INVALIDATED_EVENT: &str = "online://session-invalidated";
 /// 日志 URL 脱敏：剥掉 query 与 fragment（OAuth `code` / `state` / `nonce` 只出现在这里）。
 /// 日志只保留 scheme://host/path，绝不打印敏感参数。
 fn redact_url(raw: &str) -> String {
-    match Url::parse(raw) {
-        Ok(u) => {
-            let host = u.host_str().unwrap_or("<host>");
-            let port = match u.port() {
-                Some(p) => format!(":{p}"),
-                None => String::new(),
-            };
-            let path = u.path();
-            format!("{}://{}{}{}[redacted]", u.scheme(), host, port, path)
-        }
-        Err(_) => "[redacted-url]".to_string(),
-    }
+    // R256：与 webpage 共用同一套 URL 脱敏规则，避免两处实现漂移。
+    crate::log_safe::redact_url(raw)
 }
 /// WebView2 用户数据目录名。固定放在 LocalAppData，不随 exe 位置变化，
 /// 这样 dev / release / 换构建目录都不会丢会话。
@@ -408,13 +398,18 @@ pub fn ensure_account_window(
     let resolved = resolve_net(app);
     let browser_args = net::webview_args(&resolved);
 
+    // R256：url 走统一脱敏（去掉 userinfo/query/fragment），代理只保留 scheme://host:port。
+    let safe_proxy = match resolved.proxy_url.as_deref() {
+        Some(raw) => crate::log_safe::redact_proxy(raw),
+        None => "None".to_string(),
+    };
     log::info!(
         target: "account-window",
-        "创建账号窗口 reason={reason} url={} visible={} 数据目录={} 代理={:?}",
-        url,
+        "创建账号窗口 reason={reason} url={} visible={} 数据目录={} 代理={}",
+        redact_url(url),
         visible,
         data_dir.display(),
-        resolved.proxy_url
+        safe_proxy
     );
 
     let app_clone = app.clone();
@@ -461,7 +456,12 @@ pub fn ensure_account_window(
         });
 
     if let Some(args) = browser_args.as_deref() {
-        log::info!(target: "account-window", "WebView2 启动参数：{args}");
+        // 启动参数里可能内嵌 `--proxy-server=http://user:pass@host`，统一掩掉 userinfo。
+        log::info!(
+            target: "account-window",
+            "WebView2 启动参数：{}",
+            crate::log_safe::redact_text(args)
+        );
         // 注意：这会整体替换 wry 的默认参数，net::webview_args 已把默认串带上
         builder = builder.additional_browser_args(args);
     } else {
@@ -473,12 +473,15 @@ pub fn ensure_account_window(
 
     let window = builder.build().map_err(|e| {
         // 用户报「点击登录没反应」时最先要看的就是这一条：
-        // 带上 label / 可见性 / 目标地址 + 完整 Debug（含底层 WebView2 HRESULT）
+        // 带上 label / 可见性 / 目标地址 + Debug（含底层 WebView2 HRESULT）；
+        // R256：URL 与 Debug 串都先过脱敏，避免错误链里带入 userinfo。
         log::error!(
             target: "account-window",
-            "创建账号窗口失败 label={} visible={} url={url}：{e}（debug: {e:?}）",
+            "创建账号窗口失败 label={} visible={} url={}：{e}（debug: {}）",
             ACCOUNT_WINDOW,
-            visible
+            visible,
+            redact_url(url),
+            crate::log_safe::redact_mixed_text(&format!("{e:?}"))
         );
         user_err("session.loginWindowFailed", json!({ "error": e.to_string() }))
     })?;

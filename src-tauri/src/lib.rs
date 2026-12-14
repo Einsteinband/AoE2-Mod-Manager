@@ -19,6 +19,10 @@ mod install;
 // R189：安装类型识别（NSIS 安装版 / Portable / unknown），供自动更新的安全闸门使用
 mod install_kind;
 mod import;
+// R256：日志脱敏统一入口（代理地址 / URL / 错误对象 Debug）
+mod log_safe;
+// R257：诊断日志安全导出（独立脱敏副本，不改动原始日志）
+mod diag_export;
 mod metadata;
 mod models;
 mod modupdate;
@@ -774,7 +778,7 @@ async fn online_open_login(
 ) -> Result<(), String> {
     let url = online::session::LOGIN_URL;
     let purge = purge.unwrap_or(true);
-    log::info!(target: "account-window", "前端请求打开登录窗口 url={url} purge={purge}");
+    log::info!(target: "account-window", "前端请求打开登录窗口 url={} purge={purge}", crate::log_safe::redact_url(url));
     // v3.2 回归修复：**不再销毁窗口**。旧代码走 invalidate_cached_session（内部 destroy），
     // 而 destroy 是异步派发——紧接着的 ensure_account_window 会命中“正在销毁”的窗口，
     // show/navigate 静默失败，前端永远停在「等待登录」（即用户报的「点登录没反应」）。
@@ -817,7 +821,7 @@ async fn online_open_login(
 #[tauri::command]
 async fn online_open_login_silent(app: tauri::AppHandle) -> Result<(), String> {
     let url = online::session::LOGIN_URL;
-    log::info!(target: "account-window", "后台静默登录 url={url}");
+    log::info!(target: "account-window", "后台静默登录 url={}", crate::log_safe::redact_url(url));
     // 注意：不调用 invalidate_cached_session，失败时仍保留 DPAPI 兜底
     let window = online::session::ensure_account_window(&app, url, false, None, "silent-login")?;
     // 已有隐藏窗口时 ensure_account_window 不会导航，这里补一次，保证真的触发 SSO 回跳
@@ -3918,15 +3922,340 @@ async fn diagnostics_info(app: tauri::AppHandle) -> Result<DiagnosticsInfo, Stri
         );
         Ok(DiagnosticsInfo {
             version: update::current_version(),
-            os: format!(
-                "{} {} / {}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                std::env::var("OS").unwrap_or_else(|_| "unknown".to_string())
-            ),
+            os: os_label(),
             log_dir: dir.display().to_string(),
             log_file,
             log_lines,
+        })
+    })
+    .await
+    .map_err(|e| user_err("lib.diagnosticsReadFailed", json!({ "error": e.to_string() })))?
+}
+
+/// 系统描述串：`windows x86_64 / Windows 10 ...`。
+fn os_label() -> String {
+    format!(
+        "{} {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::var("OS").unwrap_or_else(|_| "unknown".to_string())
+    )
+}
+
+/// 「复制诊断信息给 AI」的脱敏结果。
+///
+/// 只回脱敏后的正文与统计，不回原始文本：调用方除了这份 `text` 之外没有任何可写剪贴板的内容。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagCopyText {
+    text: String,
+    /// safe | warning | blocked
+    status: String,
+    findings: Vec<diag_export::DiagFinding>,
+    total_redactions: usize,
+    stats: diag_export::RedactStats,
+}
+
+/// 复制诊断文本的体积上限。正常一份 Prompt + 100 行日志远小于这个量级，
+/// 超限说明调用方传的不对，直接拒绝而不是截断（截断可能把凭据切成看不见的残片）。
+const MAX_COPY_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+/// R260：复制到剪贴板前的统一脱敏 + 二次扫描。
+///
+/// 前端把**最终要复制的全文**送进来（版本 / 系统 / 日志路径 / 日志正文 / 用户描述都在里面），
+/// 这样系统字段与自述里的敏感内容不会被漏掉，也不会出现第二套脱敏规则。
+/// 任何失败都直接返回错误，前端必须放弃复制，不存在“脱敏失败就复制原文”的降级路径。
+#[tauri::command]
+async fn diagnostics_sanitize_text(
+    app: tauri::AppHandle,
+    text: String,
+) -> Result<DiagCopyText, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if text.len() > MAX_COPY_TEXT_BYTES {
+            return Err(user_err(
+                "diag.copyTooLarge",
+                json!({ "limit": MAX_COPY_TEXT_BYTES / 1024 / 1024 }),
+            ));
+        }
+        let dir = logs_dir_for(&app)?;
+        let paths = export_paths(&app, &dir);
+        let outcome = diag_export::sanitize_export_text(&text, &paths);
+        log::info!(
+            target: "diagnostics",
+            "复制诊断信息前脱敏：替换 {} 处，扫描 {}",
+            outcome.stats.total(),
+            outcome.status
+        );
+        Ok(DiagCopyText {
+            text: outcome.text,
+            status: outcome.status.to_string(),
+            findings: outcome.findings,
+            total_redactions: outcome.stats.total(),
+            stats: outcome.stats,
+        })
+    })
+    .await
+    .map_err(|e| user_err("lib.diagnosticsReadFailed", json!({ "error": e.to_string() })))?
+}
+
+// ---------------- R257 / R259：诊断日志安全导出 ----------------
+
+/// 单次运行的日志概况（供预览分别展示本次 / 上次）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagRunSummary {
+    /// 运行实例 ID（`aoe2mm-YYYYMMDD-HHMMSS`）
+    id: String,
+    file_count: usize,
+    files: Vec<String>,
+}
+
+/// 预览结果：导出范围、各运行文件数、脱敏统计、二次扫描结论与内容前若干行。
+/// 只回统计与类别，绝不把扫描命中的原始值带给前端。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagExportPreview {
+    /// current | currentAndPrevious
+    scope: String,
+    file_count: usize,
+    files: Vec<String>,
+    bytes_read: u64,
+    stats: diag_export::RedactStats,
+    total_redactions: usize,
+    status: String,
+    findings: Vec<diag_export::DiagFinding>,
+    preview_lines: Vec<String>,
+    suggested_file_name: String,
+    log_dir: String,
+    current_run: DiagRunSummary,
+    previous_run: Option<DiagRunSummary>,
+    /// 「本次 + 上次」模式但目录里没有更早运行日志
+    previous_missing: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagExportSaved {
+    path: String,
+    status: String,
+    findings: Vec<diag_export::DiagFinding>,
+    stats: diag_export::RedactStats,
+}
+
+/// 已读取并选定的导出内容。
+struct DiagExportPayload {
+    files: Vec<(String, String)>,
+    file_names: Vec<String>,
+    bytes_read: u64,
+    meta: diag_export::ExportMeta,
+    selection: diag_export::ScopeSelection,
+}
+
+fn scope_label(scope: diag_export::ExportScope) -> &'static str {
+    match scope {
+        diag_export::ExportScope::Current => "仅本次运行日志",
+        diag_export::ExportScope::CurrentAndPrevious => "本次 + 上次运行日志",
+    }
+}
+
+fn run_summary(run: &diag_export::RunFiles) -> DiagRunSummary {
+    DiagRunSummary {
+        id: run.id.clone(),
+        file_count: run.files.len(),
+        files: run
+            .files
+            .iter()
+            .filter_map(|path| path.file_name().map(|v| v.to_string_lossy().to_string()))
+            .collect(),
+    }
+}
+
+/// 按范围重新识别运行实例并读取日志。
+///
+/// 当前运行实例由进程启动时固定下来的 `session_log_name()` 决定，不依赖文件修改时间；
+/// 读取失败或总量超限都直接报错，避免静默导出不完整内容。
+fn collect_export_payload(
+    dir: &std::path::Path,
+    scope: diag_export::ExportScope,
+    current_id: &str,
+) -> Result<DiagExportPayload, String> {
+    let selection = diag_export::select_runs(dir, current_id, scope)?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut file_names: Vec<String> = Vec::new();
+    let mut bytes_read = 0u64;
+    for path in selection.runs.iter().flat_map(|run| run.files.iter()) {
+        if bytes_read >= diag_export::MAX_BYTES_TOTAL {
+            return Err(user_err("diag.exportTooLarge", json!({})));
+        }
+        let (name, text, len) = diag_export::read_log_file(path).map_err(|e| {
+            user_err(
+                "diag.exportReadFailed",
+                json!({
+                    "file": path.file_name().map(|v| v.to_string_lossy().to_string()).unwrap_or_default(),
+                    "error": e.to_string()
+                }),
+            )
+        })?;
+        bytes_read += len;
+        file_names.push(name.clone());
+        files.push((name, text));
+    }
+    if files.is_empty() {
+        return Err(user_err("diag.exportNoCurrentLog", json!({})));
+    }
+    let meta = diag_export::ExportMeta {
+        version: update::current_version(),
+        os: os_label(),
+        scope: scope_label(scope).to_string(),
+    };
+    Ok(DiagExportPayload {
+        files,
+        file_names,
+        bytes_read,
+        meta,
+        selection,
+    })
+}
+
+/// 从 AppHandle 与环境变量收集「已知目录」，供诊断导出精确匹配脱敏。
+fn export_paths(app: &tauri::AppHandle, log_dir: &std::path::Path) -> diag_export::ExportPaths {
+    diag_export::ExportPaths {
+        home: std::env::var("USERPROFILE").ok().or_else(|| std::env::var("HOME").ok()),
+        local_app_data: std::env::var("LOCALAPPDATA").ok(),
+        roaming_app_data: std::env::var("APPDATA").ok(),
+        app_config_dir: app.path().app_config_dir().ok().map(|p| p.display().to_string()),
+        app_data_dir: app.path().app_data_dir().ok().map(|p| p.display().to_string()),
+        data_root: crate::data_root(app).ok().map(|p| p.display().to_string()),
+        log_dir: Some(log_dir.display().to_string()),
+        user_name: std::env::var("USERNAME")
+            .ok()
+            .or_else(|| std::env::var("USER").ok()),
+    }
+}
+
+#[tauri::command]
+async fn diag_export_preview(
+    app: tauri::AppHandle,
+    scope: String,
+) -> Result<DiagExportPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = diag_export::ExportScope::parse(&scope)
+            .ok_or_else(|| user_err("diag.exportScopeInvalid", json!({})))?;
+        let dir = logs_dir_for(&app)?;
+        let paths = export_paths(&app, &dir);
+        let payload = collect_export_payload(&dir, scope, &session_log_name())?;
+        let outcome = diag_export::build_export(&payload.files, &payload.meta, &paths);
+        let preview_lines: Vec<String> = outcome
+            .content
+            .lines()
+            .take(30)
+            .map(|line| line.to_string())
+            .collect();
+        log::info!(
+            target: "diagnostics",
+            "脱敏导出预览：范围 {}，{} 份日志，替换 {} 处，扫描 {}",
+            scope.as_str(),
+            outcome.files.len(),
+            outcome.stats.total(),
+            outcome.status
+        );
+        let current_run = run_summary(payload.selection.current());
+        let previous_run = payload.selection.previous().map(run_summary);
+        Ok(DiagExportPreview {
+            scope: scope.as_str().to_string(),
+            file_count: outcome.files.len(),
+            files: outcome.files,
+            bytes_read: payload.bytes_read,
+            total_redactions: outcome.stats.total(),
+            stats: outcome.stats,
+            status: outcome.status.to_string(),
+            findings: outcome.findings,
+            preview_lines,
+            suggested_file_name: diag_export::suggested_file_name(),
+            log_dir: dir.display().to_string(),
+            current_run,
+            previous_run,
+            previous_missing: payload.selection.previous_missing,
+        })
+    })
+    .await
+    .map_err(|e| user_err("lib.diagnosticsReadFailed", json!({ "error": e.to_string() })))?
+}
+
+/// 保存脱敏副本。保存前按同一范围重新识别运行实例、重新读取、重新脱敏并扫描：
+/// - 文件集合与预览不一致 → 拒绝（禁止使用过期预览）；
+/// - `blocked` → 拒绝落盘，避免用户把凭据发出去。
+#[tauri::command]
+async fn diag_export_save(
+    app: tauri::AppHandle,
+    path: String,
+    scope: String,
+    expected_files: Vec<String>,
+) -> Result<DiagExportSaved, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(user_err("diag.exportPathEmpty", json!({})));
+        }
+        let scope = diag_export::ExportScope::parse(&scope)
+            .ok_or_else(|| user_err("diag.exportScopeInvalid", json!({})))?;
+        let dir = logs_dir_for(&app)?;
+        let target = std::path::PathBuf::from(trimmed);
+        if !target.is_absolute() {
+            return Err(user_err("diag.exportPathNotAbsolute", json!({})));
+        }
+        // 导出文件不得写回日志目录：既是「不覆盖原始日志」的硬闸门，也避免用户误操作。
+        let dir_canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let target_canonical = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        // Windows 路径大小写不敏感：canonicalize 对尚不存在的目标会失败，此时再用小写前缀兜底。
+        let target_lower = target.to_string_lossy().to_lowercase();
+        let dir_lower = dir.to_string_lossy().to_lowercase();
+        if target_canonical.starts_with(&dir_canonical)
+            || target_lower.starts_with(&dir_lower)
+        {
+            return Err(user_err("diag.exportInLogDir", json!({})));
+        }
+        let paths = export_paths(&app, &dir);
+        let payload = collect_export_payload(&dir, scope, &session_log_name())?;
+        if !diag_export::files_match(&expected_files, &payload.file_names) {
+            log::warn!(
+                target: "diagnostics",
+                "拒绝保存：日志文件集合与预览不一致（范围 {}）",
+                scope.as_str()
+            );
+            return Err(user_err("diag.exportStalePreview", json!({})));
+        }
+        let outcome = diag_export::build_export(&payload.files, &payload.meta, &paths);
+        if outcome.status == "blocked" {
+            log::warn!(
+                target: "diagnostics",
+                "拒绝导出：二次扫描发现未脱敏的高风险凭据（{} 类）",
+                outcome.findings.len()
+            );
+            return Err(user_err("diag.exportBlocked", json!({})));
+        }
+        if let Some(parent) = target.parent() {
+            if !parent.is_dir() {
+                return Err(user_err("diag.exportWriteFailed", json!({ "error": "目录不存在" })));
+            }
+        }
+        fs::write(&target, &outcome.content)
+            .map_err(|e| user_err("diag.exportWriteFailed", json!({ "error": e.to_string() })))?;
+        let saved_name = target
+            .file_name()
+            .map(|v| v.to_string_lossy().to_string())
+            .unwrap_or_default();
+        log::info!(
+            target: "diagnostics",
+            "已导出脱敏诊断日志：{saved_name}（{} 字节，扫描 {}）",
+            outcome.content.len(),
+            outcome.status
+        );
+        Ok(DiagExportSaved {
+            path: target.display().to_string(),
+            status: outcome.status.to_string(),
+            findings: outcome.findings,
+            stats: outcome.stats,
         })
     })
     .await
@@ -4059,7 +4388,7 @@ async fn launch_game(app: tauri::AppHandle, exe_path: Option<String>) -> Result<
         // 5) 交给 Steam 启动：启动项 / 游玩时长 / 成就 / 覆盖层都在 Steam 侧生效
         let url = steam_launch_url();
         open_steam_protocol(&url)?;
-        log::info!(target: "launch", "已请求 Steam 启动游戏：{url}（根目录 {root_text}）");
+        log::info!(target: "launch", "已请求 Steam 启动游戏：{}（根目录 {root_text}）", crate::log_safe::redact_url(&url));
         Ok(url)
     })
     .await
@@ -4328,6 +4657,9 @@ pub fn run() {
             open_data_dir,
             open_logs_dir,
             diagnostics_info,
+            diagnostics_sanitize_text,
+            diag_export_preview,
+            diag_export_save,
             online_index_status,
             online_index_sync,
             online_index_pause,

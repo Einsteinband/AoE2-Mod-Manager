@@ -80,6 +80,108 @@ export function diagnosticsInfo(): Promise<DiagnosticsInfo> {
 }
 
 /**
+ * R260：复制到剪贴板前的统一脱敏 + 二次扫描。
+ *
+ * 传入的是**最终要复制的全文**（版本 / 系统 / 日志路径 / 日志正文 / 用户描述），
+ * 返回脱敏后的正文与扫描结论；任何错误都必须让调用方放弃复制，不存在复制原文的降级路径。
+ */
+export interface DiagCopyText {
+  text: string;
+  /** safe | warning | blocked */
+  status: string;
+  findings: DiagExportFinding[];
+  totalRedactions: number;
+  stats: DiagExportStats;
+}
+
+export function diagnosticsSanitizeText(text: string): Promise<DiagCopyText> {
+  return invoke<DiagCopyText>("diagnostics_sanitize_text", { text });
+}
+
+// ---- R257：诊断日志安全导出（独立脱敏副本） ----
+
+/** 各类脱敏替换计数；只用于展示，不含任何原始值。 */
+export interface DiagExportStats {
+  userName: number;
+  home: number;
+  localAppData: number;
+  roamingAppData: number;
+  appConfigDir: number;
+  appDataDir: number;
+  dataRoot: number;
+  logDir: number;
+  credentials: number;
+  cookies: number;
+  bearer: number;
+  urlUserinfo: number;
+  urlSensitiveQuery: number;
+  urlSuspiciousQuery: number;
+  unknownUrl: number;
+  urls: number;
+}
+
+/** 二次扫描发现项：只有类别与数量。 */
+export interface DiagExportFinding {
+  kind: string;
+  count: number;
+}
+
+/** 单次运行的日志概况（本次 / 上次分开统计）。 */
+export interface DiagRunSummary {
+  /** 运行实例 ID：`aoe2mm-YYYYMMDD-HHMMSS` */
+  id: string;
+  fileCount: number;
+  files: string[];
+}
+
+/** 导出范围：仅本次运行 / 本次 + 上次运行。 */
+export type DiagExportScope = "current" | "currentAndPrevious";
+
+/** 导出前预览与统计（不会写文件）。 */
+export interface DiagExportPreview {
+  scope: DiagExportScope;
+  fileCount: number;
+  files: string[];
+  bytesRead: number;
+  stats: DiagExportStats;
+  totalRedactions: number;
+  /** safe | warning | blocked */
+  status: string;
+  findings: DiagExportFinding[];
+  previewLines: string[];
+  suggestedFileName: string;
+  logDir: string;
+  currentRun: DiagRunSummary;
+  previousRun: DiagRunSummary | null;
+  /** 「本次 + 上次」模式但目录里没有更早运行日志 */
+  previousMissing: boolean;
+}
+
+export interface DiagExportSaved {
+  path: string;
+  status: string;
+  findings: DiagExportFinding[];
+  stats: DiagExportStats;
+}
+
+/** 读取所选范围的本地日志并生成脱敏预览（只读，不落盘） */
+export function diagExportPreview(scope: DiagExportScope): Promise<DiagExportPreview> {
+  return invoke<DiagExportPreview>("diag_export_preview", { scope });
+}
+
+/**
+ * 保存脱敏副本到用户选择的新路径。
+ * `expectedFiles` 是预览时的文件清单：保存阶段重新识别运行实例，集合不一致就拒绝保存。
+ */
+export function diagExportSave(
+  path: string,
+  scope: DiagExportScope,
+  expectedFiles: string[],
+): Promise<DiagExportSaved> {
+  return invoke<DiagExportSaved>("diag_export_save", { path, scope, expectedFiles });
+}
+
+/**
  * 检查 GitHub 最新 Release。
  * 走 Rust（ureq）而不是前端 fetch：这样能复用用户设置的手动代理。
  * 返回 hasUpdate 为 true 时，releaseUrl 是可以直接交给系统浏览器打开的页面。

@@ -284,7 +284,7 @@ pub fn local_gallery(app: &tauri::AppHandle, mod_id: i64, url: &str) -> Option<S
     let head = read_header(&path)?;
     if !looks_valid_image(&head) {
         let _ = fs::remove_file(&path);
-        log::warn!(target: "image-cache", "Gallery 缓存损坏，按 miss 清除 modId={} url={}", mod_id, url);
+        log::warn!(target: "image-cache", "Gallery 缓存损坏，按 miss 清除 modId={} url={}", mod_id, crate::log_safe::redact_url(url));
         return None;
     }
     touch(&path);
@@ -587,7 +587,7 @@ pub fn download_gallery_batch(app: tauri::AppHandle, tasks: Vec<GalleryImageTask
                         let _ = fs::remove_file(p);
                     }
                 } else if exists {
-                    log::info!(target: "image-cache", "Gallery 缓存命中，跳过下载 modId={} url={}", task.mod_id, task.url);
+                    log::info!(target: "image-cache", "Gallery 缓存命中，跳过下载 modId={} url={}", task.mod_id, crate::log_safe::redact_url(&task.url));
                     continue;
                 }
                 match client.fetch_bytes(&task.url, MAX_IMAGE_BYTES) {
@@ -607,7 +607,7 @@ pub fn download_gallery_batch(app: tauri::AppHandle, tasks: Vec<GalleryImageTask
                             }
                         }
                         Err(e) => {
-                            log::warn!(target: "image-cache", "Gallery 图片写入失败 modId={} url={}：{e}", task.mod_id, task.url);
+                            log::warn!(target: "image-cache", "Gallery 图片写入失败 modId={} url={}：{e}", task.mod_id, crate::log_safe::redact_url(&task.url));
                             if let Ok(mut list) = failed.lock() {
                                 list.push(GalleryImageFailed {
                                     mod_id: task.mod_id,

@@ -143,7 +143,8 @@ fn build_updater(app: &AppHandle) -> Result<Updater, String> {
                     Ok(parsed) => builder = builder.proxy(parsed),
                     Err(e) => log::warn!(
                         target: "update",
-                        "代理地址无法用于更新请求（{url}），回退系统代理/直连：{e}"
+                        "代理地址无法用于更新请求（{}），回退系统代理/直连：{e}",
+                        crate::log_safe::redact_proxy(url)
                     ),
                 }
             }

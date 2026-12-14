@@ -115,15 +115,62 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-/// 把响应头全量打到终端（纯 ASCII 输出，避免 Windows 控制台代码页把内容变成乱码）
+/// 允许写入日志的响应头白名单（只保留排查更新失败真正需要的字段）。
+/// 任何不在白名单里的头一律不输出，连名字也不打；`Set-Cookie` / `WWW-Authenticate`
+/// 这类认证与会话头没有进入白名单的可能。
+const SAFE_RESPONSE_HEADERS: [&str; 11] = [
+    "content-type",
+    "content-length",
+    "etag",
+    "last-modified",
+    "cache-control",
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-used",
+    "x-ratelimit-reset",
+    "retry-after",
+    "x-github-request-id",
+];
+
+fn is_safe_response_header(name: &str) -> bool {
+    SAFE_RESPONSE_HEADERS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+/// 把响应头压成「白名单行 + 被隐藏条数」，纯函数，便于单测直接验证输出内容。
+fn build_safe_header_lines(entries: &[(String, String)]) -> (Vec<String>, usize) {
+    let mut lines = Vec::with_capacity(entries.len());
+    let mut withheld = 0usize;
+    for (name, value) in entries {
+        if is_safe_response_header(name) {
+            lines.push(format!("  {name}: {value}"));
+        } else {
+            withheld += 1;
+        }
+    }
+    (lines, withheld)
+}
+
+/// 把响应头按白名单打到日志（R256：不再全量输出响应头）。
 fn log_all_headers(response: &ureq::Response) {
     let mut names = response.headers_names();
     names.sort();
-    log::info!(target: "update", "---- response headers: {} ----", names.len());
+    let mut entries: Vec<(String, String)> = Vec::new();
     for name in names {
         for value in response.all(&name) {
-            log::info!(target: "update", "  {name}: {value}");
+            entries.push((name.clone(), value.to_string()));
         }
+    }
+    let (lines, withheld) = build_safe_header_lines(&entries);
+    log::info!(
+        target: "update",
+        "---- response headers (safe subset): {} field(s), {} withheld ----",
+        lines.len(),
+        withheld
+    );
+    for line in lines {
+        log::info!(target: "update", "{line}");
     }
     log::info!(target: "update", "---- end headers ----");
 }
@@ -186,11 +233,12 @@ enum Attempt {
     Transport(String),
 }
 
-/// 打一个 URL。`verbose` 只在直连兜底时开：那时才打印完整响应头、限流字段与响应体；
+/// 打一个 URL。`verbose` 只在直连兜底时开：那时才打印白名单响应头、限流字段与响应体；
 /// 镜像失败只打一行摘要，避免 4 个镜像把终端刷满。
 fn request_url(agent: &ureq::Agent, url: &str, verbose: bool) -> Attempt {
     if verbose {
-        log::info!(target: "update", "GET {url}");
+        // R256：URL 统一脱敏，防止镜像前缀或未来改动带上 userinfo / 凭据参数。
+        log::info!(target: "update", "GET {}", crate::log_safe::redact_url(url));
         log::info!(target: "update", "User-Agent: {USER_AGENT}");
     }
     match agent
@@ -235,8 +283,17 @@ fn request_url(agent: &ureq::Agent, url: &str, verbose: bool) -> Attempt {
             if verbose {
                 // TLS / 代理 / DNS 类错误的原文（含底层 io 错误）只在这里落盘：
                 // 这是「登录无反应 / 检查更新失败」最常见的真因。
-                log::warn!(target: "update", "transport error (TLS / proxy / DNS): {t}");
-                log::warn!(target: "update", "transport error debug: {t:?}");
+                // R256：错误对象里可能带 URL 与 userinfo，原文与 Debug 都必须先脱敏。
+                log::warn!(
+                    target: "update",
+                    "transport error (TLS / proxy / DNS): {}",
+                    crate::log_safe::redact_mixed_text(&t.to_string())
+                );
+                log::warn!(
+                    target: "update",
+                    "transport error debug: {}",
+                    crate::log_safe::redact_mixed_text(&format!("{t:?}"))
+                );
             }
             Attempt::Transport(format!("网络请求失败：{t}"))
         }
@@ -547,7 +604,9 @@ fn mark_auto_checked(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_check_due, is_newer, AUTO_CHECK_MIN_INTERVAL_MS};
+    use super::{
+        auto_check_due, build_safe_header_lines, is_newer, AUTO_CHECK_MIN_INTERVAL_MS,
+    };
 
     #[test]
     fn compares_numeric_segments() {
@@ -571,6 +630,65 @@ mod tests {
         assert!(is_newer("v0.3.10", "0.3.9"));
         assert!(!is_newer("v0.3.5", "0.3.5"));
         assert!(!is_newer("v0.3.4", "0.3.5"));
+    }
+
+    /// R256：白名单字段必须照常输出，用来定位 403 限流 / 镜像异常。
+    #[test]
+    fn safe_header_whitelist_keeps_diagnostics() {
+        let entries = vec![
+            ("ETag".to_string(), "\"abc123\"".to_string()),
+            ("x-ratelimit-remaining".to_string(), "42".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let (lines, withheld) = build_safe_header_lines(&entries);
+        assert_eq!(withheld, 0);
+        assert_eq!(lines.len(), 3);
+        let joined = lines.join("\n");
+        assert!(joined.contains("\"abc123\""));
+        assert!(joined.contains("x-ratelimit-remaining: 42"));
+    }
+
+    /// R256：认证 / 会话类响应头无论是值还是名字都不能进日志。
+    #[test]
+    fn sensitive_headers_never_reach_log() {
+        let entries = vec![
+            ("Set-Cookie".to_string(), "_gh_sess=SECRETCOOKIE".to_string()),
+            (
+                "Cookie".to_string(),
+                "wordpress_logged_in_x=SECRETCOOKIE2".to_string(),
+            ),
+            ("Authorization".to_string(), "Bearer SECRETTOKEN".to_string()),
+            (
+                "Proxy-Authorization".to_string(),
+                "Basic SECRETBASIC".to_string(),
+            ),
+            (
+                "WWW-Authenticate".to_string(),
+                "Basic realm=\"SECRETREALM\"".to_string(),
+            ),
+            ("X-Api-Key".to_string(), "SECRETAPIKEY".to_string()),
+            ("Server".to_string(), "SECRETSERVER".to_string()),
+            ("ETag".to_string(), "\"ok\"".to_string()),
+        ];
+        let (lines, withheld) = build_safe_header_lines(&entries);
+        assert_eq!(withheld, 7, "非白名单字段必须全部计入隐藏数");
+        let joined = lines.join("\n").to_lowercase();
+        assert!(joined.contains("\"ok\""));
+        for secret in [
+            "secretcookie",
+            "secretcookie2",
+            "secrettoken",
+            "secretbasic",
+            "secretrealm",
+            "secretapikey",
+            "secretserver",
+        ] {
+            assert!(!joined.contains(secret), "敏感值进入日志：{secret}");
+        }
+        assert!(!joined.contains("set-cookie"));
+        assert!(!joined.contains("authorization"));
+        assert!(!joined.contains("www-authenticate"));
+        assert!(!joined.contains("x-api-key"));
     }
 
     #[test]

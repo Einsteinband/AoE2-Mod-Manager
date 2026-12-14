@@ -122,7 +122,7 @@ export default {
     diagOpenLogsDone: "Папка журналов открыта: {path}",
     diagCopy: "Скопировать диагностику для ИИ",
     diagCopyHint:
-      "Упаковывает последние 100 строк журнала и сведения о версии в одно сообщение, которое можно вставить в DeepSeek / ChatGPT",
+      "Упаковывает версию и последние 100 строк журнала в одно сообщение; перед копированием выполняется очистка и проверка",
     diagCopying: "Сбор журнала…",
     diagCopyFailed: "Не удалось скопировать: {error}. Нажмите «Открыть папку журналов» и скопируйте файл вручную.",
     clipboardFailed: "Не удалось скопировать в буфер обмена; скопируйте пароль вручную.",
@@ -132,6 +132,67 @@ export default {
     diagCopiedMessage:
       "Скопировано! Откройте DeepSeek или ChatGPT, вставьте и отправьте — ИИ поможет с диагностикой.",
     diagCopiedOk: "Понятно",
+    diagCopiedSanitized:
+      "Очищено по текущим правилам (замен: {count}). Автоматическая очистка не покрывает все личные данные — проверьте текст перед вставкой.",
+    diagCopyEmpty: "После очистки не осталось содержимого, копирование отменено.",
+    diagCopyBlocked:
+      "В диагностике всё ещё обнаруживаются неочищенные учётные данные, копирование остановлено. Используйте «Экспорт очищенного журнала диагностики» и проверьте вручную.",
+    diagCopyWarnTitle: "Есть содержимое для проверки",
+    diagCopyWarnSubtitle: "Подтверждённый текст уже очищен",
+    diagCopyWarnBody:
+      "Проверка отметила {count} мест(а), которые нельзя полностью исключить (обычно локальные пути или имена пользователей). Всё равно скопировать очищенный текст?",
+    diagCopyWarnRedactions: "Замен в этой копии: {count}",
+    diagCopyWarnHint:
+      "Исходные журналы не изменяются; всё равно проверьте очищенный текст перед вставкой.",
+    diagCopyWarnConfirm: "Скопировать очищенный текст",
+    diagExport: "Экспорт очищенного журнала диагностики",
+    diagExportHint: "Создаёт отдельную очищенную копию журнала для GitHub Issue",
+    diagExportPreparing: "Создание предпросмотра…",
+    diagExportScopeTitle: "Область экспорта",
+    diagExportScopeCurrent: "Только текущий запуск",
+    diagExportScopeTwo: "Текущий + предыдущий запуск",
+    diagExportScopeLine: "Область: {scope}",
+    diagExportRunCurrent: "Текущий запуск: {files} файл(ов) журнала",
+    diagExportRunPrevious: "Предыдущий запуск: {files} файл(ов) журнала",
+    diagExportNoPrevious:
+      "Журнал предыдущего запуска не найден; можно экспортировать только текущий запуск.",
+    diagExportTitle: "Экспорт очищенного журнала диагностики",
+    diagExportSubtitle: "Проверьте статистику и результат сканирования перед экспортом",
+    diagExportIntro:
+      "Исходные журналы не изменяются. Из всех локальных журналов создаётся отдельная очищенная копия.",
+    diagExportSummary: "Прочитано файлов журнала: {files}, заменено конфиденциальных данных: {redactions}",
+    diagExportStatPaths: "Локальные пути",
+    diagExportStatUserName: "Имя пользователя",
+    diagExportStatCredentials: "Поля учётных данных",
+    diagExportStatCookies: "Строки Cookie",
+    diagExportStatBearer: "Токены Bearer",
+    diagExportStatUrlUserinfo: "Учётные данные в URL",
+    diagExportStatUrlQuery: "Чувствительные параметры URL",
+    diagExportStatUnknownUrl: "URL для проверки",
+    diagExportStatusSafe: "Автоматическая проверка пройдена: известных учётных данных не осталось.",
+    diagExportStatusWarning:
+      "Учётные данные не найдены, но часть содержимого нельзя оценить автоматически. Проверьте вручную.",
+    diagExportStatusBlocked:
+      "Найдены неочищенные учётные данные высокого риска. Экспорт заблокирован.",
+    diagExportFindingCredential: "Значения учётных данных: {count}",
+    diagExportFindingCookie: "Строки Cookie: {count}",
+    diagExportFindingBearer: "Токены Bearer: {count}",
+    diagExportFindingUrlUserinfo: "Учётные данные в URL: {count}",
+    diagExportFindingSensitiveQuery: "Чувствительные параметры URL: {count}",
+    diagExportFindingUserPath: "Локальные пути: {count}",
+    diagExportFindingUserName: "Имя пользователя: {count}",
+    diagExportFindingOther: "Прочее для проверки: {count}",
+    diagExportManualCheck:
+      "Автоматическая очистка не покрывает все персональные данные. Проверьте файл перед публикацией.",
+    diagExportBlockedHint:
+      "Остались учётные данные высокого риска, сохранение недоступно. Свяжитесь с разработчиком.",
+    diagExportPreviewToggle: "Показать предпросмотр (первые 30 строк)",
+    diagExportCancel: "Отмена",
+    diagExportSave: "Выбрать место и сохранить",
+    diagExportSaving: "Сохранение…",
+    diagExportSaveTitle: "Сохранить очищенную диагностику",
+    diagExportFilter: "Файлы журналов",
+    diagExportDone: "Очищенная диагностика экспортирована: {path}",
     diagPrompt: [
       "Здравствуйте, я использую AoE2 Mod Manager (версия: {version}).",
       "У меня возникла проблема: {problem}",
@@ -1924,6 +1985,25 @@ export default {
         logsDirOpenFailed: "Не удалось открыть папку журналов: {error}",
         diagnosticsReadFailed: "Не удалось прочитать диагностику: {error}",
         installStatusFailed: "Не удалось определить текущий тип установки: {error}",
+      },
+      diag: {
+        exportNoLogs: "Не найдено журналов для экспорта.",
+        exportPathEmpty: "Путь сохранения пуст.",
+        exportPathNotAbsolute: "Путь сохранения должен быть абсолютным.",
+        exportInLogDir: "Нельзя сохранять файл в папке журналов. Выберите другое место.",
+        exportBlocked: "Экспорт заблокирован: сканирование нашло неочищенные учётные данные высокого риска.",
+        exportWriteFailed: "Не удалось записать файл экспорта: {error}",
+        exportScopeInvalid: "Недопустимая область экспорта.",
+        exportNoCurrentLog:
+          "Журнал текущего запуска не найден. Убедитесь, что приложение записало журнал.",
+        exportUnknownLog:
+          "{count} файл(ов) журнала не удаётся привязать к запуску; экспорт остановлен, чтобы не смешивать содержимое.",
+        exportStalePreview:
+          "Файлы журнала изменились, предпросмотр устарел. Создайте новый предпросмотр перед сохранением.",
+        exportReadFailed: "Не удалось прочитать журнал {file}: {error}",
+        exportTooLarge:
+          "Выбранные журналы превышают 20 МБ и не могут быть экспортированы за один раз.",
+        copyTooLarge: "Диагностика превышает {limit} МБ; копирование отменено.",
       },
       session: {
         storageWebview: "Cookies сеанса WebView2 (каталог данных сохранён на диске)",

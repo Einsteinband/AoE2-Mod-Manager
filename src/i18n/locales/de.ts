@@ -122,7 +122,7 @@ export default {
     diagOpenLogsDone: "Protokollordner geöffnet: {path}",
     diagCopy: "Diagnose für KI kopieren",
     diagCopyHint:
-      "Packt die letzten 100 Protokollzeilen plus Versionsinfos in eine Nachricht, die du in DeepSeek / ChatGPT einfügen kannst",
+      "Packt Version und die letzten 100 Protokollzeilen in eine Nachricht; vor dem Kopieren wird bereinigt und geprüft",
     diagCopying: "Protokoll wird gesammelt…",
     diagCopyFailed: "Kopieren fehlgeschlagen: {error}. Nutze „Protokollordner öffnen“ und kopiere die Datei von Hand.",
     clipboardFailed: "Kopieren in die Zwischenablage fehlgeschlagen; Passwort manuell kopieren.",
@@ -132,6 +132,67 @@ export default {
     diagCopiedMessage:
       "Kopiert! Öffne DeepSeek oder ChatGPT, füge es ein und sende es – die KI hilft dir bei der Diagnose.",
     diagCopiedOk: "Alles klar",
+    diagCopiedSanitized:
+      "Mit den aktuellen Regeln bereinigt ({count} Ersetzungen). Automatische Bereinigung erfasst nicht alle persönlichen Angaben – bitte vor dem Einfügen prüfen.",
+    diagCopyEmpty: "Nach der Bereinigung blieb kein Inhalt übrig; das Kopieren wurde abgebrochen.",
+    diagCopyBlocked:
+      "In der Diagnose sind weiterhin unbereinigte Zugangsdaten erkennbar; das Kopieren wurde gestoppt. Nutze „Bereinigte Diagnose exportieren“ und prüfe sie von Hand.",
+    diagCopyWarnTitle: "Inhalte brauchen noch Prüfung",
+    diagCopyWarnSubtitle: "Der bestätigte Text ist bereits bereinigt",
+    diagCopyWarnBody:
+      "Die Prüfung hat {count} Stelle(n) markiert, die nicht vollständig ausgeschlossen werden können (meist lokale Pfade oder Benutzernamen). Bereinigten Text trotzdem kopieren?",
+    diagCopyWarnRedactions: "{count} Ersetzung(en) in dieser Kopie",
+    diagCopyWarnHint:
+      "Die Originalprotokolle bleiben unverändert; prüfe den bereinigten Text trotzdem vor dem Einfügen.",
+    diagCopyWarnConfirm: "Bereinigten Text kopieren",
+    diagExport: "Bereinigte Diagnose exportieren",
+    diagExportHint: "Erstellt eine separate, bereinigte Log-Kopie für ein GitHub-Issue",
+    diagExportPreparing: "Vorschau wird erstellt…",
+    diagExportScopeTitle: "Exportumfang",
+    diagExportScopeCurrent: "Nur aktueller Lauf",
+    diagExportScopeTwo: "Aktueller + vorheriger Lauf",
+    diagExportScopeLine: "Umfang: {scope}",
+    diagExportRunCurrent: "Aktueller Lauf: {files} Logdatei(en)",
+    diagExportRunPrevious: "Vorheriger Lauf: {files} Logdatei(en)",
+    diagExportNoPrevious:
+      "Kein Log des vorherigen Laufs gefunden; es kann nur der aktuelle Lauf exportiert werden.",
+    diagExportTitle: "Bereinigte Diagnose exportieren",
+    diagExportSubtitle: "Bitte Statistiken und Scan-Ergebnis vor dem Export prüfen",
+    diagExportIntro:
+      "Die Original-Logs bleiben unverändert. Aus allen lokalen Logs wird eine separate, bereinigte Kopie erstellt.",
+    diagExportSummary: "{files} Logdatei(en) gelesen, {redactions} sensible Angaben ersetzt",
+    diagExportStatPaths: "Lokale Pfade",
+    diagExportStatUserName: "Benutzername",
+    diagExportStatCredentials: "Anmeldedaten-Felder",
+    diagExportStatCookies: "Cookie-Zeilen",
+    diagExportStatBearer: "Bearer-Token",
+    diagExportStatUrlUserinfo: "Zugangsdaten in URLs",
+    diagExportStatUrlQuery: "Sensible URL-Parameter",
+    diagExportStatUnknownUrl: "Zu prüfende URLs",
+    diagExportStatusSafe: "Automatischer Scan bestanden: keine bekannten Anmeldedaten mehr enthalten.",
+    diagExportStatusWarning:
+      "Keine Anmeldedaten gefunden, aber einige Inhalte lassen sich nicht automatisch beurteilen. Bitte prüfen.",
+    diagExportStatusBlocked:
+      "Nicht bereinigte Anmeldedaten mit hohem Risiko gefunden. Export blockiert.",
+    diagExportFindingCredential: "Anmeldedaten-Werte: {count}",
+    diagExportFindingCookie: "Cookie-Zeilen: {count}",
+    diagExportFindingBearer: "Bearer-Token: {count}",
+    diagExportFindingUrlUserinfo: "Zugangsdaten in URLs: {count}",
+    diagExportFindingSensitiveQuery: "Sensible URL-Parameter: {count}",
+    diagExportFindingUserPath: "Lokale Pfade: {count}",
+    diagExportFindingUserName: "Benutzername: {count}",
+    diagExportFindingOther: "Sonstige zu prüfende Inhalte: {count}",
+    diagExportManualCheck:
+      "Die automatische Bereinigung erfasst nicht alle personenbezogenen Daten. Prüfe die exportierte Datei vor der Veröffentlichung.",
+    diagExportBlockedHint:
+      "Es bleiben Anmeldedaten mit hohem Risiko, daher kann nicht gespeichert werden. Bitte den Entwickler kontaktieren.",
+    diagExportPreviewToggle: "Vorschau anzeigen (erste 30 Zeilen)",
+    diagExportCancel: "Abbrechen",
+    diagExportSave: "Speicherort wählen und speichern",
+    diagExportSaving: "Wird gespeichert…",
+    diagExportSaveTitle: "Bereinigte Diagnose speichern",
+    diagExportFilter: "Logdateien",
+    diagExportDone: "Bereinigte Diagnose exportiert: {path}",
     diagPrompt: [
       "Hallo, ich benutze den AoE2 Mod Manager (Version: {version}).",
       "Ich habe folgendes Problem: {problem}",
@@ -1925,6 +1986,25 @@ export default {
         logsDirOpenFailed: "Der Protokollordner konnte nicht geöffnet werden: {error}",
         diagnosticsReadFailed: "Die Diagnose konnte nicht gelesen werden: {error}",
         installStatusFailed: "Der aktuelle Installationstyp konnte nicht ermittelt werden: {error}",
+      },
+      diag: {
+        exportNoLogs: "Keine exportierbaren Logdateien gefunden.",
+        exportPathEmpty: "Der Speicherpfad ist leer.",
+        exportPathNotAbsolute: "Der Speicherpfad muss absolut sein.",
+        exportInLogDir: "Die Exportdatei darf nicht im Logordner gespeichert werden. Bitte einen anderen Ort wählen.",
+        exportBlocked: "Export blockiert: Der Scan hat nicht bereinigte Anmeldedaten mit hohem Risiko gefunden.",
+        exportWriteFailed: "Exportdatei konnte nicht geschrieben werden: {error}",
+        exportScopeInvalid: "Ungültiger Exportumfang.",
+        exportNoCurrentLog:
+          "Kein Log des aktuellen Laufs gefunden. Stelle sicher, dass die App ihr Log geschrieben hat.",
+        exportUnknownLog:
+          "{count} Logdatei(en) lassen sich keinem Lauf zuordnen; der Export wurde gestoppt, um keine fremden Inhalte zu mischen.",
+        exportStalePreview:
+          "Die Logdateien haben sich geändert und die Vorschau ist veraltet. Erzeuge vor dem Speichern eine neue Vorschau.",
+        exportReadFailed: "Log {file} konnte nicht gelesen werden: {error}",
+        exportTooLarge:
+          "Die ausgewählten Logs überschreiten 20 MB und können nicht auf einmal exportiert werden.",
+        copyTooLarge: "Die Diagnose überschreitet {limit} MB; das Kopieren wurde abgebrochen.",
       },
       session: {
         storageWebview: "WebView2-Sitzungscookies (Datenverzeichnis dauerhaft gespeichert)",

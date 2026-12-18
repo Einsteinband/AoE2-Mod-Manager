@@ -243,6 +243,7 @@ onBeforeUnmount(() => {
     <button
       type="button"
       class="modal-x image-preview-close"
+      :class="{ 'with-arrows': hasMany }"
       :aria-label="t('detail.imagePreviewClose')"
       @click.stop="closePreview"
     >
@@ -311,11 +312,18 @@ onBeforeUnmount(() => {
   padding: 24px;
 }
 
+/* 关闭按钮：多图模式要避开右侧「下一页」的整条命中区（贴右 80px 宽、上下贯通、z-index 更高），
+   否则 X 会落在箭头命中区内被遮住、点不到。12px 为两者之间的视觉间隙。
+   内缩量是固定值，与窗口宽高无关，任何尺寸下都不会重叠；单图模式没有箭头，仍贴 16px 角位。 */
 .image-preview-close {
   position: absolute;
   top: 16px;
   right: 16px;
   z-index: 1;
+}
+
+.image-preview-close.with-arrows {
+  right: calc(80px + 12px);
 }
 
 .image-preview-image {

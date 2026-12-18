@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import ModImagePreview from "../ModImagePreview.vue";
 
 vi.mock("vue-i18n", () => ({
@@ -343,5 +345,35 @@ describe("ModImagePreview", () => {
       vi.useRealTimers();
     }
     expect(wrapper.emitted("close")).toBeFalsy();
+  });
+
+  // Issue #3：X 曾落在右侧「下一页」80px 命中区内（箭头 z-index 更高），被遮住点不到。
+  // 不测实际像素，只在源码层守住「多图模式下 X 的水平内缩 > 箭头命中区宽度」这条不变量。
+  it("keeps the close button outside the right arrow hit area", () => {
+    // 与 cardToggleSettings.spec 一致：以仓库根为基准读源码（vitest 的工作目录即项目根）
+    const source = readFileSync(join("src", "components", "common", "ModImagePreview.vue"), "utf8");
+
+    const arrowWidth = Number(
+      source.match(/\.preview-arrow,[\s\S]*?width:\s*(\d+)px/)?.[1] ?? NaN,
+    );
+    const closeRule =
+      source.match(/\.image-preview-close\.with-arrows\s*\{([\s\S]*?)\}/)?.[1] ?? "";
+    const closeRight = closeRule.match(/right:\s*calc\(\s*(\d+)px\s*\+\s*(\d+)px\s*\)/);
+
+    expect(arrowWidth).toBe(80);
+    expect(closeRight).not.toBeNull();
+    const offset = Number(closeRight![1]) + Number(closeRight![2]);
+    // 内缩量严格大于箭头命中区宽度：任何窗口尺寸下两者都不重叠
+    expect(offset).toBeGreaterThan(arrowWidth);
+  });
+
+  it("moves the close button only in multi-image mode", async () => {
+    const single = mountPreview();
+    expect(single.find(".image-preview-close").classes()).not.toContain("with-arrows");
+
+    const multi = mountPreview({
+      images: ["asset://localhost/a.png", "asset://localhost/b.png"],
+    });
+    expect(multi.find(".image-preview-close").classes()).toContain("with-arrows");
   });
 });

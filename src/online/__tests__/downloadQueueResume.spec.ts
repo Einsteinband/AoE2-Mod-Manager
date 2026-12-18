@@ -41,7 +41,15 @@ const completedOutcome = {
   finalPath: "local//test",
   statusNote: "",
   statusBackupPath: null,
+  pendingRegistration: false,
   note: "",
+};
+
+const deferredOutcome: typeof completedOutcome = {
+  ...completedOutcome,
+  localized: false,
+  pendingRegistration: true,
+  finalPath: "subscribed//615519_Fate Joan of Arc",
 };
 
 describe("downloadQueue 暂停 / 继续状态机", () => {
@@ -198,5 +206,17 @@ describe("downloadQueue 暂停 / 继续状态机", () => {
 
     expect(paused?.status).toBe("failed");
     expect(paused?.resume).toBeNull();
+  });
+
+  it("待登记回执标记 pendingRegistration，不套用安装完成文案", async () => {
+    mockedInstallMod.mockResolvedValueOnce({ phase: "completed", outcome: deferredOutcome });
+
+    enqueueDownload({ modId: 900006, title: "Deferred", kind: "install" });
+    await flush();
+
+    const task = downloadTasks.value.find((item) => item.modId === 900006);
+    expect(task?.status).toBe("done");
+    expect(task?.pendingRegistration).toBe(true);
+    expect(task?.message).toEqual({ key: "online.installPendingRegistration" });
   });
 });

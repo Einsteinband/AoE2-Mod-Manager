@@ -21,11 +21,19 @@ import {
   activeTaskOfMod,
   enqueueDownload,
   latestTaskOfMod,
+  markStagedInstalled,
   queuePositionOf,
   requestCancelTask,
   requestResumeTask,
   taskOfMod,
 } from "../../online/downloadQueue";
+import {
+  isPendingBusy,
+  pendingErrorOf,
+  runCompleteRegistration,
+  runStagedInstall,
+} from "../../online/pendingStore";
+import type { PendingRegistration } from "../../online/types";
 import { translateBackendMessage } from "../../format";
 import { sessionPhase } from "../../sessionState";
 import type { InstalledIndexEntry } from "../../types";
@@ -126,6 +134,62 @@ export function useOnlineInstall(deps: {
     return installed.localIndex.value[mod.modId] ?? null;
   });
 
+  /**
+   * 该模组的待处理任务分两种阶段，必须严格区分（互不冒充）：
+   * - `staged`：下载解压已完成但**尚未安装**（文件在游戏盘暂存目录），用户可点击「安装」；
+   * - `statusPending`：文件**已在正式目录**，只差状态/元数据登记，用户可点击「完成登记」。
+   * 另外队列里的任务也可能带回 staged 回执（详情面板先于待处理列表刷新时的兜底）。
+   */
+  const stagedTask = computed<PendingRegistration | null>(() => {
+    const mod = selected.value;
+    if (!mod) return null;
+    const fromList = installed.stagedByModId.value[mod.modId] ?? null;
+    if (fromList) return fromList;
+    const staged = modTask.value?.staged ?? null;
+    if (!staged) return null;
+    // 队列回执只有精简字段，规范化成同一个结构，避免模板里两套判断
+    return {
+      key: staged.key,
+      phase: "staged_install",
+      workshopId: staged.workshopId,
+      title: staged.title,
+      folderName: staged.plannedFolder,
+      kind: "subscribed",
+      path: "",
+      enabled: true,
+      createdAtMs: 0,
+      attempts: 0,
+      lastError: null,
+      stagingDir: staged.stagingDir,
+      force: false,
+      tagIds: null,
+      tagNames: null,
+      author: null,
+      description: null,
+      thumbnailUrl: null,
+      metadataPending: false,
+    };
+  });
+  const statusPendingTask = computed<PendingRegistration | null>(() => {
+    const mod = selected.value;
+    if (!mod) return null;
+    return installed.statusPendingByModId.value[mod.modId] ?? null;
+  });
+
+  /** 待处理操作用到的 key（有则可点，无则隐藏按钮） */
+  const stagedKey = computed(() => stagedTask.value?.key ?? null);
+  const statusPendingKey = computed(() => statusPendingTask.value?.key ?? null);
+  const stagedBusy = computed(() => !!stagedKey.value && isPendingBusy(stagedKey.value));
+  const completeBusy = computed(() => !!statusPendingKey.value && isPendingBusy(statusPendingKey.value));
+  /**
+   * 当前模组自己的失败原因（按 key 从共享状态取）。
+   * 不持有本地 ref：否则「游戏正在运行」这类错误会跟着选中项漂到别的模组详情里。
+   */
+  const pendingActionError = computed<string | null>(() => {
+    const task = stagedTask.value ?? statusPendingTask.value;
+    return task ? pendingErrorOf(task.key) : null;
+  });
+
   const primaryAction = computed<"install" | "uninstall-local">(() =>
     paused.value ? "install" : localEntry.value ? "uninstall-local" : "install",
   );
@@ -141,17 +205,23 @@ export function useOnlineInstall(deps: {
     if (modTask.value?.status === "installing") return t("online.installing");
     if (modTask.value?.status === "downloading") return t("online.downloading");
     if (paused.value) return t("downloader.resume");
+    // 已暂存待安装：主按钮直接就是「安装」，不再走下载
+    if (stagedKey.value) return stagedBusy.value ? t("online.stagedInstalling") : t("online.stagedInstallAction");
     return primaryAction.value === "uninstall-local"
       ? t("online.uninstallLocal")
       : t("online.installLocal");
   });
 
   /** 只有「正在跑」才禁用主按钮；排队中是可点的（点它 = 移出队列） */
-  const subscribeBusy = computed(() => installing.value);
+  const subscribeBusy = computed(() => installing.value || stagedBusy.value || completeBusy.value);
 
   function installNoteText(outcome: InstallOutcome): string {
     return [
-      outcome.install.updated ? t("online.installUpdated") : t("online.installed"),
+      outcome.pendingRegistration
+        ? t("online.pendingRegistrationNote")
+        : outcome.install.updated
+          ? t("online.installUpdated")
+          : t("online.installed"),
       t("online.finalDir", { dir: outcome.finalDir, path: outcome.finalPath }),
       t("online.fileStats", {
         n: outcome.install.fileCount,
@@ -171,7 +241,38 @@ export function useOnlineInstall(deps: {
       .join("\n");
   }
 
-  // ---------------- 入队 / 取消 ----------------
+  // ---------------- 待处理任务：手动安装 / 手动完成登记 ----------------
+
+  /**
+   * 用户点击「安装」：对已暂存的任务执行第二阶段正式安装。
+   * 不做任何自动重试；失败保留任务并把后端错误码翻译后显示。
+   */
+  async function installStaged(): Promise<void> {
+    const task = stagedTask.value;
+    if (!task || stagedBusy.value) return;
+    try {
+      await runStagedInstall(task.key);
+      markStagedInstalled(task.key, { key: "online.stagedInstallDone" });
+      deps.showToast(t("online.stagedInstallDone"));
+      // 安装已落地：本地索引重新读一次，主按钮自动切成「卸载本地模组」
+      await installed.refreshLocalIndex();
+    } catch {
+      // 失败原因已由 pendingStore 按 key 记录，详情面板按当前模组读取显示
+    }
+  }
+
+  /** 用户点击「完成登记」：只处理这一条遗留记录（文件已在正式目录） */
+  async function completeRegistration(): Promise<void> {
+    const task = statusPendingTask.value;
+    if (!task || completeBusy.value) return;
+    try {
+      await runCompleteRegistration(task.key);
+      deps.showToast(t("online.completeRegistrationDone"));
+      await installed.refreshLocalIndex();
+    } catch {
+      // 同上：错误按 key 记录，不落到全局
+    }
+  }
 
   /** 推入下载队列（同步返回，立刻可以去做别的事） */
   function pushToQueue(kind: "install" | "reinstall"): void {
@@ -208,8 +309,13 @@ export function useOnlineInstall(deps: {
     deps.showToast(t("downloader.addedToast", { title: mod.title }));
   }
 
-  /** 主按钮：加入队列（下载并安装为本地模组）；已暂停时回到续传入口 */
+  /** 主按钮：加入队列（下载并安装为本地模组）；待安装任务则直接执行正式安装；已暂停时回到续传入口 */
   function downloadAndInstall(): void {
+    // 已暂存待安装：主按钮就是「安装第二阶段」，不能再走一次下载
+    if (stagedKey.value) {
+      void installStaged();
+      return;
+    }
     if (paused.value && modTask.value) {
       requestResumeTask(modTask.value.id);
       return;
@@ -325,6 +431,15 @@ export function useOnlineInstall(deps: {
     cancelRequested,
     installError,
     installNote,
+    stagedTask,
+    statusPendingTask,
+    stagedKey,
+    statusPendingKey,
+    stagedBusy,
+    completeBusy,
+    pendingActionError,
+    installStaged,
+    completeRegistration,
     needForce,
     forceOverwrite,
     actionMessage,

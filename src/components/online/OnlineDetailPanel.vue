@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import type { DownloadProgress, OnlineMod } from "../../online/types";
+import type { DownloadProgress, OnlineMod, PendingRegistration } from "../../online/types";
 import type { InstalledIndexEntry } from "../../types";
-import { sourceLabel } from "../../format";
+import { sourceLabel, translateBackendMessage } from "../../format";
 import { isRemoteThumbnail } from "../../online/modSource";
 import ModImagePreview from "../common/ModImagePreview.vue";
 import ModInfoFields from "../common/ModInfoFields.vue";
@@ -62,6 +62,19 @@ const props = defineProps<{
   updatedText: string | null;
   localEntry: InstalledIndexEntry | null;
   localIndexError: string | null;
+  /**
+   * 待处理任务，两种阶段严格区分：
+   * - stagedPending：下载解压已完成，文件仍在游戏盘暂存目录，**尚未安装**，等待用户点击安装；
+   * - statusPending：文件已在正式目录，只差状态/元数据登记，等待用户点击完成登记。
+   */
+  stagedPending?: PendingRegistration | null;
+  statusPending?: PendingRegistration | null;
+  /** 「安装」进行中 */
+  stagedBusy?: boolean;
+  /** 「完成登记」进行中 */
+  completeBusy?: boolean;
+  /** 待处理操作失败信息（已按当前语言翻译） */
+  pendingActionError?: string | null;
   // 安装 / 下载队列
   primaryAction: "install" | "uninstall-local";
   subscribeLabel: string;
@@ -104,6 +117,10 @@ const emit = defineEmits<{
   (event: "toggle-favorite"): void;
   (event: "rename"): void;
   (event: "install"): void;
+  /** 手动安装已暂存的任务（第二阶段正式安装） */
+  (event: "install-staged"): void;
+  /** 手动完成遗留任务的状态/元数据登记 */
+  (event: "complete-registration"): void;
   (event: "leave-queue"): void;
   (event: "uninstall"): void;
   (event: "stop-install"): void;
@@ -354,8 +371,10 @@ watch(
     <section class="dv-zone dv-zone-actions">
       <h4 class="dv-zone-title">{{ t("detailPanel.actions") }}</h4>
 
-      <!-- 主操作：安装 / 卸载 / 移出队列 -->
-      <div class="detail-actions">
+      <!-- 主操作：安装 / 卸载 / 移出队列。
+           已暂存时主按钮隐藏：此时唯一正确的动作是待安装区块里的「安装」，
+           避免同时出现两个行为不同却都叫「安装」的按钮。 -->
+      <div v-if="!stagedPending" class="detail-actions">
         <!-- 排队中：按钮依然可点（点它 = 移出队列），用户可立即去操作别的模组 -->
         <button
           v-if="queued"
@@ -381,6 +400,45 @@ watch(
       </div>
 
       <div v-if="actionMessage" class="online-message">{{ actionMessage }}</div>
+
+      <!-- 待安装（staged_install）：下载/解压/校验已完成，但文件仍在游戏盘暂存目录，
+           必须由用户点击「安装」才执行正式安装；此区块不得声称已安装 -->
+      <div v-if="stagedPending" class="pending-block">
+        <span class="badge sub">{{ t("online.stagedInstallBadge") }}</span>
+        <div class="pending-note">{{ t("online.stagedInstallNote") }}</div>
+        <div v-if="stagedPending.folderName" class="pending-path">
+          {{ t("online.stagedInstallTarget", { folder: stagedPending.folderName }) }}
+        </div>
+        <button
+          type="button"
+          class="primary"
+          :disabled="stagedBusy"
+          @click="emit('install-staged')"
+        >
+          {{ stagedBusy ? t("online.stagedInstalling") : t("online.stagedInstallAction") }}
+        </button>
+      </div>
+
+      <!-- 待完成登记（status_pending）：文件已在正式目录，只差 mod-status.json / 元数据 -->
+      <div v-else-if="statusPending" class="pending-block">
+        <span class="badge sub">{{ t("online.statusPendingBadge") }}</span>
+        <div class="pending-note">{{ t("online.statusPendingNote") }}</div>
+        <div v-if="statusPending.path" class="pending-path">{{ statusPending.path }}</div>
+        <button
+          type="button"
+          class="primary"
+          :disabled="completeBusy"
+          @click="emit('complete-registration')"
+        >
+          {{ completeBusy ? t("online.completingRegistration") : t("online.completeRegistrationAction") }}
+        </button>
+      </div>
+
+      <!-- 待处理操作失败：优先本轮错误，其次后端记录的上次失败原因 -->
+      <div v-if="pendingActionError" class="online-error">{{ pendingActionError }}</div>
+      <div v-else-if="!stagedPending && statusPending?.lastError" class="online-error">
+        {{ translateBackendMessage(statusPending.lastError) }}
+      </div>
 
       <div v-if="installing || progress" class="online-progress">
         <div class="bar">
@@ -526,6 +584,9 @@ watch(
         <span class="k">{{ t("online.localState") }}</span>
         <span class="v source-cell" :class="{ missing: !localEntry }">
           <template v-if="localEntry">
+            <span v-if="statusPending" class="badge sub">
+              {{ t("online.statusPendingBadge") }}
+            </span>
             <span class="badge" :class="'source-' + localEntry.source">
               {{ sourceLabel(localEntry.source) }}
             </span>
@@ -533,8 +594,19 @@ watch(
               {{ localEntry.kind }} / {{ localEntry.folderName }}
             </span>
           </template>
+          <!-- 已暂存但尚未安装：本地目录里确实没有它，必须说清楚原因 -->
+          <template v-else-if="stagedPending">
+            <span class="badge sub">{{ t("online.stagedInstallBadge") }}</span>
+            <span class="note" style="margin: 0">{{ t("online.stagedInstallNotInstalled") }}</span>
+          </template>
           <template v-else>{{ t("online.notInstalled") }}</template>
         </span>
+      </div>
+      <div v-if="stagedPending" class="note">
+        {{ t("online.stagedInstallNote") }}
+      </div>
+      <div v-else-if="statusPending" class="note">
+        {{ t("online.statusPendingNote") }}
       </div>
       <div v-if="localIndexError" class="online-error">
         {{ t("online.localIndexError", { err: localIndexError }) }}
@@ -613,10 +685,33 @@ watch(
   white-space: pre-wrap;
   font-family: var(--font-mono);
 }
+/* 待处理任务区块（待安装 / 待完成登记）：金色描边卡片，与主操作区分但不抢视觉 */
+.pending-block {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-gold, var(--line));
+  border-radius: 4px;
+  background: var(--bg-panel-deep);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.pending-note {
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.7;
+  color: var(--parch-dim);
+  white-space: pre-wrap;
+}
+.pending-path {
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--global-scale));
+  color: var(--parch-dim);
+  word-break: break-all;
+}
 .online-progress {
   margin-top: 10px;
-}
-.online-progress .bar {
+}.online-progress .bar {
   height: 6px;
   border-radius: 3px;
   background: var(--surface-track);

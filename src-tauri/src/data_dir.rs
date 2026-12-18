@@ -61,6 +61,7 @@ const MOVABLE: &[(&str, TargetOnlyKind)] = &[
     ("user_data.json", TargetOnlyKind::UserData), // user_data::FILE_NAME（写前备份 + 原子替换）
     ("presets.json", TargetOnlyKind::UserData), // presets::FILE_NAME（写前备份 + 逐字节校验 + 原子替换）
     ("download_queue.json", TargetOnlyKind::RunState), // download_queue::FILE_NAME
+    ("pending_registrations.json", TargetOnlyKind::UserData), // pending_registry::FILE_NAME（跨重启保留的待登记任务）
     ("session.bin", TargetOnlyKind::Config), // settings::session_cache_for（DPAPI，当前无读写方）
 ];
 

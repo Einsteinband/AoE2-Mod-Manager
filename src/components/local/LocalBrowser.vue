@@ -53,7 +53,19 @@ import {
 } from "../../userData";
 import { isHiddenMod, setHiddenMod } from "../../hiddenMods";
 import { normalizeBackendError, normalizeError, translateBackendMessage } from "../../format";
+import {
+  isPendingBusy,
+  pendingEntries,
+  pendingErrorOf,
+  pendingRevision,
+  refreshPending,
+  runCompleteRegistration,
+  runStagedInstall,
+  stagedOf,
+  statusPendingOf,
+} from "../../online/pendingStore";
 import type { ModEntry, SortKey } from "../../types";
+import type { PendingRegistration } from "../../online/types";
 
 /**
  * 本地模组浏览器：本地页面唯一入口。
@@ -160,7 +172,108 @@ watch(
 // ---------------- 详情选中 ----------------
 const selectedEntryId = computed(() => selectedId.value);
 
-// ---------------- 区域设置（collation） ----------------
+// ---------------- 待处理任务（待安装 / 待完成登记） ----------------
+// 数据来自 `pendingStore` 模块级单例，与在线页 / 收藏页共享同一份；
+// 这里只读列表 + 响应用户点击，绝不自动安装、不做轮询。
+void refreshPending();
+
+/** 任一处手动操作成功后，本页重新扫描一次，正式列表才会出现/消失对应模组 */
+watch(pendingRevision, () => {
+  void scan.refresh();
+  void refreshPending();
+});
+
+function pendingBusyOf(task: { key: string }): boolean {
+  return isPendingBusy(task.key);
+}
+
+/** 本地待处理栏 / 详情面板的「安装」：第二阶段正式安装，失败保留任务 */
+async function installPendingTask(task: { key: string; title: string }): Promise<void> {
+  if (isPendingBusy(task.key)) return;
+  try {
+    await runStagedInstall(task.key);
+    showToast(t("online.stagedInstallDone"));
+    await scan.refresh();
+  } catch {
+    // 失败原因由 pendingStore 按 key 记录，界面直接读 pendingErrorOf
+  }
+}
+
+/** 「完成登记」：只处理这一条遗留记录 */
+async function completePendingTask(task: { key: string }): Promise<void> {
+  if (isPendingBusy(task.key)) return;
+  try {
+    await runCompleteRegistration(task.key);
+    showToast(t("online.completeRegistrationDone"));
+    await scan.refresh();
+  } catch {
+    // 同上
+  }
+}
+
+/** 选中条目对应的待处理任务（本地条目才有 WorkshopID，暂存条目不在本地列表里） */
+
+/** 待处理列表的一行：只在页面层做文案/封面投影，不参与扫描、筛选与排序 */
+interface PendingRow {
+  task: PendingRegistration;
+  title: string;
+  initial: string;
+  badge: string;
+  note: string;
+  actionLabel: string;
+  busy: boolean;
+  error: string | null;
+}
+
+/** 待处理任务列表：与正式 Mod 列表完全分离，只做一层展示投影 */
+const pendingRows = computed<PendingRow[]>(() =>
+  pendingEntries.value.map((task) => {
+    const staged = task.phase === "staged_install";
+    const title = task.title || task.folderName;
+    const busy = pendingBusyOf(task);
+    return {
+      task,
+      title,
+      initial: title.trim().charAt(0).toUpperCase() || "?",
+      badge: staged ? t("online.stagedInstallBadge") : t("online.statusPendingBadge"),
+      note: staged ? t("content.pendingStagedNote") : t("content.pendingStatusNote"),
+      actionLabel: staged
+        ? busy
+          ? t("online.stagedInstalling")
+          : t("online.stagedInstallAction")
+        : busy
+          ? t("online.completingRegistration")
+          : t("online.completeRegistrationAction"),
+      busy,
+      error: pendingErrorOf(task.key),
+    };
+  }),
+);
+
+/** 某条任务的主操作：按阶段分派到既有的两条手动命令 */
+function runPendingAction(task: PendingRegistration): void {
+  if (task.phase === "staged_install") void installPendingTask(task);
+  else void completePendingTask(task);
+}
+
+/** 封面加载失败就只留首字母兜底，不显示破图图标 */
+function hidePendingThumb(event: Event): void {
+  const img = event.target as HTMLImageElement | null;
+  if (img) img.style.display = "none";
+}
+
+/**
+ * 点击卡片主体：与普通卡片一致打开详情。
+ * 已在本地列表里的条目直接选中；仍在暂存目录的条目没有本地记录，不伪造详情。
+ */
+function openPendingDetail(task: PendingRegistration): void {
+  const found =
+    (task.workshopId > 0
+      ? mods.value.find((mod) => mod.workshopId === task.workshopId)
+      : undefined) ?? mods.value.find((mod) => mod.folderName === task.folderName);
+  if (found) selectMod(found);
+}
+
 const currentLocale = computed(() => String(locale.value));
 const collationLocale = computed(() =>
   currentLocale.value === "zh" ? "zh-Hans-CN" : currentLocale.value,
@@ -214,6 +327,27 @@ watch(
   { immediate: true },
 );
 
+// ---------------- 选中条目的待处理任务投影 ----------------
+const detailStaged = computed(() => {
+  const id = detailMod.value?.workshopId ?? 0;
+  return id > 0 ? stagedOf(id) : null;
+});
+const detailStatusPending = computed(() => {
+  const id = detailMod.value?.workshopId ?? 0;
+  return id > 0 ? statusPendingOf(id) : null;
+});
+const detailPendingKey = computed(
+  () => detailStaged.value?.key ?? detailStatusPending.value?.key ?? null,
+);
+const detailStagedBusy = computed(() => {
+  const key = detailStaged.value?.key;
+  return !!key && isPendingBusy(key);
+});
+const detailCompleteBusy = computed(() => {
+  const key = detailStatusPending.value?.key;
+  return !!key && isPendingBusy(key);
+});
+const detailPendingError = computed(() => pendingErrorOf(detailPendingKey.value));
 // 侧栏是全局固定骨架：把本地页当前分类快照共享出去（收藏页只镜像展示，不重算口径），
 // 收藏页点击普通分类后，由本页 activated 时消费导航意图并套用同一个筛选。
 watchEffect(() => {
@@ -1155,6 +1289,57 @@ defineExpose({
 
         <!-- 卡片 -->
         <template #cards>
+          <!-- 待处理任务（待安装 / 待完成登记）：与在线页、收藏页共用同一份 pendingStore，
+               数据与正式列表分离，只做紧凑横向列表；仍由用户手动点击推进，不自动安装、不轮询。 -->
+          <section v-if="pendingRows.length && !sortMode" class="pending-section">
+            <strong class="pending-section-title">
+              {{ t("content.pendingTitle", { n: pendingRows.length }) }}
+            </strong>
+            <ul class="pending-list">
+              <li
+                v-for="row in pendingRows"
+                :key="row.task.key"
+                class="pending-item"
+                :class="{ 'has-error': !!row.error }"
+              >
+                <div class="pending-row">
+                  <button type="button" class="pending-hit" @click="openPendingDetail(row.task)">
+                    <span class="pending-thumb">
+                      <span class="pending-thumb-fallback" aria-hidden="true">{{ row.initial }}</span>
+                      <img
+                        v-if="row.task.thumbnailUrl"
+                        :src="row.task.thumbnailUrl"
+                        alt=""
+                        loading="lazy"
+                        @error="hidePendingThumb"
+                      />
+                    </span>
+                    <span class="pending-main">
+                      <span class="pending-head">
+                        <span
+                          class="pending-badge"
+                          :class="row.task.phase === 'staged_install' ? 'staged' : 'status'"
+                        >
+                          {{ row.badge }}
+                        </span>
+                        <span class="pending-name" :title="row.title">{{ row.title }}</span>
+                      </span>
+                      <span class="pending-note">{{ row.note }}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="pending-action"
+                    :disabled="row.busy"
+                    @click="runPendingAction(row.task)"
+                  >
+                    {{ row.actionLabel }}
+                  </button>
+                </div>
+                <p v-if="row.error" class="pending-error">{{ row.error }}</p>
+              </li>
+            </ul>
+          </section>
           <ModCard
             v-for="(mod, index) in sortMode ? dragList : sorted"
             :key="mod.id"
@@ -1191,10 +1376,17 @@ defineExpose({
         :update-info="itemsById.get(detailMod.id) ?? null"
         :updating="updatingEntryId === detailMod.id"
         :conflict-hint="conflictHintOf(detailMod.id)"
+        :staged-pending="detailStaged"
+        :status-pending="detailStatusPending"
+        :staged-busy="detailStagedBusy"
+        :complete-busy="detailCompleteBusy"
+        :pending-error="detailPendingError"
         @toggled="handleToggle"
         @removed="handleRemoved"
         @update="handleUpdateMod(detailMod)"
         @request-enable="requestEnableDataMod"
+        @install-staged="detailStaged && installPendingTask(detailStaged)"
+        @complete-registration="detailStatusPending && completePendingTask(detailStatusPending)"
         @cover-updated="handleCoverUpdated"
       />
       <div v-else class="detail-empty">
@@ -1329,6 +1521,161 @@ defineExpose({
 </template>
 
 <style scoped>
+/* 待处理任务区（待安装 / 待完成登记）：卡片网格里的整行紧凑横向列表 */
+.pending-section {
+  /* 网格里的整行：不参与列排版，自身按纵向列表排布 */
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin-bottom: 10px;
+}
+.pending-section-title {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--accent-bright);
+  font-size: calc(12px * var(--global-scale));
+  letter-spacing: calc(0.4px * var(--ui-tracking));
+}
+.pending-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* 单条任务：轻量底 + 圆角，行高紧凑；错误独立成行 */
+.pending-item {
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: linear-gradient(180deg, var(--bg-grad-top), var(--bg-hover));
+}
+.pending-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  min-width: 0;
+}
+/* 左侧封面 + 中间文字整体可点（打开详情），右侧按钮保持独立 */
+.pending-hit {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pending-thumb {
+  flex: 0 0 auto;
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-hi);
+}
+.pending-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pending-thumb-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: calc(18px * var(--global-scale));
+  letter-spacing: calc(0.5px * var(--ui-tracking));
+}
+.pending-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pending-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+/* 状态徽标：药丸小标，融入卡片层级，不用大面积红底 */
+.pending-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  font-size: calc(11px * var(--global-scale));
+  line-height: 1.6;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb), 0.75);
+  background: var(--panel-hi);
+  color: var(--gold-bright);
+  white-space: nowrap;
+}
+.pending-badge.status {
+  border-color: rgba(var(--danger-rgb), 0.6);
+  color: var(--danger-text);
+}
+.pending-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: calc(13px * var(--global-scale));
+}
+.pending-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: calc(11.5px * var(--global-scale));
+}
+/* 操作按钮：始终靠右，不被长名称挤压 */
+.pending-action {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.5;
+  border-radius: 4px;
+  border: 1px solid rgba(var(--accent-rgb), 0.75);
+  background: linear-gradient(180deg, var(--bg-grad-top), var(--bg-hover));
+  color: var(--gold-bright);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pending-action:hover:not(:disabled) {
+  border-color: var(--gold-bright);
+  color: var(--gold-text);
+}
+.pending-action:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+/* 失败原因：只在对应条目下方显示一行 */
+.pending-error {
+  margin: 0;
+  padding: 0 8px 6px 68px;
+  color: var(--danger-text);
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 /* 批量操作按钮（覆盖全局 .batch-actions 的视觉变体） */
 .batch-actions .batch-btn {
   padding: 4px 9px;

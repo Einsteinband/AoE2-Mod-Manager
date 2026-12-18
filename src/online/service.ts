@@ -11,10 +11,13 @@ import type {
   IndexStatus,
   IndexSyncReport,
   InstallCommandResponse,
+  InstallOutcome,
   TitleJobStatus,
   ModTag,
   NetworkDiagnosisOutcome,
   NetworkSettingsView,
+  PendingRegistration,
+  PendingReconcileReport,
   SessionStatus,
   TranslateSettingsView,
   Translation,
@@ -221,6 +224,31 @@ export function uninstallMod(
   folderName: string | null = null,
 ): Promise<UninstallReport> {
   return invoke<UninstallReport>("online_uninstall", { modId, folderName });
+}
+
+/**
+ * 读取尚未完成的任务：`staged_install`（下载已暂存、等用户安装）
+ * 与 `status_pending`（文件已在正式目录、等用户完成登记）。
+ * 只读，不触发任何安装或登记。
+ */
+export function listPendingRegistrations(): Promise<PendingRegistration[]> {
+  return invoke<PendingRegistration[]>("list_pending_registrations");
+}
+
+/**
+ * 游戏退出后，用户手动安装一条暂存任务。
+ * 后端再次校验游戏进程、目标目录冲突与暂存路径，全部成功才清除该任务。
+ */
+export function installStagedMod(key: string): Promise<InstallOutcome> {
+  return invoke<InstallOutcome>("install_staged_mod", { key });
+}
+
+/**
+ * 用户手动完成一条遗留「待登记」任务（R278 遗留或元数据阶段失败）。
+ * 只处理该 key；游戏运行中直接拒绝；失败保留记录。
+ */
+export function completePendingRegistration(key: string): Promise<PendingReconcileReport> {
+  return invoke<PendingReconcileReport>("complete_pending_registration", { key });
 }
 
 /** 用系统默认浏览器打开 https://www.ageofempires.com/mods/details/{modId}/ */

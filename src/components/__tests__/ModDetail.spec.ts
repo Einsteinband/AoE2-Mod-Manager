@@ -485,3 +485,112 @@ describe("ModDetail: 封面大图预览", () => {
   });
 });
 
+
+// ============================================================
+// 待处理任务：待安装（staged_install）/ 待完成登记（status_pending）
+// ============================================================
+function makePending(overrides: Partial<import("../../online/types").PendingRegistration> = {}) {
+  return {
+    key: "615519",
+    phase: "staged_install" as const,
+    workshopId: 615519,
+    title: "Staged Mod",
+    folderName: "615519_Staged",
+    kind: "subscribed",
+    path: "",
+    enabled: true,
+    createdAtMs: 1,
+    attempts: 0,
+    lastError: null,
+    stagingDir: "F:/Games/AoE2DE/.aoe2mm-staging/pending-install/615519",
+    force: false,
+    tagIds: null,
+    tagNames: null,
+    author: null,
+    description: null,
+    thumbnailUrl: null,
+    metadataPending: false,
+    ...overrides,
+  };
+}
+
+function mountWithPending(pending: Record<string, unknown>, mod = makeMod({ uninstalled: true })) {
+  return mount(ModDetail, {
+    props: {
+      mod,
+      stats: null,
+      statsLoading: false,
+      statsError: null,
+      ...pending,
+    },
+  });
+}
+
+describe("ModDetail: 待处理任务", () => {
+  it("待安装：显示徽标 / 说明 / 目标目录与安装按钮，并且不再显示「下载安装」", () => {
+    const wrapper = mountWithPending({
+      stagedPending: makePending(),
+      stagedBusy: false,
+      completeBusy: false,
+      pendingError: null,
+    });
+
+    expect(wrapper.text()).toContain("online.stagedInstallBadge");
+    expect(wrapper.text()).toContain("online.stagedInstallNote");
+    expect(wrapper.text()).toContain("online.stagedInstallTarget");
+    expect(wrapper.text()).toContain("online.stagedInstallAction");
+    // 已暂存就不该再出现下载入口（否则会重复下载）
+    expect(wrapper.text()).not.toContain("detail.downloadInstall");
+  });
+
+  it("点击安装只上抛 install-staged 事件，不在组件内调用接口", async () => {
+    const wrapper = mountWithPending({ stagedPending: makePending() });
+    const btn = wrapper.findAll("button").find((b) => b.text() === "online.stagedInstallAction");
+    expect(btn).toBeTruthy();
+    await btn!.trigger("click");
+    expect(wrapper.emitted("install-staged")).toHaveLength(1);
+  });
+
+  it("安装中：按钮禁用并显示安装中文案", async () => {
+    const wrapper = mountWithPending({ stagedPending: makePending(), stagedBusy: true });
+    const btn = wrapper.findAll("button").find((b) => b.text() === "online.stagedInstalling");
+    expect(btn).toBeTruthy();
+    expect(btn!.attributes("disabled")).toBeDefined();
+  });
+
+  it("待完成登记：显示独立徽标与完成登记按钮，不显示待安装徽标", async () => {
+    const wrapper = mountWithPending({
+      statusPending: makePending({
+        phase: "status_pending",
+        path: "local//Blue Archive Menu",
+        folderName: "Blue Archive Menu",
+        workshopId: 572364,
+      }),
+    });
+
+    expect(wrapper.text()).toContain("online.statusPendingBadge");
+    expect(wrapper.text()).not.toContain("online.stagedInstallBadge");
+    const btn = wrapper.findAll("button").find((b) => b.text() === "online.completeRegistrationAction");
+    expect(btn).toBeTruthy();
+    await btn!.trigger("click");
+    expect(wrapper.emitted("complete-registration")).toHaveLength(1);
+  });
+
+  it("没有失败就不显示任何错误/游戏运行提示", () => {
+    const wrapper = mountWithPending({ stagedPending: makePending(), pendingError: null });
+    expect(wrapper.find(".dv-pending-error").exists()).toBe(false);
+  });
+
+  it("失败原因只显示传入的那一条（由页面按 key 取）", async () => {
+    const wrapper = mountWithPending({
+      stagedPending: makePending(),
+      pendingError: "游戏正在运行，请先关闭游戏。",
+    });
+    expect(wrapper.find(".dv-pending-error").text()).toBe("游戏正在运行，请先关闭游戏。");
+  });
+
+  it("普通已安装条目：不渲染待处理区块", () => {
+    const wrapper = mountDetail(makeMod());
+    expect(wrapper.find(".dv-pending").exists()).toBe(false);
+  });
+});

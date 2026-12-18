@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+﻿import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mount } from "@vue/test-utils";
 import type { VueWrapper } from "@vue/test-utils";
 import ModCard from "../ModCard.vue";
@@ -284,4 +284,3 @@ describe("ModCard 启用状态：默认隐藏控件 + 信息区已启用侧边�
     expect(wrapper.find(".order-badge").exists()).toBe(true);
   });
 });
-

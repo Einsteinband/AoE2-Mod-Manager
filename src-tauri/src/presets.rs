@@ -1571,7 +1571,7 @@ fn count_enabled(root: &Value) -> usize {
 
 /// 游戏进程检测：tasklist 只看映像名，无需额外依赖（CREATE_NO_WINDOW 避免弹窗）
 #[cfg(windows)]
-fn game_process_running() -> Option<String> {
+pub(crate) fn game_process_running() -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1591,7 +1591,7 @@ fn game_process_running() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn game_process_running() -> Option<String> {
+pub(crate) fn game_process_running() -> Option<String> {
     None
 }
 

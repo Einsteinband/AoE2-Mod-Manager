@@ -472,6 +472,8 @@ export interface InstallOutcome {
   /** mod-status.json 的写入结果说明 */
   statusNote: string;
   statusBackupPath: string | null;
+  /** 文件已就位，但状态登记被推迟到游戏退出后（游戏运行中门禁拒绝写入） */
+  pendingRegistration: boolean;
   note: string;
 }
 
@@ -484,10 +486,73 @@ export interface PausedDownload {
   status: "paused" | "completed";
 }
 
-/** `online_install` 回执：completed 才进入既有安装收尾；paused 保留临时文件 */
+/**
+ * 待处理任务的两种生命周期阶段（Rust `pending_registry::Phase`）：
+ * - `staged_install`：只下载解压到游戏盘暂存目录，**尚未进入正式目录**，等用户手动安装；
+ * - `status_pending`：文件**已在** `local/` / `subscribed/`，只差状态或元数据登记。
+ */
+export type PendingPhase = "staged_install" | "status_pending";
+
+/** 一条待处理任务（Rust pending_registry::PendingEntry） */
+export interface PendingRegistration {
+  key: string;
+  phase: PendingPhase;
+  workshopId: number;
+  title: string;
+  /** `status_pending`：正式目录下的单层文件夹名；`staged_install` 为计划目录名 */
+  folderName: string;
+  /** `status_pending`：实际落点；`staged_install` 为初始落点（subscribed） */
+  kind: "local" | "subscribed" | "";
+  /** `mod-status.json` 的 Path 形态；`staged_install` 为空串 */
+  path: string;
+  enabled: boolean;
+  createdAtMs: number;
+  attempts: number;
+  lastError: string | null;
+  /** `staged_install`：暂存载荷的绝对路径 */
+  stagingDir: string | null;
+  force: boolean;
+  tagIds: number[] | null;
+  tagNames: string[] | null;
+  author: string | null;
+  description: string | null;
+  thumbnailUrl: string | null;
+  /** 仅 `status_pending`：状态文件已写成功但分类元数据失败，手动完成登记时需补做 */
+  metadataPending: boolean;
+}
+
+/** 补登记结果（Rust pending_registry::ReconcileReport） */
+export interface PendingReconcileReport {
+  registered: string[];
+  skippedGameRunning: string[];
+  failed: Array<{ key: string; error: string }>;
+  droppedOrphan: string[];
+  pending: PendingRegistration[];
+  gameRunning: boolean;
+}
+
+/**
+ * 游戏运行期间「只暂存、不安装」的回执（Rust `StagedOutcome`）：
+ * 文件已经下载解压到游戏盘暂存目录，但没有进入 `local/` / `subscribed/`，
+ * 也没有写 `mod-status.json`。游戏退出后由用户点击「安装」才真正安装。
+ */
+export interface StagedInstall {
+  /** 稳定任务键（在线模组为 WorkshopID 字符串），手动安装命令按它精确指定 */
+  key: string;
+  workshopId: number;
+  title: string;
+  /** 暂存载荷绝对路径（位于 `<mod_root>/.aoe2mm-staging/pending-install/<key>`） */
+  stagingDir: string;
+  /** 预计的 subscribed 目录名（后端第二阶段仍会自行计算） */
+  plannedFolder: string;
+  note: string;
+}
+
+/** `online_install` 回执：completed 才进入既有安装收尾；paused 保留临时文件；staged 只暂存 */
 export type InstallCommandResponse =
   | { phase: "completed"; outcome: InstallOutcome }
-  | { phase: "paused"; download: PausedDownload };
+  | { phase: "paused"; download: PausedDownload }
+  | { phase: "staged"; staged: StagedInstall };
 
 /** 安装后补全的游戏资源文件结果 */
 export interface InstallAssets {

@@ -28,6 +28,7 @@ mod models;
 mod modupdate;
 mod net;
 mod presets;
+mod pending_registry;
 mod online;
 mod online_index;
 mod scan;
@@ -2389,7 +2390,24 @@ struct InstallOutcome {
     /// mod-status.json 的写入结果说明
     status_note: String,
     status_backup_path: Option<String>,
+    /// 文件已就位，但状态登记被推迟到游戏退出后（游戏运行中门禁拒绝写入）
+    pending_registration: bool,
     /// 安装后本地状态如何被游戏识别，给出明确预期
+    note: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedOutcome {
+    /// 稳定任务键（在线模组为 WorkshopID 字符串），手动安装命令按它精确指定。
+    key: String,
+    workshop_id: i64,
+    title: String,
+    /// 载荷所在的独立暂存目录（游戏盘 `.aoe2mm-staging/pending-install/<key>`）。
+    staging_dir: String,
+    /// 预计的 subscribed 目录名（由 id+标题确定性计算，第二阶段仍以后端计算为准）。
+    planned_folder: String,
+    /// 面向用户的阶段说明（错误码协议串，由前端翻译）。
     note: String,
 }
 
@@ -2398,6 +2416,8 @@ struct InstallOutcome {
 enum InstallCommandResponse {
     Completed { outcome: InstallOutcome },
     Paused { download: download::DownloadOutcome },
+    /// R280：游戏运行期间只完成下载/校验/信息补全并暂存，等待用户退出游戏后手动安装。
+    Staged { staged: StagedOutcome },
 }
 
 /// 把最终形态**一次性**写进 mod-status.json：
@@ -2475,6 +2495,10 @@ struct ResumeRecord {
 }
 
 static RESUME_RECORDS: LazyLock<Mutex<HashMap<String, ResumeRecord>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// R280：同一暂存任务的手动安装串行锁，防止重复点击导致重复移动/登记。
+static STAGED_IN_FLIGHT: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 #[tauri::command]
 fn online_pause_install(task_id: String) {
@@ -2628,6 +2652,108 @@ async fn online_install(
             return Err(ApiFailure::new("invalid", user_err("install.contentCheckFailed", json!({ "error": e.to_string() })), None));
         }
 
+        // R280：游戏运行期间只做下载/解压/校验/信息补全，然后落入独立暂存目录，
+        // 不移动到 local/subscribed、不写 mod-status.json、不做正式元数据登记。
+        // 游戏退出后必须由用户显式调用 install_staged_mod，不自动安装。
+        if presets::game_process_running().is_some() {
+            // 信息补全在移动前对解压根目录执行（与正式安装路径同一组函数，失败仅告警不阻断）。
+            let info = install::ensure_info_json(
+                &mod_root_dir,
+                &title,
+                author.as_deref().unwrap_or(""),
+                description.as_deref().unwrap_or(""),
+            );
+            if let Err(e) = info {
+                log::warn!(target: "install", "暂存前生成 info.json 失败（不阻断暂存）：{e}");
+            }
+            if !install::has_thumbnail(&mod_root_dir) {
+                if let Some(url) = thumbnail_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    if let Ok(bytes) = cookie_ok.fetch_bytes(url, 8 * 1024 * 1024) {
+                        if let Err(e) = install::write_thumbnail(&mod_root_dir, &bytes) {
+                            log::warn!(target: "install", "暂存前写入缩略图失败：{e}");
+                        }
+                    }
+                }
+            }
+            let _ = install::normalize_thumbnail_extension(&mod_root_dir);
+
+            let key = mod_id.to_string();
+            let planned_folder = install::install_dir_name(mod_id, &title);
+            let staged_dir = pending_registry::safe_staging_dir(&root_for_task, &key)
+                .map_err(|e| ApiFailure::new("install", e, None))?;
+            let staging_root = pending_registry::staging_root(&root_for_task);
+            fs::create_dir_all(&staging_root).map_err(|e| {
+                ApiFailure::new(
+                    "install",
+                    user_err("install.subscribedCreateFailed", json!({ "error": e.to_string() })),
+                    None,
+                )
+            })?;
+
+            if staged_dir.exists() {
+                // 仅当旧暂存载荷确实由本管理器同一任务登记时，才允许用新下载替换；
+                // 无法确认归属（无 staged 记录）时绝不删除/覆盖，保留双方并报冲突。
+                let owned_staged = pending_registry::list_for_app(&app_for_task)
+                    .iter()
+                    .any(|e| e.key == key && e.phase == pending_registry::Phase::StagedInstall);
+                if !owned_staged {
+                    return Err(ApiFailure::new(
+                        "install",
+                        user_err(
+                            "install.targetAlreadyExists",
+                            json!({ "path": staged_dir.display().to_string() }),
+                        ),
+                        None,
+                    ));
+                }
+            }
+
+            // 新载荷此时已在一次性解压目录里完成解压、结构校验与 info/缩略图补全；
+            // 替换采用「旧目录改名备份 → 新目录就位」，旧载荷在新载荷就位前始终可用。
+            let replaced_backup = pending_registry::replace_staged_payload(&mod_root_dir, &staged_dir)
+                .map_err(|e| {
+                    cleanup_paths();
+                    ApiFailure::new("install", e, None)
+                })?;
+            // 载荷已移到 pending-install；清理本次下载 ZIP 与一次性解压父目录，不碰暂存目录。
+            cleanup_paths();
+
+            if let Err(e) = pending_registry::upsert_staged_for_app(
+                &app_for_task,
+                mod_id,
+                &title,
+                &planned_folder,
+                "subscribed",
+                &staged_dir,
+                force,
+                tag_ids.clone(),
+                tag_names.clone(),
+                author.clone(),
+                description.clone(),
+                thumbnail_url.clone(),
+            ) {
+                // 记录没写成 → 把载荷还原成替换前的状态，避免磁盘与 JSON 指向不同版本。
+                pending_registry::rollback_staged_payload(&mod_root_dir, &staged_dir, &replaced_backup);
+                log::error!(target: "install", "暂存任务持久化失败，已回滚载荷：{e}");
+                return Err(ApiFailure::new("install", e, None));
+            }
+            // 持久化成功后才丢弃旧载荷备份。
+            pending_registry::discard_replaced_payload(&replaced_backup);
+
+            log::info!(target: "install", "modId={mod_id} 游戏运行中，已暂存等待手动安装：{}", staged_dir.display());
+            return Ok(InstallCommandResponse::Staged {
+                staged: StagedOutcome {
+                    key,
+                    workshop_id: mod_id,
+                    title,
+                    staging_dir: staged_dir.display().to_string(),
+                    planned_folder,
+                    // 具体用户文案由前端按 phase=staged 提供（本轮后端不新增 i18n key）。
+                    note: String::new(),
+                },
+            });
+        }
+
         let install_result = install::install(&mod_root_dir, &root_for_task, mod_id, &title, force, owned_before);
         let report = match install_result {
             Ok(r) => r,
@@ -2740,71 +2866,135 @@ async fn online_install(
             }
         }
 
-        // ⑥ 只写一次 mod-status.json（写的就是最终形态）；失败则把目录挪回 subscribed 再试一次
+        // ⑥ 写 mod-status.json。游戏运行期间门禁会拒绝写入：此时不回退、不重试，
+        //    把「文件已就位、登记待完成」持久化到管理器自己的待登记队列，游戏退出后再合并。
         let status_path = root_for_task.join(presets::STATUS_FILE);
         let backup_dir =
             presets::backups_dir_for(&app_for_task).map_err(|e| ApiFailure::new("install", e, None))?;
-        let (status_note, status_backup_path) = match write_final_status(
-            &status_path,
-            &backup_dir,
-            mod_id,
-            &title,
-            &final_folder,
-            localized,
-            false,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!(target: "install", "modId={mod_id} 写 mod-status.json 失败：{e}");
-                // 回滚：已 move 就把目录挪回 subscribed，保证“文件位置”与“记录 Path”一致
-                let rollback_note = if let Some(target) = localize_target.as_ref() {
-                    match install::revert_localize(target) {
-                        Ok(()) => {
-                            localized = false;
-                            final_dir = target.from.display().to_string();
-                            final_folder = folder_name.clone();
-                            final_path = install::status_rel_path("subscribed", &folder_name);
-                            user_err("install.rolledBackToSubscribed", json!({}))
-                        }
-                        Err(back) => user_err("install.rollbackFailed", json!({ "error": back })),
-                    }
-                } else {
-                    user_err("install.alreadyInSubscribed", json!({}))
-                };
-                match write_final_status(
-                    &status_path,
-                    &backup_dir,
-                    mod_id,
-                    &title,
-                    &final_folder,
-                    false,
-                    false,
-                ) {
-                    Ok((note, backup)) => (
+        let pending_kind = if localized { "local" } else { "subscribed" };
+        let game_running = presets::game_process_running().is_some();
+
+        let (status_note, status_backup_path, pending_registration) = if game_running {
+            // 游戏运行中：不写状态文件、不回退目录、不做无意义重试。
+            match pending_registry::upsert_for_app(
+                &app_for_task,
+                mod_id,
+                &title,
+                &final_folder,
+                pending_kind,
+                &final_path,
+                true,
+            ) {
+                Ok(()) => (
+                    user_err("install.deferredPending", json!({ "path": final_path })),
+                    None,
+                    true,
+                ),
+                Err(pe) => {
+                    return Err(ApiFailure::new(
+                        "install",
                         user_err(
-                            "install.statusRetryNote",
-                            json!({
-                                "note": note,
-                                "error": e,
-                                "rollback": rollback_note,
-                            }),
+                            "pending.persistFailed",
+                            json!({ "path": final_dir, "error": pe }),
                         ),
-                        backup,
-                    ),
-                    Err(e2) => {
-                        return Err(ApiFailure::new(
-                            "install",
-                            user_err(
-                                "install.statusWriteFailed",
-                                json!({
-                                    "path": final_dir,
-                                    "error": e,
-                                    "retryError": e2,
-                                    "rollback": rollback_note,
-                                }),
+                        None,
+                    ))
+                }
+            }
+        } else {
+            match write_final_status(
+                &status_path,
+                &backup_dir,
+                mod_id,
+                &title,
+                &final_folder,
+                localized,
+                false,
+            ) {
+                Ok(v) => (v.0, v.1, false),
+                Err(e) => {
+                    // 竞态兜底：预检后游戏才启动，被叶子门禁拦截（preset.gameRunning）。
+                    // 同样按待登记处理，不走回退 + 重试。
+                    if e.starts_with("aoe2mm:err:preset.gameRunning") {
+                        match pending_registry::upsert_for_app(
+                            &app_for_task,
+                            mod_id,
+                            &title,
+                            &final_folder,
+                            pending_kind,
+                            &final_path,
+                            true,
+                        ) {
+                            Ok(()) => (
+                                user_err("install.deferredPending", json!({ "path": final_path })),
+                                None,
+                                true,
                             ),
-                            None,
-                        ))
+                            Err(pe) => {
+                                return Err(ApiFailure::new(
+                                    "install",
+                                    user_err(
+                                        "pending.persistFailed",
+                                        json!({ "path": final_dir, "error": pe }),
+                                    ),
+                                    None,
+                                ))
+                            }
+                        }
+                    } else {
+                        log::error!(target: "install", "modId={mod_id} 写 mod-status.json 失败：{e}");
+                        // 回滚：已 move 就把目录挪回 subscribed，保证“文件位置”与“记录 Path”一致
+                        let rollback_note = if let Some(target) = localize_target.as_ref() {
+                            match install::revert_localize(target) {
+                                Ok(()) => {
+                                    localized = false;
+                                    final_dir = target.from.display().to_string();
+                                    final_folder = folder_name.clone();
+                                    final_path = install::status_rel_path("subscribed", &folder_name);
+                                    user_err("install.rolledBackToSubscribed", json!({}))
+                                }
+                                Err(back) => user_err("install.rollbackFailed", json!({ "error": back })),
+                            }
+                        } else {
+                            user_err("install.alreadyInSubscribed", json!({}))
+                        };
+                        match write_final_status(
+                            &status_path,
+                            &backup_dir,
+                            mod_id,
+                            &title,
+                            &final_folder,
+                            false,
+                            false,
+                        ) {
+                            Ok((note, backup)) => (
+                                user_err(
+                                    "install.statusRetryNote",
+                                    json!({
+                                        "note": note,
+                                        "error": e,
+                                        "rollback": rollback_note,
+                                    }),
+                                ),
+                                backup,
+                                false,
+                            ),
+                            Err(e2) => {
+                                return Err(ApiFailure::new(
+                                    "install",
+                                    user_err(
+                                        "install.statusWriteFailed",
+                                        json!({
+                                            "path": final_dir,
+                                            "error": e,
+                                            "retryError": e2,
+                                            "rollback": rollback_note,
+                                        }),
+                                    ),
+                                    None,
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -2867,6 +3057,7 @@ async fn online_install(
                 final_path,
                 status_note,
                 status_backup_path,
+                pending_registration,
                 note,
             },
         })
@@ -3124,6 +3315,262 @@ async fn installed_local_index(
     })
     .await
     .map_err(|e| user_err("index.taskFailed", json!({ "error": e.to_string() })))
+}
+
+/// 列出尚未完成状态登记的待办（文件已就位、等待游戏退出后合并）。
+#[tauri::command]
+async fn list_pending_registrations(
+    app: tauri::AppHandle,
+) -> Result<Vec<pending_registry::PendingEntry>, String> {
+    Ok(pending_registry::list_for_app(&app))
+}
+
+/// R280：用户手动完成单条 R278 遗留「待登记」任务。
+/// 只处理指定 key 且 phase=status_pending 的记录；游戏运行中由存储层直接拒绝。
+#[tauri::command]
+async fn complete_pending_registration(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<pending_registry::ReconcileReport, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pending_registry::complete_status_pending_for_app(&handle, &key)
+    })
+    .await
+    .map_err(|e| user_err("pending.taskFailed", json!({ "error": e.to_string() })))?
+}
+
+/// R280：游戏退出后，用户对一条「待安装」暂存任务显式点击安装。
+///
+/// 事务顺序：阶段/暂存路径校验 → 游戏进程门禁 → 正式目录冲突保护 →
+/// 同卷移动到 subscribed → 尝试本地化 local → 写 mod-status.json → 写分类元数据 →
+/// 全部成功才删除暂存记录。任一移动后步骤失败，文件保留在正式目录并转回
+/// status_pending，绝不回滚删除用户文件，也不谎报成功。
+#[tauri::command]
+async fn install_staged_mod(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<InstallOutcome, ApiFailure> {
+    {
+        let mut in_flight = STAGED_IN_FLIGHT
+            .lock()
+            .map_err(|e| ApiFailure::new("internal", user_err("install.taskFailed", json!({ "error": e.to_string() })), None))?;
+        if !in_flight.insert(key.clone()) {
+            return Err(ApiFailure::new(
+                "install",
+                user_err("install.taskFailed", json!({ "error": "该任务正在安装中，请勿重复点击" })),
+                None,
+            ));
+        }
+    }
+
+    let handle = app.clone();
+    let key_for_worker = key.clone();
+    let join = tauri::async_runtime::spawn_blocking(move || {
+        install_staged_blocking(&handle, &key_for_worker)
+    })
+    .await;
+
+    if let Ok(mut in_flight) = STAGED_IN_FLIGHT.lock() {
+        in_flight.remove(&key);
+    }
+
+    match join {
+        Ok(result) => result,
+        Err(e) => Err(ApiFailure::new(
+            "internal",
+            user_err("install.taskFailed", json!({ "error": e.to_string() })),
+            None,
+        )),
+    }
+}
+
+/// `install_staged_mod` 的阻塞实现（运行在 spawn_blocking 线程）。
+fn install_staged_blocking(
+    app: &tauri::AppHandle,
+    key: &str,
+) -> Result<InstallOutcome, ApiFailure> {
+    // 安装前进程门禁；状态写入叶子门禁还会再检查一次，覆盖检查与移动之间的竞态。
+    if presets::game_process_running().is_some() {
+        return Err(ApiFailure::new(
+            "game_running",
+            user_err("preset.gameRunning", json!({})),
+            None,
+        ));
+    }
+
+    let root = mod_root(app)?;
+    let entry = pending_registry::get_for_app(app, key).map_err(|e| ApiFailure::new("install", e, None))?;
+    if entry.phase != pending_registry::Phase::StagedInstall {
+        return Err(ApiFailure::new(
+            "install",
+            user_err(
+                "install.taskFailed",
+                json!({ "error": "该任务不是待安装（staged_install）状态，不能执行暂存安装" }),
+            ),
+            None,
+        ));
+    }
+
+    let recorded_staging = entry
+        .staging_dir
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            ApiFailure::new(
+                "install",
+                user_err("install.sourceNotExist", json!({ "path": "" })),
+                None,
+            )
+        })?;
+
+    // 路径边界（R280-L4）：记录只当核对线索，真正交给 install 的路径一律由
+    // 当前 mod_root + key 重新算。canonicalize 会带 Windows `\\?\` 前缀，而
+    // install::install 用 `strip_prefix(mods_root)` 做词法包含判断，
+    // 直接把规范化路径传进去必然被误判成「暂存目录不在模组根内」。
+    let staging_dir = pending_registry::resolve_staged_payload(&root, &key, &recorded_staging)
+        .map_err(|e| ApiFailure::new("install", e, None))?;
+
+    let mod_id = entry.workshop_id;
+    let title = if entry.title.trim().is_empty() {
+        format!("mod-{mod_id}")
+    } else {
+        entry.title.clone()
+    };
+    let force = entry.force;
+    let tag_ids = entry.tag_ids.clone().unwrap_or_default();
+    let tag_names = entry.tag_names.clone().unwrap_or_default();
+
+    // 归属判断与直接安装一致：元数据里有记录视为更新。
+    let stored_meta = metadata::load_for_app(app);
+    let owned_before = stored_meta.mods.contains_key(&mod_id.to_string());
+
+    // ① 移动到 subscribed。目标冲突 / 改名失败时 install 不会移动或删除源目录，
+    //    暂存文件与 staged 记录都保留，用户解决冲突后可再次点击安装。
+    let report = install::install(&staging_dir, &root, mod_id, &title, force, owned_before)
+        .map_err(|e| ApiFailure::new("install", e, None))?;
+
+    let folder_name = std::path::Path::new(&report.target_dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // ② 尝试本地化到 local（失败不回滚，保留在 subscribed 继续登记，与直接安装一致）。
+    let mut localized = false;
+    let mut final_dir = report.target_dir.clone();
+    let mut final_folder = folder_name.clone();
+    let mut final_path = install::status_rel_path("subscribed", &folder_name);
+    if let Ok(target) = install::resolve_localize_target(
+        &root,
+        mod_id,
+        Some(&folder_name),
+        owned_before || force,
+    ) {
+        match install::move_to_local(&target) {
+            Ok(_backup) => {
+                localized = true;
+                final_dir = target.to.display().to_string();
+                final_folder = target.folder_name.clone();
+                final_path = install::status_rel_path("local", &final_folder);
+            }
+            Err(e) => {
+                log::warn!(target: "install", "暂存安装本地化失败，保留在 subscribed：{e}");
+            }
+        }
+    }
+
+    let status_path = root.join(presets::STATUS_FILE);
+    let backup_dir = presets::backups_dir_for(app)
+        .map_err(|e| ApiFailure::new("install", user_err("pending.persistFailed", json!({ "error": e })), None))?;
+
+    // ③ 写 mod-status.json。此时文件已在正式目录；任何失败都把任务转为 status_pending，
+    //    保留正式文件与目录，由用户之后在界面上手动「完成登记」，不回滚、不删目录。
+    let (status_note, status_backup_path) =
+        match write_final_status(&status_path, &backup_dir, mod_id, &title, &final_folder, localized, false) {
+            Ok(v) => v,
+            Err(e) => {
+                let kind = if localized { "local" } else { "subscribed" };
+                if let Err(pe) = pending_registry::mark_status_pending_for_app(
+                    app,
+                    key,
+                    &final_folder,
+                    kind,
+                    &final_path,
+                    &e,
+                    // 状态文件本身还没写成：只欠状态这一步。
+                    false,
+                ) {
+                    log::error!(target: "install", "状态写入失败且转待登记也失败：{pe}；原始错误：{e}");
+                }
+                log::error!(target: "install", "暂存安装移动成功但状态写入失败，文件保留于 {final_dir}：{e}");
+                return Err(ApiFailure::new("install", e, None));
+            }
+        };
+
+    // ④ 分类元数据。状态已成功写入；若元数据缓存失败，不谎报完整成功：
+    //    转为 status_pending，用户手动完成登记时会幂等重放状态写入，元数据缺失仍可由本地扫描兜底。
+    let meta = metadata::ModMeta {
+        mod_id,
+        title: title.clone(),
+        tag_ids,
+        tag_names,
+        folder_name: Some(final_folder.clone()),
+        installed_at_ms: scan::now_ms(),
+        source: "api.ageofempires.com".to_string(),
+    };
+    if let Err(e) = metadata::upsert_for_app(app, meta) {
+        let msg = e.to_string();
+        log::error!(target: "metadata", "暂存安装元数据写入失败，转手动完成登记：{msg}");
+        let kind = if localized { "local" } else { "subscribed" };
+        let _ = pending_registry::mark_status_pending_for_app(
+            app,
+            key,
+            &final_folder,
+            kind,
+            &final_path,
+            &msg,
+            // 状态文件已写成功，只剩分类元数据：手动完成登记时必须补做元数据。
+            true,
+        );
+        return Err(ApiFailure::new(
+            "install",
+            user_err("pending.taskFailed", json!({ "error": msg })),
+            None,
+        ));
+    }
+
+    // ⑤ 全部成功才清除暂存任务。
+    pending_registry::remove_for_app(app, key)
+        .map_err(|e| ApiFailure::new("install", e, None))?;
+
+    let thumbnail_name = install::normalize_thumbnail_extension(std::path::Path::new(&final_dir));
+    let note = if localized {
+        format!(
+            "{}；{}",
+            user_err("install.localizedNote", json!({ "folder": final_folder })),
+            status_note
+        )
+    } else {
+        status_note.clone()
+    };
+
+    Ok(InstallOutcome {
+        install: report,
+        downloaded_bytes: 0,
+        assets: InstallAssets {
+            info_json_written: false,
+            info_json_path: None,
+            thumbnail_name,
+            message: String::new(),
+        },
+        localized,
+        final_dir,
+        final_path,
+        status_note,
+        status_backup_path,
+        pending_registration: false,
+        note,
+    })
 }
 
 // ---------------- 在网站浏览 ----------------
@@ -4672,6 +5119,12 @@ pub fn run() {
             if let Ok(root) = mod_root(app.handle()) {
                 import::cleanup_stale_staging(&root);
             }
+            // R280：已彻底取消启动时自动补登记。
+            // status_pending 与 staged_install 都只能由用户在界面上显式操作：
+            //  - 遗留待登记 → complete_pending_registration(key)
+            //  - 暂存待安装 → install_staged_mod(key)
+            // 启动阶段不扫描、不移动、不写 mod-status.json，避免用户未确认时改变正式目录状态。
+            // （import-* 过期暂存清理与上述业务任务无关，保持不变。）
             // v0.4.7：每次运行一个日志文件，这里清理超出的历史文件（保留 20 份）。
             // 放在 setup 而不是插件构建期：那时 AppHandle 可用，能拿到准确的日志目录。
             match logs_dir_for(app.handle()) {
@@ -4838,6 +5291,9 @@ pub fn run() {
             import::install_local_zip,
             import::cancel_import_task,
             installed_local_index,
+            list_pending_registrations,
+            complete_pending_registration,
+            install_staged_mod,
             open_mod_webpage,
             open_mod_webview_window,
             open_mod_website,

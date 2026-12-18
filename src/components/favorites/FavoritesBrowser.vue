@@ -49,6 +49,16 @@ import {
   translationOf,
 } from "../../online/translation";
 import { normalizeBackendError, translateBackendMessage } from "../../format";
+import {
+  isPendingBusy,
+  pendingErrorOf,
+  pendingRevision,
+  refreshPending,
+  runCompleteRegistration,
+  runStagedInstall,
+  stagedOf,
+  statusPendingOf,
+} from "../../online/pendingStore";
 import type { ModEntry } from "../../types";
 
 const props = withDefaults(
@@ -151,6 +161,64 @@ watch(
 );
 
 void refresh();
+// 待处理清单（待安装 / 待完成登记）：只读，不触发任何安装或登记
+void refreshPending();
+
+/**
+ * 收藏页与在线页 / 本地页共用同一份 `pendingStore`：
+ * 任一处手动操作成功后版本号自增，这里只做「重新对齐本机状态」，不重复安装。
+ */
+watch(pendingRevision, () => {
+  void refresh();
+});
+
+/** 当前选中模组的两种待处理任务（按 WorkshopID 匹配） */
+const selectedStaged = computed(() => {
+  const id = selected.value?.workshopId ?? 0;
+  return id > 0 ? stagedOf(id) : null;
+});
+const selectedStatusPending = computed(() => {
+  const id = selected.value?.workshopId ?? 0;
+  return id > 0 ? statusPendingOf(id) : null;
+});
+const selectedPendingKey = computed(
+  () => selectedStaged.value?.key ?? selectedStatusPending.value?.key ?? null,
+);
+const stagedBusy = computed(() => {
+  const key = selectedStaged.value?.key;
+  return !!key && isPendingBusy(key);
+});
+const completeBusy = computed(() => {
+  const key = selectedStatusPending.value?.key;
+  return !!key && isPendingBusy(key);
+});
+const pendingError = computed(() => pendingErrorOf(selectedPendingKey.value));
+
+/** 用户点击「安装」：只对这条暂存任务执行正式安装，失败原因按 key 展示 */
+async function installStagedSelected(): Promise<void> {
+  const task = selectedStaged.value;
+  if (!task || stagedBusy.value) return;
+  try {
+    await runStagedInstall(task.key);
+    showToast(t("online.stagedInstallDone"));
+    void refresh();
+  } catch {
+    // 失败原因已由 pendingStore 按 key 记录，面板按当前模组读取
+  }
+}
+
+/** 用户点击「完成登记」：只处理这一条遗留记录 */
+async function completeSelected(): Promise<void> {
+  const task = selectedStatusPending.value;
+  if (!task || completeBusy.value) return;
+  try {
+    await runCompleteRegistration(task.key);
+    showToast(t("online.completeRegistrationDone"));
+    void refresh();
+  } catch {
+    // 同上
+  }
+}
 
 function selectMod(mod: ModEntry): void {
   selectedModId.value = mod.workshopId ?? 0;
@@ -317,6 +385,19 @@ async function onMenuSelect(itemId: string): Promise<void> {
   switch (itemId) {
     case "install": {
       cardMenu.close();
+      // 已暂存的任务：菜单里的「安装」就是第二阶段正式安装，不能又下一次载
+      const staged = id > 0 ? stagedOf(id) : null;
+      if (staged) {
+        if (isPendingBusy(staged.key)) return;
+        try {
+          await runStagedInstall(staged.key);
+          showToast(t("online.stagedInstallDone"));
+          void refresh();
+        } catch {
+          showToast(pendingErrorOf(staged.key) ?? t("labels.unknown"), "error");
+        }
+        return;
+      }
       downloadEntry(mod);
       return;
     }
@@ -579,9 +660,16 @@ defineExpose({ refresh, loading });
         :stats="null"
         :stats-loading="false"
         :stats-error="null"
+        :staged-pending="selectedStaged"
+        :status-pending="selectedStatusPending"
+        :staged-busy="stagedBusy"
+        :complete-busy="completeBusy"
+        :pending-error="pendingError"
         @toggled="(payload) => selected && patchEnabled(selected.id, payload.enabled)"
         @removed="removed"
         @download="download"
+        @install-staged="installStagedSelected"
+        @complete-registration="completeSelected"
         @cover-updated="(payload) => patchCover(payload.id, payload.path)"
       />
       <div v-else class="fav-detail-empty">

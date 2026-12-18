@@ -12,6 +12,7 @@ import type { ContextMenuItem } from "./common/contextMenuTypes";
 import OnlineSidebar from "./online/OnlineSidebar.vue";
 import OnlineDetailPanel from "./online/OnlineDetailPanel.vue";
 import { onIndexProgress } from "../online/service";
+import { pendingRevision } from "../online/pendingStore";
 import { openModWebsite, indexGalleryCounts } from "../online/service";
 import { activeTaskOfMod, enqueueDownload, onTaskSettled, type DownloadTask } from "../online/downloadQueue";
 import { fetchImages, onImagesReady, onImagesFailed, syncCoverToInstall, assetUrl, onGalleryImagesReady, onGalleryImagesFailed, type FailedImage } from "../online/images";import {
@@ -218,6 +219,13 @@ const {
   paused,
   installError,
   installNote,
+  stagedTask,
+  statusPendingTask,
+  stagedBusy,
+  completeBusy,
+  pendingActionError,
+  installStaged,
+  completeRegistration,
   needForce,
   forceOverwrite,
   actionMessage,
@@ -1116,12 +1124,16 @@ watch(
  * 队列任务落地（成功 / 失败 / 取消）：同步在线列表的本机状态 + 刷新本地索引 + 轻提示。
  * 下载本身在 `online/downloadQueue.ts` 里执行，本组件只负责展示层的后续刷新。
  */
-function handleTaskSettled(task: DownloadTask): void {
-  if (task.status === "done") {
+async function handleTaskSettled(task: DownloadTask): Promise<void> {
+  // 暂存任务（staged）只完成下载解压，磁盘上还没有安装结果：
+  // 不能据此清掉 updateAvailable，否则「有更新」会凭空消失。
+  if (task.status === "done" && !task.staged) {
     // 本地模组：服务器订阅状态不参与判断
     list.patchMod(task.modId, { userInstalled: false, updateAvailable: false });
   }
-  void installed.refreshLocalIndex();
+  // 这里只刷新「磁盘事实」和「待处理清单」，**绝不触发任何安装或登记**：
+  // 暂存任务必须由用户点击「安装」，遗留登记必须由用户点击「完成登记」。
+  await installed.refreshLocalIndex();
   if (task.message) {
     showToast(t(task.message.key, task.message.params ?? {}), task.status === "failed" ? "error" : "ok");
   }
@@ -1175,7 +1187,16 @@ async function boot(): Promise<void> {
   await reload(false);
 }
 
+/**
+ * 待处理任务被手动处理成功（队列面板或详情面板任一侧）后，重新读一次磁盘事实：
+ * 让「已安装」状态、主按钮文案与待处理徽标保持同步。
+ */
+watch(pendingRevision, () => {
+  void installed.refreshLocalIndex();
+});
+
 onMounted(() => {
+  // 启动 / 切回在线页：只读磁盘事实与待处理清单（不自动安装、不自动登记）
   void installed.refreshLocalIndex();
   void ensureModRoot();
   void boot();
@@ -1183,7 +1204,7 @@ onMounted(() => {
 
 /** 被 KeepAlive 再次显示：只恢复滚动位置与观察器，不发任何网络请求 */
 onActivated(() => {
-  // 本地页可能删过模组，重新读一次索引（只读目录名，不发网络请求）
+  // 本地页可能删过模组、队列里可能刚暂存了任务，重新读一次（只读目录名与清单，不发网络请求）
   void installed.refreshLocalIndex();
   void nextTick(restoreScroll);
 });
@@ -1499,6 +1520,11 @@ onUnmounted(() => {
         :created-text="createdText"
         :updated-text="updatedText"
         :local-entry="localEntry"
+        :staged-pending="stagedTask"
+        :status-pending="statusPendingTask"
+        :staged-busy="stagedBusy"
+        :complete-busy="completeBusy"
+        :pending-action-error="pendingActionError"
         :local-index-error="localIndexError"
         :queued="queued"
         :queue-pos="queuePos"
@@ -1527,6 +1553,8 @@ onUnmounted(() => {
         @toggle-favorite="toggleFavorite"
         @rename="openRename"
         @install="downloadAndInstall"
+        @install-staged="installStaged"
+        @complete-registration="completeRegistration"
         @leave-queue="stopInstall"
         @uninstall="askDeleteLocal"
         @stop-install="stopInstall"

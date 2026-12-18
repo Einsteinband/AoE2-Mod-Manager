@@ -38,6 +38,7 @@ import {
   type DownloadProgress,
   type InstallCommandResponse,
   type InstallOutcome,
+  type StagedInstall,
 } from "./types";
 
 /** 同一时刻允许同时执行的安装任务数（受后端全局取消标记限制，当前只能为 1） */
@@ -118,6 +119,13 @@ export interface DownloadTask {
   error: string | null;
   /** 成功时的后端报告（说明文本由 UI 翻译生成） */
   outcome: InstallOutcome | null;
+  /** 文件已就位，但状态登记被推迟到游戏退出后（不是安装成功） */
+  pendingRegistration: boolean;
+  /**
+   * 游戏运行期间只完成下载/解压/暂存（R280）：文件仍在暂存目录、尚未正式安装。
+   * 非空即表示该任务「待安装」，必须由用户点击安装才落地。
+   */
+  staged: StagedInstall | null;
   localized: boolean | null;
   /** 入队时的账号订阅状态快照（见 QueueTaskInput.wasSubscribed） */
   wasSubscribed: boolean | null;
@@ -201,6 +209,8 @@ function snapshotTask(task: DownloadTask): Record<string, unknown> {
     entryId: task.entryId,
     status: task.status,
     error: task.error,
+    pendingRegistration: task.pendingRegistration,
+    staged: task.staged,
     localized: task.localized,
     wasSubscribed: task.wasSubscribed,
     needForce: task.needForce,
@@ -315,6 +325,8 @@ export function enqueueDownload(input: QueueTaskInput): EnqueueResult {
     progress: null,
     error: null,
     outcome: null,
+    pendingRegistration: false,
+    staged: null,
     localized: null,
     wasSubscribed:
       input.wasSubscribed === true ? true : input.wasSubscribed === false ? false : null,
@@ -496,6 +508,22 @@ export function clearFinishedTasks(): void {
   persistSoon();
 }
 
+/**
+ * 暂存任务已由用户手动安装成功：清掉队列里挂着的「待安装」标记并换成真实完成文案。
+ * 只改展示态，不做任何安装动作（安装命令由调用方执行）。
+ */
+export function markStagedInstalled(key: string, message: TaskMessage | null): void {
+  let changed = false;
+  for (const task of downloadTasks.value) {
+    if (task.staged?.key === key) {
+      task.staged = null;
+      task.message = message;
+      changed = true;
+    }
+  }
+  if (changed) touch();
+}
+
 function trimHistory(): void {
   if (downloadTasks.value.length <= HISTORY_LIMIT) return;
   const finished = downloadTasks.value.filter((task) => !isActive(task));
@@ -614,12 +642,28 @@ async function runTask(task: DownloadTask): Promise<void> {
       task.finishedAt = null;
       return;
     }
+    if (response.phase === "staged") {
+      // 游戏运行中：只下载解压到暂存目录，**不是安装完成**。
+      // 这里不能构造 InstallOutcome（后端没给），也不能标成 done 成功文案。
+      task.staged = response.staged;
+      task.outcome = null;
+      task.pendingRegistration = false;
+      task.localized = null;
+      task.status = "done";
+      task.message = { key: "online.stagedInstallQueued" };
+      settledByUs = true;
+      return;
+    }
     const outcome = response.outcome;
     task.outcome = outcome;
     task.localized = outcome.localized;
+    task.pendingRegistration = outcome.pendingRegistration === true;
     task.status = "done";
-    // 安装阶段点的取消：文件已经装上了，按真实结果记为已完成
-    task.message = { key: outcome.localized ? "online.installDone" : "online.installKeepSubscribed" };
+    // 待登记（文件已就位、等游戏退出后补写状态）不能当成安装成功；
+    // 其余按是否转入 local 给出既有完成文案。
+    task.message = task.pendingRegistration
+      ? { key: "online.installPendingRegistration" }
+      : { key: outcome.localized ? "online.installDone" : "online.installKeepSubscribed" };
     settledByUs = true;
   } catch (e) {
     if (!isActive(task)) return; // 同上
@@ -715,6 +759,22 @@ function handleProgress(payload: DownloadProgress): void {
 let initialized = false;
 
 /** 把落盘数据还原成任务对象（字段级容错：单个坏任务只跳过它自己） */
+function coerceStaged(raw: unknown): StagedInstall | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const key = typeof value.key === "string" ? value.key : "";
+  const modId = Number(value.workshopId);
+  if (!key || !Number.isFinite(modId)) return null;
+  return {
+    key,
+    workshopId: modId,
+    title: typeof value.title === "string" ? value.title : "",
+    stagingDir: typeof value.stagingDir === "string" ? value.stagingDir : "",
+    plannedFolder: typeof value.plannedFolder === "string" ? value.plannedFolder : "",
+    note: typeof value.note === "string" ? value.note : "",
+  };
+}
+
 function coerceTask(raw: Record<string, unknown>): DownloadTask | null {
   const modId = Number(raw.modId);
   if (!Number.isFinite(modId) || modId <= 0) return null;
@@ -738,6 +798,8 @@ function coerceTask(raw: Record<string, unknown>): DownloadTask | null {
     progress: null, // 进度不持久化：重启后不可能续传，只看得到状态
     error: typeof raw.error === "string" ? raw.error : null,
     outcome: null, // 后端报告不回放（只显示状态与错误）
+    pendingRegistration: raw.pendingRegistration === true,
+    staged: coerceStaged(raw.staged),
     localized: typeof raw.localized === "boolean" ? raw.localized : null,
     wasSubscribed: typeof raw.wasSubscribed === "boolean" ? raw.wasSubscribed : null,
     cancelRequested: false,

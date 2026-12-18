@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { translateBackendMessage } from "../format";
 import {
@@ -8,6 +8,7 @@ import {
   downloadTasks,
   isTaskStalled,
   managerOpen,
+  markStagedInstalled,
   queuePositionOf,
   removeTask,
   requestCancelTask,
@@ -17,6 +18,7 @@ import {
   stalledTick,
   type DownloadTask,
 } from "../online/downloadQueue";
+import { pendingErrorMessage, runStagedInstall } from "../online/pendingStore";
 
 /**
  * 右下角全局下载管理器（仿 Steam 下载管理）。
@@ -68,6 +70,8 @@ function statusText(task: DownloadTask): string {
   touchStalledTick();
   if (isStopping(task)) return t("downloader.stopping");
   if (task.status === "downloading" && isTaskStalled(task)) return t("downloader.stalled");
+  // 暂存任务只是「下载解压完成」，绝不显示成安装完成
+  if (task.staged && task.status === "done") return t("downloader.staged");
   switch (task.status) {
     case "queued": {
       const pos = queuePositionOf(task.id);
@@ -130,10 +134,48 @@ function noteText(task: DownloadTask): string {
     return `${received} MB`;
   }
   if (task.status === "queued") return t("downloader.queuedHint");
-  if (task.status === "done") return task.localized === false
-    ? t("downloader.doneKeepSubscribed")
-    : t("downloader.doneHint");
+  if (task.status === "done") {
+    if (task.staged) {
+      const error = actionError.value[task.id];
+      return error ?? t("downloader.stagedHint");
+    }
+    return task.localized === false
+      ? t("downloader.doneKeepSubscribed")
+      : t("downloader.doneHint");
+  }
   return "";
+}
+
+/** 暂存任务手动安装中（key 维度） */
+const stagedBusy = ref<Record<string, boolean>>({});
+/** 队列内手动安装失败信息（按任务 id） */
+const actionError = ref<Record<string, string>>({});
+
+function isStagedBusy(task: DownloadTask): boolean {
+  return !!task.staged && stagedBusy.value[task.staged.key] === true;
+}
+
+/**
+ * 队列里的「安装」按钮：等价于详情面板的安装按钮，**只在用户点击时执行**。
+ * 游戏仍在运行会被后端拒绝，这里只负责把原因显示出来并保留任务。
+ */
+async function installStagedTask(task: DownloadTask): Promise<void> {
+  const staged = task.staged;
+  if (!staged || isStagedBusy(task)) return;
+  stagedBusy.value = { ...stagedBusy.value, [staged.key]: true };
+  const rest = { ...actionError.value };
+  delete rest[task.id];
+  actionError.value = rest;
+  try {
+    await runStagedInstall(staged.key);
+    markStagedInstalled(staged.key, { key: "online.stagedInstallDone" });
+  } catch (e) {
+    actionError.value = { ...actionError.value, [task.id]: pendingErrorMessage(e) };
+  } finally {
+    const next = { ...stagedBusy.value };
+    delete next[staged.key];
+    stagedBusy.value = next;
+  }
 }
 
 function primaryLabel(task: DownloadTask): string {
@@ -195,7 +237,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
           <div class="dlmgr-row-bottom">
             <span class="dlmgr-note">{{ noteText(task) }}</span>
-            <template v-if="task.status === 'failed' || task.status === 'cancelled'">
+            <!-- 待安装（staged_install）：下载解压已完成，但文件仍在暂存目录，
+                 必须由用户点击「安装」才进入正式目录；这里绝不自动调用 -->
+            <template v-if="task.staged && task.status === 'done'">
+              <button
+                type="button"
+                class="dlmgr-act"
+                :disabled="isStagedBusy(task)"
+                @click="installStagedTask(task)"
+              >
+                {{ isStagedBusy(task) ? t("online.stagedInstalling") : t("online.stagedInstallAction") }}
+              </button>
+              <button type="button" class="dlmgr-act" @click="removeTask(task.id)">
+                {{ t("downloader.remove") }}
+              </button>
+            </template>
+            <template v-else-if="task.status === 'failed' || task.status === 'cancelled'">
               <button
                 type="button"
                 class="dlmgr-act"

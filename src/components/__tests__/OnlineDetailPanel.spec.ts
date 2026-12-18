@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mount } from "@vue/test-utils";
 import OnlineDetailPanel from "../online/OnlineDetailPanel.vue";
-import type { OnlineMod, DownloadProgress } from "../../online/types";
+import type { OnlineMod, DownloadProgress, PendingRegistration } from "../../online/types";
 import type { InstalledIndexEntry } from "../../types";
 
 // ---- Mock external dependencies ----
@@ -12,6 +12,7 @@ vi.mock("vue-i18n", () => ({
 
 vi.mock("../../format", () => ({
   sourceLabel: vi.fn((s: string) => `source:${s}`),
+  translateBackendMessage: vi.fn((raw: string) => `tr:${raw}`),
 }));
 
 // ---- Helper: build a valid mock OnlineMod ----
@@ -51,6 +52,32 @@ const mockProgress: DownloadProgress = {
   total: 5242880,
   percent: 20,
 };
+
+/** 构造一条待处理任务（staged_install / status_pending） */
+function makePending(overrides: Partial<PendingRegistration> = {}): PendingRegistration {
+  return {
+    key: "s_12345",
+    phase: "staged_install",
+    workshopId: 12345,
+    title: "Test Online Mod",
+    folderName: "12345_Test Online Mod",
+    kind: "subscribed",
+    path: "subscribed/12345_Test Online Mod",
+    enabled: true,
+    createdAtMs: 1_700_000_000_000,
+    attempts: 0,
+    lastError: null,
+    stagingDir: "F:/Games/AoE2DE/.aoe2mm-staging/pending-install/s_12345",
+    force: false,
+    tagIds: [12],
+    tagNames: ["Graphics"],
+    author: "Tester",
+    description: null,
+    thumbnailUrl: null,
+    metadataPending: false,
+    ...overrides,
+  };
+}
 
 function mountPanel(props: Record<string, unknown> = {}) {
   const mod = (props.mod !== undefined ? props.mod : makeMod()) as OnlineMod | null;
@@ -146,6 +173,106 @@ describe("OnlineDetailPanel: 内容展示", () => {
   it("有本地安装记录时显示 localEntry 信息", () => {
     const wrapper = mountPanel({ localEntry: mockLocalEntry });
     expect(wrapper.text()).toContain("test_mod_12345");
+  });
+
+  it("待完成登记（status_pending）叠加显示徽标、说明与「完成登记」按钮", () => {
+    const wrapper = mountPanel({
+      localEntry: mockLocalEntry,
+      statusPending: makePending({ phase: "status_pending", kind: "local" }),
+    });
+    expect(wrapper.text()).toContain("online.statusPendingBadge");
+    expect(wrapper.text()).toContain("online.statusPendingNote");
+    expect(wrapper.text()).toContain("online.completeRegistrationAction");
+    // 文件已在正式目录：不能显示成「待安装」
+    expect(wrapper.text()).not.toContain("online.stagedInstallBadge");
+  });
+
+  it("待安装（staged_install）显示独立徽标与安装按钮，不算已安装", () => {
+    const wrapper = mountPanel({
+      localEntry: null,
+      stagedPending: makePending({ phase: "staged_install", kind: "subscribed" }),
+    });
+    expect(wrapper.text()).toContain("online.stagedInstallBadge");
+    expect(wrapper.text()).toContain("online.stagedInstallNote");
+    expect(wrapper.text()).toContain("online.stagedInstallAction");
+    // 两种阶段互不冒充
+    expect(wrapper.text()).not.toContain("online.statusPendingBadge");
+    expect(wrapper.text()).not.toContain("online.notInstalled");
+  });
+
+  it("两种待处理状态都不存在时不显示徽标与说明", () => {
+    const wrapper = mountPanel({ localEntry: mockLocalEntry });
+    expect(wrapper.text()).not.toContain("online.statusPendingBadge");
+    expect(wrapper.text()).not.toContain("online.statusPendingNote");
+    expect(wrapper.text()).not.toContain("online.stagedInstallBadge");
+    expect(wrapper.text()).not.toContain("online.stagedInstallNote");
+  });
+
+  it("点击「安装」/「完成登记」分别只上抛各自事件", async () => {
+    const staged = mountPanel({ stagedPending: makePending({ phase: "staged_install" }) });
+    const installBtn = staged
+      .findAll("button")
+      .find((b) => b.text() === "online.stagedInstallAction");
+    expect(installBtn).toBeTruthy();
+    await installBtn!.trigger("click");
+    expect(staged.emitted("install-staged")).toHaveLength(1);
+    expect(staged.emitted("complete-registration")).toBeUndefined();
+
+    const pending = mountPanel({ statusPending: makePending({ phase: "status_pending" }) });
+    const completeBtn = pending
+      .findAll("button")
+      .find((b) => b.text() === "online.completeRegistrationAction");
+    expect(completeBtn).toBeTruthy();
+    await completeBtn!.trigger("click");
+    expect(pending.emitted("complete-registration")).toHaveLength(1);
+    expect(pending.emitted("install-staged")).toBeUndefined();
+  });
+
+  it("执行中禁用按钮，防止同一任务重复点击", () => {
+    const staged = mountPanel({
+      stagedPending: makePending({ phase: "staged_install" }),
+      stagedBusy: true,
+    });
+    const installBtn = staged
+      .findAll("button")
+      .find((b) => b.text() === "online.stagedInstalling");
+    expect(installBtn?.attributes("disabled")).toBeDefined();
+
+    const pending = mountPanel({
+      statusPending: makePending({ phase: "status_pending" }),
+      completeBusy: true,
+    });
+    const completeBtn = pending
+      .findAll("button")
+      .find((b) => b.text() === "online.completingRegistration");
+    expect(completeBtn?.attributes("disabled")).toBeDefined();
+  });
+
+  it("操作失败时展示后端错误说明并保留任务", () => {
+    const wrapper = mountPanel({
+      stagedPending: makePending({ phase: "staged_install" }),
+      pendingActionError: "游戏正在运行，请先关闭游戏。",
+    });
+    expect(wrapper.text()).toContain("游戏正在运行，请先关闭游戏。");
+    expect(wrapper.text()).toContain("online.stagedInstallBadge");
+  });
+
+  it("后端记录的登记失败原因要按当前语言翻译，不直接抛原始协议串", () => {
+    const wrapper = mountPanel({
+      statusPending: makePending({
+        phase: "status_pending",
+        lastError: "aoe2mm:err:preset.gameRunning",
+      }),
+    });
+    expect(wrapper.find(".online-error").text()).toBe("tr:aoe2mm:err:preset.gameRunning");
+  });
+
+  it("没有失败记录时不渲染任何错误行（游戏进程存在本身不弹提示）", () => {
+    const staged = mountPanel({ stagedPending: makePending({ phase: "staged_install" }) });
+    expect(staged.find(".online-error").exists()).toBe(false);
+
+    const pending = mountPanel({ statusPending: makePending({ phase: "status_pending" }) });
+    expect(pending.find(".online-error").exists()).toBe(false);
   });
 });
 

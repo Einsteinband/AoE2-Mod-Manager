@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ModEntry, ModStats, ModUpdateItem } from "../types";
+import type { PendingRegistration } from "../online/types";
 import { deleteModFiles, fileUrl, refreshLocalCover, revealModFolder, toggleModEnabled } from "../api";
 import { fetchImages, onImagesReady, assetUrl, onGalleryImagesReady, onGalleryImagesFailed } from "../online/images";
 import { useGalleryImageSources } from "../composables/online/useGalleryImageSources";
@@ -58,6 +59,20 @@ const props = defineProps<{
   updating?: boolean;
   /** 本地/订阅重复的一句话提示（null = 无冲突） */
   conflictHint?: string | null;
+  /**
+   * 待处理任务：两种阶段严格区分，不得互相冒充。
+   * - stagedPending：下载解压已完成，文件仍在游戏盘暂存目录，**尚未安装**；
+   * - statusPending：文件已在正式目录，只差 mod-status.json / 分类元数据登记。
+   * 收藏页与本地页共用同一份 `pendingStore` 数据；在线页用 OnlineDetailPanel。
+   */
+  stagedPending?: PendingRegistration | null;
+  statusPending?: PendingRegistration | null;
+  /** 「安装」进行中 */
+  stagedBusy?: boolean;
+  /** 「完成登记」进行中 */
+  completeBusy?: boolean;
+  /** 待处理操作失败信息（已按当前语言翻译，只属于当前这条任务） */
+  pendingError?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -70,6 +85,10 @@ const emit = defineEmits<{
   (e: "request-enable", payload: { id: string }): void;
   /** 本地封面已由 Rust 写入 Mod 文件夹：父组件局部更新 thumbnail 路径 */
   (e: "cover-updated", payload: { id: string; path: string }): void;
+  /** 手动安装已暂存的任务（第二阶段正式安装） */
+  (e: "install-staged"): void;
+  /** 手动完成遗留记录的登记 */
+  (e: "complete-registration"): void;
 }>();
 
 const { t } = useI18n();
@@ -895,6 +914,44 @@ async function refreshCover(): Promise<void> {
     <section class="dv-zone dv-zone-actions">
       <h4 class="dv-zone-title">{{ t("detailPanel.actions") }}</h4>
 
+      <!-- 待处理任务（收藏页 / 本地页共用）：两种阶段互不冒充，只能由用户点击推进 -->
+      <div v-if="stagedPending || statusPending" class="dv-pending">
+        <template v-if="stagedPending">
+          <div class="dv-pending-head">
+            <span class="dv-pending-badge staged">{{ t("online.stagedInstallBadge") }}</span>
+            <span class="dv-pending-note">{{ t("online.stagedInstallNote") }}</span>
+          </div>
+          <div v-if="stagedPending.folderName" class="dv-pending-path">
+            {{ t("online.stagedInstallTarget", { folder: stagedPending.folderName }) }}
+          </div>
+          <button
+            type="button"
+            class="primary dv-pending-btn"
+            :disabled="stagedBusy"
+            @click="emit('install-staged')"
+          >
+            {{ stagedBusy ? t("online.stagedInstalling") : t("online.stagedInstallAction") }}
+          </button>
+        </template>
+        <template v-else-if="statusPending">
+          <div class="dv-pending-head">
+            <span class="dv-pending-badge status">{{ t("online.statusPendingBadge") }}</span>
+            <span class="dv-pending-note">{{ t("online.statusPendingNote") }}</span>
+          </div>
+          <div v-if="statusPending.path" class="dv-pending-path">{{ statusPending.path }}</div>
+          <button
+            type="button"
+            class="primary dv-pending-btn"
+            :disabled="completeBusy"
+            @click="emit('complete-registration')"
+          >
+            {{ completeBusy ? t("online.completingRegistration") : t("online.completeRegistrationAction") }}
+          </button>
+        </template>
+        <!-- 失败原因只属于当前这条任务；没有失败就不显示任何游戏状态提示 -->
+        <div v-if="pendingError" class="dv-pending-error">{{ pendingError }}</div>
+      </div>
+
       <!-- 主操作：启用 / 停用（金色高亮的开关控件）—— 未安装条目没有 mod-status.json 记录，不显示 -->
       <div v-if="!uninstalled" class="dv-action-row">
         <button
@@ -913,8 +970,9 @@ async function refreshCover(): Promise<void> {
         </button>
       </div>
 
-      <!-- 未安装的收藏：唯一的写盘类操作就是把它装回来 -->
-      <div v-if="uninstalled" class="dv-action-row">
+      <!-- 未安装的收藏：唯一的写盘类操作就是把它装回来。
+           已暂存（staged_install）时不显示下载入口，避免重复下载一遍已校验好的载荷。 -->
+      <div v-if="uninstalled && !stagedPending" class="dv-action-row">
         <button
           type="button"
           class="primary install-btn"
@@ -1167,6 +1225,57 @@ async function refreshCover(): Promise<void> {
 /* 重试按钮定位在主图区域右下角，不压到缩略图栏（外框内边距 8 + 栏高 64 + 间距 8 + 边距 8） */
 .cover-reload-btn {
   bottom: calc(64px + 8px + 8px + 8px);
+}
+
+/* 待处理任务区（待安装 / 待完成登记）：金边卡片，与详情面板既有语言一致 */
+.dv-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(var(--accent-rgb), 0.5);
+  border-radius: 4px;
+  background: rgba(var(--badge-tool-rgb), 0.5);
+}
+.dv-pending-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dv-pending-badge {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(var(--accent-rgb), 0.65);
+  color: var(--accent-bright);
+  font-size: calc(11px * var(--global-scale));
+  letter-spacing: calc(0.4px * var(--ui-tracking));
+}
+.dv-pending-badge.status {
+  border-color: rgba(var(--danger-rgb), 0.6);
+  color: var(--danger-text);
+}
+.dv-pending-note {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.5;
+}
+.dv-pending-path {
+  color: var(--text-dim);
+  font-size: calc(11px * var(--global-scale));
+  word-break: break-all;
+}
+.dv-pending-btn {
+  align-self: flex-start;
+}
+.dv-pending-error {
+  color: var(--danger-text);
+  font-size: calc(11.5px * var(--global-scale));
+  line-height: 1.5;
 }
 
 /* 数据模组提示条：红金边框 + 羊皮纸底，与「可更新」面板同族但语气更克制（不是错误） */

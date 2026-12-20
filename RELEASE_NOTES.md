@@ -1,3 +1,23 @@
+# v0.6.8 — 2026-12-20
+
+## v0.6.8 - What's New
+
+- **🎮 Downloads Work While the Game Is Running:** Downloading a mod while Age of Empires II is open no longer ends in an error. The download and extraction still finish, and the mod waits as a pending task until you close the game.
+- **📋 Pending Tasks in One Compact List:** Pending mods now appear as a short list at the top of the Local Mods page — a small cover, the mod name, a status badge, one line of explanation and an action button on the right. The Local Mods page, the favourites page, the mod detail panel and the download manager share the same state, and pending mods never mix into the normal mod list.
+- **⏳ Two Clear Pending States:** *Waiting to install* means the download is finished and the files are staged — close the game and press Install. *Registration pending* means the files are already in place — press Complete registration. Neither asks you to download the mod again.
+- **💬 Quieter Messages:** A failed action is reported only under the affected row, the game-running notice is plain text without empty brackets, and technical file names stay out of everyday hints.
+- **🖼️ Image Preview Close Button:** In the gallery preview, the close button no longer sits underneath the next-page area, so it stays clickable at any window size.
+
+## v0.6.8 - 更新内容
+
+- **🎮 游戏运行期间也能正常下载：** 游戏开着的时候下载 Mod 不再中途报错。下载与解压会照常完成，任务先转为待处理任务，等游戏关闭后再继续。
+- **📋 待处理任务集中成一条紧凑列表：** 待处理的 Mod 现在显示在本地模组页顶部，每行只有小封面、名称、状态徽标、一句说明和右侧按钮。本地页、收藏页、详情面板与下载管理器共用同一份状态，待处理任务不会混进正式 Mod 列表。
+- **⏳ 两种待处理状态更好区分：** 「待安装」表示下载已完成、文件还在暂存位置，关掉游戏后点「安装」即可；「待完成登记」表示文件已经就位，点「完成登记」补齐状态。两种情况都不需要重新下载。
+- **💬 提示更克制：** 操作失败只在对应那一行下方提示；游戏运行提示改为普通说明文字，不再出现空括号；技术性文件名不再出现在日常提示里。
+- **🖼️ 图片预览的关闭按钮：** 多图预览时，关闭按钮不再被右侧的翻页区域遮住，各种窗口尺寸下都能正常点击。
+
+---
+
 # v0.6.7 — 2026-12-14
 
 ## v0.6.7 - What's New
